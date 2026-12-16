@@ -2,11 +2,13 @@
 
 贴在屏幕边缘的液态毛玻璃胶囊，悬停弹性展开。Windows 10 / 11，Python + PySide6。
 
+> **二改声明**：本项目是基于 [AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)（MIT License）修改的版本，原项目作者为 [AsamiAkito](https://github.com/AsamiAkito) 及 wisland contributors。当前仓库为 [null1210/wisland](https://github.com/null1210/wisland)，二改内容与完整声明见 [NOTICE.md](NOTICE.md) 和文末「来源与致谢」。
+
 <p align="center"><img src="docs/home.png" width="720"></p>
 
 ## Windows 安装与卸载
 
-Windows 10 / 11 x64 用户可在 [GitHub Releases](https://github.com/AsamiAkito/wisland/releases/latest) 下载 `wisland-版本号-windows-x64-setup.exe`。安装包自带 Python 和运行依赖。安装完成后从开始菜单启动 Wisland，实时字幕的语音模型在首次使用时下载。
+Windows 10 / 11 x64 用户可从源码运行（见下）。本仓库为二改版，当前未发布预编译安装包；原版安装包请前往 [上游项目 Releases](https://github.com/AsamiAkito/wisland/releases/latest)。
 
 卸载时先从托盘右键菜单退出 Wisland，再打开 Windows「设置 → 应用 → 已安装的应用」（Windows 10 为「应用和功能」），找到 Wisland，选择「卸载」。安装目录内的 `config.json`、`data` 和 `models` 会保留，方便重装后继续使用。默认目录是 `%LOCALAPPDATA%\Programs\Wisland`。
 
@@ -14,8 +16,7 @@ Windows 10 / 11 x64 用户可在 [GitHub Releases](https://github.com/AsamiAkito
 
 1. 安装 **Python 3.10 或更新版本**：<https://www.python.org/downloads/windows/>
    （安装时勾选 **Add python.exe to PATH**）
-2. 下载本项目：右侧 **Releases** 里下载 `wisland-x.y.z.zip` 并解压
-   （或 `git clone https://github.com/AsamiAkito/wisland.git`）。
+2. 获取本项目源码：运行 `git clone https://github.com/null1210/wisland.git`，或在仓库页面点击 **Code → Download ZIP** 后解压。
    路径里最好不要有特殊字符。
 3. 双击 **`setup.bat`**：自动创建 `.venv`、补齐 pip、安装依赖（PyPI 连不上时自动改用清华镜像），需要几分钟。
 4. 双击 **`wisland.vbs`** 启动。还没运行过 `setup.bat` 时，它会提示并帮你运行。
@@ -91,4 +92,11 @@ Windows 10 / 11 x64 用户可在 [GitHub Releases](https://github.com/AsamiAkito
 
 ---
 
-实时字幕与单词本流水线移植自 [YishengTranslator-White](https://github.com/kayson-39/YishengTranslator-White)（MIT）。多语言识别使用 SenseVoice；中国省市区县索引提取自 [AreaCity-JsSpider-StatsGov](https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov) 的开源三级中心坐标数据（版本 2025.251231.260403，仅保留名称、层级与中心点）。MIT License.
+## 来源与致谢
+
+- **原项目**：[AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)，作者 [AsamiAkito](https://github.com/AsamiAkito) 及 wisland contributors，MIT License（Copyright (c) 2026 wisland contributors，完整许可见 [LICENSE](LICENSE)）。
+- **本仓库**：[null1210/wisland](https://github.com/null1210/wisland)，在原项目基础上进行了二改，包括液态玻璃主题、多邮箱提醒、微信消息预览、文件传输暂存、下载进度联动、免费翻译、移除股票 / 用量页面及稳定性修复等。修改说明与完整声明见 [NOTICE.md](NOTICE.md)。
+- 实时字幕与单词本流水线移植自 [YishengTranslator-White](https://github.com/kayson-39/YishengTranslator-White)（MIT，Copyright (c) 2026 kayson-39，见 [wisland/live/LICENSE-YishengTranslator.txt](wisland/live/LICENSE-YishengTranslator.txt)）。
+- 多语言识别使用 SenseVoice；中国省市区县索引提取自 [AreaCity-JsSpider-StatsGov](https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov) 的开源三级中心坐标数据（版本 2025.251231.260403，仅保留名称、层级与中心点）。
+
+MIT License.
