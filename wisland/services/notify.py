@@ -6,12 +6,14 @@
   B. UI 收到 HSHELL_FLASH 时调用 on_flash(hwnd)，按进程名映射（8 秒内同类去重）。
   C. 邮件兜底：每 20 秒检查 Thunderbird 各账户 INBOX mbox 文件是否变大。
 
-隐私：不对外暴露消息正文；邮件连发件人都不带。QQ/微信 仅可选带 "sender"（toast 第一行文字）。
+隐私：正文只保留在本机内存中，用户悬停消息预览时才展开显示；不上传、不写入日志。
+邮件不显示发件人；任务栏闪烁本身不含正文，会显示说明文字。
 """
 from __future__ import annotations
 
 import configparser
 import ctypes
+import html
 import os
 import re
 import sqlite3
@@ -48,19 +50,34 @@ def filetime_to_epoch(ft) -> float:
 _TEXT_RE = re.compile(r"<text\b[^>]*>(.*?)</text>", re.S | re.I)
 
 
-def toast_first_text(payload) -> str:
-    """toast XML 的第一个 <text>（通常是发送者 / 群名）。解析失败返回空串。"""
+def toast_texts(payload) -> list[str]:
+    """按顺序提取 Toast 的全部 <text>：通常第一项是发送者，后续是标题 / 正文。"""
     try:
         s = payload.decode("utf-8", "replace") if isinstance(payload, (bytes, bytearray)) else str(payload or "")
-        m = _TEXT_RE.search(s)
-        if not m:
-            return ""
-        t = re.sub(r"<[^>]+>", "", m.group(1))
-        t = (t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
-             .replace("&apos;", "'").replace("&amp;", "&")).strip()
-        return t[:40]
+        out = []
+        for m in _TEXT_RE.finditer(s):
+            t = html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip()
+            if t:
+                out.append(t[:500])
+        return out
     except Exception:  # noqa: BLE001
-        return ""
+        return []
+
+
+def toast_first_text(payload) -> str:
+    """toast XML 的第一个 <text>（通常是发送者 / 群名）。解析失败返回空串。"""
+    items = toast_texts(payload)
+    return items[0][:40] if items else ""
+
+
+def toast_body(payload) -> str:
+    """除发送者外的通知内容；仅保存在本机内存，用于用户主动悬停查看。"""
+    items = toast_texts(payload)
+    body = []
+    for text in items[1:]:
+        if text not in body:
+            body.append(text)
+    return "\n".join(body)[:500]
 
 
 # ---------------- hwnd -> exe ----------------
@@ -299,10 +316,12 @@ class NotifyService(QtCore.QObject):
                 kind = m.get("kind", "other")
                 d = {"kind": kind, "name": m.get("name", kind), "source": "toast",
                      "time": filetime_to_epoch(arrival)}
-                if kind in ("qq", "wechat"):
-                    s = toast_first_text(payload)
-                    if s:
-                        d["sender"] = s
+                texts = toast_texts(payload)
+                if kind != "mail" and texts:
+                    d["sender"] = texts[0][:40]
+                body = toast_body(payload)
+                if body:
+                    d["text"] = body
                 self._emit(d)
             except Exception:  # noqa: BLE001
                 continue

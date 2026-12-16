@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import httpx
 
 from .http_util import make_client
+from wisland.core.languages import language_name
 from wisland.services.usage import record_usage
 
 OnDelta = Optional[Callable[[str], None]]
@@ -67,29 +68,31 @@ def _timeout(callback, default):
     return httpx.Timeout(default, connect=min(8.0, default), read=read)
 
 
-# 固定的系统提示放在最前面，DeepSeek 会命中前缀缓存（输入价格约为原价 2%）
-SYSTEM_PROMPT = (
-    "你是日本动画的日译中字幕翻译。把用户给出的一句日语台词译成简体中文字幕。\n"
-    "要求：\n"
-    "1. 只输出译文，不加解释、注音、原文、引号或说话人。\n"
-    "2. 口语化、简洁，符合中文字幕习惯；保留语气、情绪、时态、否定和疑问。\n"
-    "3. 保留角色口癖与人设语气（如「〜にゃ」→喵、「〜ですわ」大小姐腔、「〜のじゃ」老派口吻、「〜っス」后辈腔），用自然的中文表达，不要抹平。\n"
-    "4. 名台词、作品专有名词、招式名使用中文圈通行译法（如「全集中・水の呼吸」→全集中·水之呼吸，「知らない天井だ」→陌生的天花板）。\n"
-    "5. 网络用语与俚语按语境意译：草→笑死，エモい→戳心/好有感觉，推し→本命/推，尊い→太神了，ワンチャン→有戏，陰キャ→阴角，"
-    "やばい按褒贬选「绝了/不妙」。\n"
-    "6. 谐音梗、双关尽量用中文谐音或保留笑点，实在不行就意译。\n"
-    "7. 原文省略主语时不擅自补出，句子没说完时保留未完成的语气。\n"
-    "8. 上文仅用于理解指代和语气，不要翻译上文。"
-)
+def system_prompt(source_lang: str = "auto", target_lang: str = "zh") -> str:
+    source = language_name(source_lang, source=True)
+    target = language_name(target_lang)
+    return (
+        f"你是多语言实时字幕翻译。把用户给出的{source}台词译成{target}字幕。\n"
+        "要求：\n"
+        "1. 只输出译文，不加解释、注音、原文、引号或说话人；自动识别时先判断语言。\n"
+        "2. 口语化、简洁，符合目标语言字幕习惯；保留语气、情绪、时态、否定、疑问和角色口癖。\n"
+        "3. 作品专有名词、招式名使用目标语言通行译法；网络用语、俚语和谐音梗按语境自然表达。\n"
+        "4. 原文省略主语时不擅自补出，句子没说完时保留未完成的语气。\n"
+        "5. 上文仅用于理解指代和语气，不要翻译上文。"
+    )
 
 
-def build_messages(text: str, context: list[str]) -> list[dict]:
+# 兼容旧的外部引用；实际请求按当前语言对生成提示词。
+SYSTEM_PROMPT = system_prompt()
+
+
+def build_messages(text: str, context: list[str], source_lang: str = "auto", target_lang: str = "zh") -> list[dict]:
     parts = []
     ctx = [c for c in context if c]
     if ctx:
         parts.append("【上文】\n" + "\n".join(ctx[-3:]))
     parts.append("【台词】\n" + text)
-    return [{"role": "system", "content": SYSTEM_PROMPT},
+    return [{"role": "system", "content": system_prompt(source_lang, target_lang)},
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -133,18 +136,21 @@ class Translator:
     def model(self) -> str:
         return str(self.config.get("translate.model", "deepseek-flash") or "deepseek-flash")
 
-    def translate(self, text: str, context: list[str], on_delta: OnDelta = None, **_ignored) -> str:
+    def translate(self, text: str, context: list[str], on_delta: OnDelta = None,
+                  source_lang: str | None = None, target_lang: str | None = None, **_ignored) -> str:
         self.last_usage = {}
         text = (text or "").strip()
         if not text:
             return ""
+        source = source_lang or str(self.config.get("asr.language", "ja") or "ja")
+        target = target_lang or str(self.config.get("translate.target_lang", "zh") or "zh")
         key = str(self.config.get("translate.api_key", "") or "").strip()
         if not key:
             raise RuntimeError("未设置 DeepSeek API Key")
         base = str(self.config.get("translate.base_url", "") or DEFAULT_BASE_URL).rstrip("/")
         payload = {
             "model": self.model,
-            "messages": build_messages(text, context),
+            "messages": build_messages(text, context, source, target),
             "temperature": 1.0,
             "thinking": {"type": "disabled"},   # 字幕翻译不需要推理：更快、更省
             "max_tokens": 200,

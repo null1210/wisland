@@ -34,7 +34,11 @@ class EdgeStripTests(unittest.TestCase):
                     else:
                         outside.setX(round(bounds.right() + 1 if edge == "left" else bounds.left() - 1))
                     self.assertEqual(canvas.pixelColor(outside).alpha(), 0)
-                    self.assertFalse(island._inside(outside + island._win_origin))
+                    # 4px 细条本身太窄，鼠标擦边就判不到；判定范围朝内侧放宽几像素，但远处仍不响应
+                    sign = 1 if edge in ("left", "top") else -1
+                    step = QtCore.QPoint(0, sign) if edge in ("top", "bottom") else QtCore.QPoint(sign, 0)
+                    self.assertTrue(island._inside(outside + step * 3 + island._win_origin))
+                    self.assertFalse(island._inside(outside + step * 10 + island._win_origin))
                     center = bounds.center().toPoint() + island._win_origin
                     with patch.object(QtGui.QCursor, "pos", return_value=center), \
                             patch("wisland.ui.island.user32.GetAsyncKeyState", return_value=0):

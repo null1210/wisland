@@ -454,7 +454,7 @@ class WeatherPage(Page):
         self.chip_row.setContentsMargins(0, 0, 0, 0)
         self.add_btn = IconButton(G.ADD, 28, 12, "添加城市")
         self.add_btn.clicked.connect(self._start_add)
-        self.add_edit = LineEdit("城市名")
+        self.add_edit = LineEdit("城市 / 区 / 县，可带省市")
         self.add_edit.setFixedWidth(220)
         self.add_edit.setFixedHeight(30)
         self.add_edit.hide()
@@ -627,9 +627,30 @@ class WeatherPage(Page):
     def _do_add(self):
         q = self.add_edit.text().strip()
         if q:
-            self.msg.setText(f"正在查找 {q}…")
-            self.ctx.weather.add_city(q)
+            self.msg.setText(f"正在查找 {q} 的省 / 市 / 区县…")
+            self.ctx.weather.search_city(q, self._city_results)
         self._end_add()
+
+    def _city_results(self, query: str, items: list):
+        """展示全部匹配结果，用户可直接选区县；同名地区也能凭行政层级区分。"""
+        from .system import styled_menu
+        if not items:
+            self._added(False, f"找不到 {query}，可试试「区县名 + 市名」")
+            return
+        m = styled_menu(self)
+        self._add_menu = m
+        m.addAction("选择要添加的城市 / 区县").setEnabled(False)
+        from ...services.weather import place_name
+        for g in items[:8]:
+            name = place_name(g)
+            feature = {"PPLA": "省会", "PPLA2": "地级市", "PPLA3": "区县",
+                       "ADM3": "区县", "ADM2": "行政区"}.get(g.get("feature_code"), "地点")
+            a = m.addAction(f"{name}    · {feature}")
+            a.triggered.connect(lambda _=False, place=g: self.ctx.weather.add_city_result(query, place))
+        if self.island:
+            self.island.locks.add("menu")
+            m.aboutToHide.connect(lambda: self.island.locks.discard("menu"))
+        m.popup(QtGui.QCursor.pos())
 
     def _added(self, ok: bool, text: str):
         self.msg.setText(text)

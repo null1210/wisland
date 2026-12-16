@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""唯一的日语语音识别引擎：Parakeet 0.6B INT8。"""
+"""离线语音识别：日语 Parakeet，或中英日韩粤语 SenseVoice。"""
 from __future__ import annotations
 
+import re
 import threading
 import time
 import wave
@@ -11,10 +12,21 @@ from pathlib import Path
 import numpy as np
 
 from .paths import MODELS
-from .audio import normalize_gain
 
 
-MODEL_DIR = MODELS / "parakeet-ja-0.6b-int8"
+PARAKEET_DIR = MODELS / "parakeet-ja-0.6b-int8"
+SENSEVOICE_DIR = MODELS / "sense-voice-zh-en-ja-ko-yue-int8"
+MODEL_DIR = PARAKEET_DIR  # 兼容旧的外部引用
+_TAG_RE = re.compile(r"<\|(?:zh|en|ja|ko|yue|nospeech|Speech|NEUTRAL|HAPPY|SAD|ANGRY|BGM|Applause|Laughter|woitn|withitn)\|>", re.I)
+
+
+def clean_sense_voice_text(text: str) -> str:
+    """移除 SenseVoice 的语言 / 情绪 / 声学事件标签，只留下字幕正文。"""
+    return _TAG_RE.sub("", text or "").strip()
+
+
+def engine_for_language(language: str) -> str:
+    return "parakeet" if (language or "ja") == "ja" else "sensevoice"
 
 
 @dataclass
@@ -28,7 +40,25 @@ class AsrResult:
         return self.seconds / self.audio_seconds if self.audio_seconds > 0 else 0.0
 
 
-class _Parakeet:
+class _OfflineASR:
+    def transcribe(self, samples: np.ndarray) -> AsrResult:
+        from .audio import normalize_gain  # 仅在真正识别时加载系统音频后端
+
+        self.load()
+        started = time.perf_counter()
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(16000, normalize_gain(samples))
+        self._recognizer.decode_stream(stream)
+        text = self.clean(stream.result.text.strip())
+        seconds = time.perf_counter() - started
+        return AsrResult(text=text, seconds=seconds, audio_seconds=len(samples) / 16000)
+
+    @staticmethod
+    def clean(text: str) -> str:
+        return text
+
+
+class _Parakeet(_OfflineASR):
     def __init__(self, num_threads: int):
         self.num_threads = num_threads
         self._recognizer = None
@@ -38,30 +68,47 @@ class _Parakeet:
             return
         import sherpa_onnx
 
-        model = MODEL_DIR / "model.int8.onnx"
-        tokens = MODEL_DIR / "tokens.txt"
+        model = PARAKEET_DIR / "model.int8.onnx"
+        tokens = PARAKEET_DIR / "tokens.txt"
         if not (model.is_file() and tokens.is_file()):
-            raise FileNotFoundError("日语识别模型不完整，请重新安装软件")
+            raise FileNotFoundError("日语识别模型不完整，请重新下载")
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
             model=str(model), tokens=str(tokens), num_threads=self.num_threads,
         )
 
-    def transcribe(self, samples: np.ndarray) -> AsrResult:
-        self.load()
-        started = time.perf_counter()
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(16000, normalize_gain(samples))
-        self._recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
-        seconds = time.perf_counter() - started
-        return AsrResult(text=text, seconds=seconds, audio_seconds=len(samples) / 16000)
+
+class _SenseVoice(_OfflineASR):
+    def __init__(self, num_threads: int, language: str = "auto"):
+        self.num_threads = num_threads
+        self.language = language if language in ("auto", "zh", "en", "ja", "ko", "yue") else "auto"
+        self._recognizer = None
+
+    def load(self) -> None:
+        if self._recognizer is not None:
+            return
+        import sherpa_onnx
+
+        model = SENSEVOICE_DIR / "model.int8.onnx"
+        tokens = SENSEVOICE_DIR / "tokens.txt"
+        if not (model.is_file() and tokens.is_file()):
+            raise FileNotFoundError("多语言识别模型不完整，请重新下载")
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model), tokens=str(tokens), num_threads=self.num_threads,
+            language=self.language, use_itn=True,
+        )
+
+    @staticmethod
+    def clean(text: str) -> str:
+        return clean_sense_voice_text(text)
 
 
 class FinalASR:
-    """保留原统一入口，内部固定使用 Parakeet，旧配置不会再切换模型。"""
+    """统一识别入口；engine 保留给旧配置，language 决定默认模型。"""
 
-    def __init__(self, engine: str = "parakeet", num_threads: int = 6, cloud=None):  # noqa: ARG002
-        self.engine = "parakeet"
+    def __init__(self, engine: str | None = None, num_threads: int = 6, cloud=None,  # noqa: ARG002
+                 language: str = "ja"):
+        self.language = language or "ja"
+        self.engine = engine or engine_for_language(self.language)
         self.num_threads = num_threads
         self._impl = None
         self._lock = threading.RLock()
@@ -69,7 +116,8 @@ class FinalASR:
     def load(self) -> None:
         with self._lock:
             if self._impl is None:
-                impl = _Parakeet(self.num_threads)
+                cls = _Parakeet if self.engine == "parakeet" else _SenseVoice
+                impl = cls(self.num_threads) if self.engine == "parakeet" else cls(self.num_threads, self.language)
                 impl.load()
                 self._impl = impl
 
@@ -79,11 +127,10 @@ class FinalASR:
             return self._impl.transcribe(samples)
 
     @staticmethod
-    def available(engine: str = "parakeet") -> bool:
-        return engine == "parakeet" and all(
-            (MODEL_DIR / filename).is_file()
-            for filename in ("model.int8.onnx", "tokens.txt")
-        )
+    def available(engine: str = "parakeet", language: str | None = None) -> bool:
+        engine = engine or engine_for_language(language or "ja")
+        folder = PARAKEET_DIR if engine == "parakeet" else SENSEVOICE_DIR
+        return all((folder / filename).is_file() for filename in ("model.int8.onnx", "tokens.txt"))
 
 
 def decode_wav(path: str | Path) -> np.ndarray:

@@ -59,6 +59,45 @@ class _Tee:
 
 
 os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
+
+# 崩溃取证：pythonw 没有控制台，native 崩溃默认什么都不留，闪退之后无从查起。
+# crash.log 只记启动/退出/未捕获异常/段错误栈，正常运行时几乎不写。
+import atexit
+import datetime
+import faulthandler
+import threading
+
+_crash = open(os.path.join(ROOT, "data", "crash.log"), "a", encoding="utf-8", buffering=1)
+faulthandler.enable(file=_crash, all_threads=True)
+
+
+def _note(tag, text=""):
+    try:
+        _crash.write("[%s] %s %s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tag, text))
+        _crash.flush()
+        os.fsync(_crash.fileno())
+    except Exception:
+        pass
+
+
+def _uncaught(tp, val, tb):
+    _note("UNCAUGHT")
+    traceback.print_exception(tp, val, tb, file=_crash)
+    _crash.flush()
+    traceback.print_exception(tp, val, tb)          # 同时留在 wisland.log 里
+
+
+def _thread_uncaught(args):
+    _note("THREAD-UNCAUGHT", str(getattr(args.thread, "name", "?")))
+    traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback, file=_crash)
+    _crash.flush()
+
+
+sys.excepthook = _uncaught
+threading.excepthook = _thread_uncaught
+atexit.register(lambda: _note("EXIT", "normal"))
+_note("START", "pid=%d" % os.getpid())
+
 _log = open(os.path.join(ROOT, "data", "wisland.log"), "a", encoding="utf-8", buffering=1)
 sys.stdout = _Tee(sys.stdout, _log)
 sys.stderr = _Tee(sys.stderr, _log)

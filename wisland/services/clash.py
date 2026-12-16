@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Clash Verge Rev（mihomo 内核）状态与控制。
+"""代理客户端状态与控制：mihomo 系（Clash Verge / Clash for Windows / Mihomo Party /
+Clash Nyanpasu / FlClash）+ v2rayN。
 
-传输：先试 HTTP external-controller（0.6s 内能连上才用），否则走 Windows 命名管道
-（\\\\.\\pipe\\verge-mihomo-*），在管道上手写 HTTP/1.1（Connection: close）。选择结果会缓存，失败时重新探测。
+传输：先读各路客户端的 config.yaml 拿 external-controller/secret，0.6s 内连得上就走 HTTP；
+连不上再试 Windows 命名管道（\\\\.\\pipe\\verge-mihomo-*），在管道上手写 HTTP/1.1。
+都不行时按进程名认人：v2rayN 没有控制 API，只提供「系统代理开关」。
 
 信号 updated(dict):
-  {ok, error, running, mode('rule'|'global'|'direct'), tun(bool), up, down (B/s), conns,
-   group, node, nodes:[names], delay(ms|None), sysproxy(bool), transport('http'|'pipe'|'')}
+  {ok, error, running, client('Clash Verge'|'v2rayN'|...), caps{mode,node,tun},
+   mode('rule'|'global'|'direct'), tun(bool), up, down (B/s), conns,
+   group, node, nodes:[names], delay(ms|None), sysproxy(bool), transport}
 """
 from __future__ import annotations
 
 import ctypes
 import json
 import os
+import subprocess
 import threading
 import time
 import winreg
@@ -30,6 +34,51 @@ INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 SKIP_GROUPS = {"GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
 GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 DELAY_URL = "http://www.gstatic.com/generate_204"
+COMMON_PORTS = (9090, 9097, 9091, 6170, 9095, 6756, 7890)
+
+# 显示名 / 进程名 / 配置目录 / 常见控制端口
+CLIENTS = (
+    ("Clash Verge", "clash-verge.exe",
+     (r"%APPDATA%\io.github.clash-verge-rev.clash-verge-rev",
+      r"%LOCALAPPDATA%\io.github.clash-verge-rev.clash-verge-rev"),
+     ("config.yaml", "clash-verge.yaml", "verge.yaml"), (9097,)),
+    ("Clash for Windows", "clash for windows.exe",
+     (r"%USERPROFILE%\.config\clash",), ("config.yaml",), (9090,)),
+    ("Mihomo Party", "mihomo-party.exe",
+     (r"%APPDATA%\mihomo-party",), ("config.yaml", "config.yml"), (9090,)),
+    ("Clash Nyanpasu", "clash-nyanpasu.exe",
+     (r"%APPDATA%\moe.elaina.clash.nyanpasu",), ("config.yaml",), (9090,)),
+    ("FlClash", "flclash.exe",
+     (r"%APPDATA%\FlClash",), ("config.yaml",), (9090,)),
+)
+V2RAYN_EXES = ("v2rayn.exe", "v2ray.exe")
+
+
+def _expand(p: str) -> str:
+    return os.path.expandvars(os.path.expanduser(p))
+
+
+def running_exes() -> set[str]:
+    """当前进程名（小写）。tasklist 一次约 20~40ms，调用方自己缓存。"""
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                             timeout=2.5, creationflags=0x08000000).stdout
+    except Exception:  # noqa: BLE001
+        return set()
+    names = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        exe = line[1:].split('"', 1)[0].strip().lower()
+        if exe:
+            names.add(exe)
+    return names
+
+
+def _caps(api: bool) -> dict:
+    """哪些能力可用：没有控制 API 的客户端只能开关系统代理。"""
+    return {"mode": api, "node": api, "tun": api, "delay": api}
 
 
 class ClashError(Exception):
@@ -182,6 +231,8 @@ class ClashService(QtCore.QObject):
         self._pipe_cfg = ""
         self._transport: str = ""   # 'http' | 'pipe' | ''
         self._pipe = ""
+        self._client = ""            # 显示名：Clash Verge / Mihomo Party / v2rayN ...
+        self._port = 0               # 系统代理要写的本地端口
         self._http = httpx.Client(timeout=httpx.Timeout(3.0, connect=0.6), trust_env=False)
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -190,6 +241,7 @@ class ClashService(QtCore.QObject):
         self._last_totals: tuple[float, int, int] | None = None
         self._last_proxies_t = 0.0
         self._proxy_info: dict = {"group": "", "node": "", "nodes": [], "delay": None}
+        self._procs_cache: tuple[float, set[str]] = (0.0, set())
         self.last: dict = {}
 
     # ---------- lifecycle ----------
@@ -205,26 +257,65 @@ class ClashService(QtCore.QObject):
         self._wake.set()
 
     # ---------- config / transport ----------
+    def _read_yaml(self, path: str) -> dict:
+        try:
+            import yaml
+            with open(path, encoding="utf-8") as f:
+                return yaml.safe_load(f) or {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _config_dirs(self):
+        """给个顺序：用户手填的目录 → 各客户端默认目录。"""
+        out = []
+        custom = expand(cfg.get("clash.config_dir") or "")
+        if custom:
+            out.append((custom, "Mihomo"))
+        for name, _exe, dirs, _files, _ports in CLIENTS:
+            for d in dirs:
+                out.append((_expand(d), name))
+        return out
+
     def _load_config(self):
-        d = expand(cfg.get("clash.config_dir") or "")
-        for name in ("config.yaml", "clash-verge.yaml"):
-            p = os.path.join(d, name)
-            if not os.path.exists(p):
+        self._client = self._client or ""
+        for d, who in self._config_dirs():
+            if not d or not os.path.isdir(d):
                 continue
-            try:
-                import yaml
-                with open(p, encoding="utf-8") as f:
-                    c = yaml.safe_load(f) or {}
-            except Exception:  # noqa: BLE001
-                continue
-            self._secret = str(c.get("secret") or "")
-            self._controller = str(c.get("external-controller") or "")
-            self._pipe_cfg = str(c.get("external-controller-pipe") or "")
-            return
+            for name in ("config.yaml", "clash-verge.yaml", "verge.yaml", "config.yml"):
+                p = os.path.join(d, name)
+                if not os.path.exists(p):
+                    continue
+                c = self._read_yaml(p)
+                if not c:
+                    continue
+                self._secret = str(c.get("secret") or self._secret)
+                ctrl = str(c.get("external-controller") or "")
+                if ctrl:
+                    self._controller = ctrl
+                    self._client = self._client or who
+                self._pipe_cfg = str(c.get("external-controller-pipe") or "")
+                port = c.get("mixed-port") or c.get("port")
+                if port:
+                    try:
+                        self._port = int(port)
+                    except (TypeError, ValueError):
+                        pass
+                if ctrl or self._pipe_cfg:
+                    return
+
+    def _procs(self) -> set[str]:
+        now = time.monotonic()
+        t, names = self._procs_cache
+        if now - t < 8.0:
+            return names
+        names = running_exes()
+        self._procs_cache = (now, names)
+        return names
 
     def _detect(self):
         self._load_config()
         self._transport = ""
+        # 1) 配置文件里写的 external-controller
         if self._controller:
             host = self._controller
             if host.startswith(":"):
@@ -232,16 +323,66 @@ class ClashService(QtCore.QObject):
             host = host.replace("0.0.0.0", "127.0.0.1")
             try:
                 r = self._http.get(f"http://{host}/version", headers=self._auth(),
-                                   timeout=httpx.Timeout(1.0, connect=0.6))
+                                   timeout=httpx.Timeout(0.8, connect=0.5))
                 if r.status_code < 500:
                     self._controller = host
                     self._transport = "http"
+                    self._client = self._client or "Mihomo"
                     return
             except Exception:  # noqa: BLE001
                 pass
+        # 2) 命名管道（Verge 系走这条最快，不必先扫端口）
         self._pipe = find_pipe(self._pipe_cfg)
         if self._pipe:
             self._transport = "pipe"
+            self._client = self._client or "Clash Verge"
+            self._resolve_name()
+            return
+        # 3) 常见端口扫一遍（各家默认端口不同，用户也可能改过）；15 秒内不重复扫，免得空转
+        now = time.monotonic()
+        do_scan = now - getattr(self, "_scan_t", 0.0) > 15.0
+        if do_scan:
+            self._scan_t = now
+            ports = list(COMMON_PORTS)
+            for _name, _exe, _dirs, _files, ps in CLIENTS:
+                ports = list(dict.fromkeys(ports + list(ps)))
+            for port in ports:
+                host = f"127.0.0.1:{port}"
+                try:
+                    r = self._http.get(f"http://{host}/version", headers=self._auth(),
+                                       timeout=httpx.Timeout(0.22, connect=0.18))
+                    if r.status_code < 500:
+                        self._controller = host
+                        self._transport = "http"
+                        self._client = self._client or "Mihomo"
+                        self._resolve_name()
+                        if not self._port:
+                            self._port = port
+                        return
+                except Exception:  # noqa: BLE001
+                    continue
+        # 4) 没有 API 的客户端：v2rayN 只能给系统代理开关
+        names = self._procs()
+        if any(n in names for n in V2RAYN_EXES):
+            self._transport = "v2rayn"
+            self._client = "v2rayN"
+            self._port = int(cfg.get("clash.v2rayn_port") or 10809)
+
+    def _resolve_name(self):
+        """名字以「正在跑的进程」为准：配置文件里的目录名可能是通用的 Mihomo。"""
+        who = self._guess_client()
+        if who != "Mihomo 内核":
+            self._client = who
+
+    def _guess_client(self) -> str:
+        names = self._procs()
+        for who, exe, _dirs, _files, _ports in CLIENTS:
+            if exe in names:
+                return who
+        for who, exe, _dirs, _files, _ports in CLIENTS:
+            if exe.split(".")[0] in {n.split(".")[0] for n in names}:
+                return who
+        return "Mihomo 内核"
 
     def _auth(self) -> dict:
         return {"Authorization": f"Bearer {self._secret}"} if self._secret else {}
@@ -253,7 +394,9 @@ class ClashService(QtCore.QObject):
                 self._detect()
             transport = self._transport
         if not transport:
-            raise ClashError("Clash 未运行")
+            raise ClashError("代理客户端未运行")
+        if transport == "v2rayn":
+            raise ClashError("该客户端没有控制接口")
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         try:
             if transport == "http":
@@ -292,17 +435,44 @@ class ClashService(QtCore.QObject):
             try:
                 d = self._poll()
             except Exception as e:  # noqa: BLE001
-                en, _ = read_sysproxy()
+                en, srv = read_sysproxy()
                 self._last_totals = None
                 down_err = isinstance(e, (FileNotFoundError, httpx.ConnectError)) or "未运行" in str(e)
-                d = {"ok": False, "error": "Clash 未运行" if down_err else f"Clash 连接失败：{str(e)[:60]}",
-                     "running": False, "mode": "", "tun": False, "up": 0, "down": 0, "conns": 0,
-                     "group": "", "node": "", "nodes": [], "delay": None, "sysproxy": en, "transport": ""}
+                # 没有控制 API 的客户端（v2rayN）：有进程在跑就只报系统代理状态
+                try:
+                    extra = self._fallback(en)
+                except Exception:  # noqa: BLE001
+                    extra = None
+                if extra is not None:
+                    d = extra
+                else:
+                    name = self._client or "代理客户端"
+                    d = {"ok": False, "error": f"{name} 未运行" if down_err else f"{name} 连接失败：{str(e)[:60]}",
+                         "running": False, "client": self._client, "caps": _caps(False),
+                         "mode": "", "tun": False, "up": 0, "down": 0, "conns": 0,
+                         "group": "", "node": "", "nodes": [], "delay": None, "sysproxy": en,
+                         "srv": srv, "transport": ""}
             self.last = d
             self.updated.emit(d)
             wait = (1.0 if d.get("ok") else 3.0) - (time.monotonic() - t0)
             self._wake.wait(max(0.05, wait))
             self._wake.clear()
+
+    def _fallback(self, sysproxy: bool):
+        """API 不可用时的降级态：认进程，能控的只有系统代理。"""
+        names = self._procs()
+        for who, exe, _dirs, _files, _ports in CLIENTS:
+            if exe in names or exe.split(".")[0] in {n.split(".")[0] for n in names}:
+                return {"ok": True, "error": "", "running": True, "client": who, "caps": _caps(False),
+                        "mode": "", "tun": False, "up": 0, "down": 0, "conns": 0,
+                        "group": "", "node": "", "nodes": [], "delay": None,
+                        "sysproxy": sysproxy, "transport": "proc"}
+        if any(n in names for n in V2RAYN_EXES):
+            return {"ok": True, "error": "", "running": True, "client": "v2rayN", "caps": _caps(False),
+                    "mode": "", "tun": False, "up": 0, "down": 0, "conns": 0,
+                    "group": "", "node": "", "nodes": [], "delay": None,
+                    "sysproxy": sysproxy, "transport": "v2rayn"}
+        return None
 
     def _poll(self) -> dict:
         conf = self._request("GET", "/configs") or {}
@@ -325,12 +495,13 @@ class ClashService(QtCore.QObject):
                 self._last_proxies_t = time.time()
             except Exception:  # noqa: BLE001
                 pass
-        en, _srv = read_sysproxy()
+        en, srv = read_sysproxy()
         pi = self._proxy_info
-        return {"ok": True, "error": "", "running": True, "mode": mode, "tun": tun,
+        return {"ok": True, "error": "", "running": True, "client": self._client or "Mihomo",
+                "caps": _caps(True), "mode": mode, "tun": tun,
                 "up": up, "down": down, "conns": len(conn.get("connections") or []),
                 "group": pi.get("group", ""), "node": pi.get("node", ""), "nodes": list(pi.get("nodes", [])),
-                "delay": pi.get("delay"), "sysproxy": en, "transport": self._transport}
+                "delay": pi.get("delay"), "sysproxy": en, "srv": srv, "transport": self._transport}
 
     @staticmethod
     def _last_delay(proxies: dict, name: str, depth: int = 0):
@@ -396,11 +567,16 @@ class ClashService(QtCore.QObject):
         run_bg(work, on_done=lambda ms: (cb(ms), self._after_change()), on_error=lambda e: cb(None))
 
     def set_sysproxy(self, enable: bool):
+        port = int(self._port or cfg.get("clash.proxy_port") or 7897)
+
         def work():
-            write_sysproxy(enable, int(cfg.get("clash.proxy_port") or 7897))
+            write_sysproxy(enable, port)
         run_bg(work, on_done=self._after_change)
 
     def open_app(self):
         p = expand(cfg.get("clash.app") or "")
+        if not p and self._client == "v2rayN":
+            p = expand(cfg.get("clash.v2rayn_app") or "")
         if p:
             launch(p)
+

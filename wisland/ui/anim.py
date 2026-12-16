@@ -6,7 +6,7 @@ import math
 
 
 class Spring:
-    __slots__ = ("x", "v", "target", "k", "c", "eps")
+    __slots__ = ("x", "v", "target", "k", "c", "eps", "snap_eps")
 
     def __init__(self, value: float = 0.0, stiffness: float = 300.0, ratio: float = 0.8, eps: float = 0.05):
         self.x = float(value)
@@ -15,6 +15,7 @@ class Spring:
         self.k = stiffness
         self.c = 2.0 * ratio * math.sqrt(stiffness)
         self.eps = eps
+        self.snap_eps = 0.0   # >0 时：进到这么近就直接吸附到位，去掉指数长尾（亚像素，肉眼看不出）
 
     def tune(self, stiffness: float, ratio: float):
         self.k = stiffness
@@ -40,10 +41,27 @@ class Spring:
             a = -self.k * (self.x - self.target) - self.c * self.v
             self.v += a * h
             self.x += self.v * h
+        if self.snap_eps > 0 and abs(self.x - self.target) <= self.snap_eps and abs(self.v) <= 60:
+            self.x = self.target
+            self.v = 0.0
 
     @property
     def rest(self) -> bool:
         return abs(self.x - self.target) < self.eps and abs(self.v) < self.eps * 8
+
+
+def spring_for(duration: float, bounce: float = 0.4) -> tuple[float, float]:
+    """把「时长 + 弹跳」换算成弹簧参数 (stiffness, ratio)。
+
+    duration：从静止回到目标附近（2% 误差）大约需要的秒数；
+    bounce：0 = 到位就停、完全不弹，0.9 = 很弹。过冲量 ≈ exp(-πζ / √(1-ζ²))，
+    bounce=0.4 时 ζ≈0.64、约 7% 过冲，是"丝滑但看得出回弹"的手感。
+    """
+    d = clamp(float(duration), 0.08, 3.0)
+    b = clamp(float(bounce), 0.0, 0.9)
+    zeta = 1.0 - 0.9 * b                 # bounce -> 阻尼比
+    omega = 4.0 / (zeta * d)             # 2% 稳定时间 ≈ 4 / (ζω)
+    return omega * omega, zeta
 
 
 def lerp(a: float, b: float, t: float) -> float:

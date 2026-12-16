@@ -394,33 +394,6 @@ class LaunchIcon(Hoverable):
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, (self.item.get("name") or "?")[:1])
 
 
-class PetWidget(QtWidgets.QWidget):
-    """主页中间的大号小形象：眼睛跟随光标，鼠标靠近时开心。"""
-    def __init__(self, parent=None, scale: float = 2.3):
-        super().__init__(parent)
-        from ..compact import PetFace
-        self.face = PetFace()
-        self.scale = scale
-        self.setMinimumWidth(round(64 * scale))
-        self._t = QtCore.QTimer(self, interval=16, timeout=self.update)
-        self._t.setTimerType(Qt.TimerType.PreciseTimer)
-        theme.changed.connect(self.update)
-
-    def showEvent(self, e):
-        self._t.start()
-
-    def hideEvent(self, e):
-        self._t.stop()
-
-    def paintEvent(self, e):
-        p = painter(self)
-        c = QtCore.QRectF(self.rect()).center()
-        gc = QtCore.QPointF(self.mapToGlobal(c.toPoint()))
-        look = QtCore.QPointF(QtGui.QCursor.pos()) - gc
-        near = self.rect().adjusted(-24, -24, 24, 24).contains(self.mapFromGlobal(QtGui.QCursor.pos()))
-        self.face.paint(p, c.x(), c.y() - 4, self.scale, 1.0, look, near)
-
-
 class LaunchStrip(QtWidgets.QScrollArea):
     """启动器横条：应用多到放不下时，滚轮横向平滑滚动（不显示滚动条）。"""
     def __init__(self, parent=None):
@@ -461,7 +434,7 @@ class LaunchStrip(QtWidgets.QScrollArea):
 
 
 class HomePage(Page):
-    key, glyph, title, height = "home", G.HOME, "主页", 240
+    key, glyph, title, height = "home", G.HOME, "主页", 196
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -486,10 +459,10 @@ class HomePage(Page):
         self.strip = LaunchStrip()
         self.launch_row = self.strip.row
         self.build_launcher()
-        self.pet = PetWidget()
-        # 播放卡贴左、四个按钮贴右，各自收窄；中间整块留给小形象
+        self.strip.hide()                 # 快捷方式栏不再上屏：主页只保留播放卡 + 快捷操作
+        # 播放卡在左、快捷操作在右，中间只保留弹性间距。
         self.media.setFixedWidth(200)
-        lay = vbox(hbox(self.media, (self.pet, 1), gw, spacing=12), self.strip, spacing=8)
+        lay = vbox(None, hbox(self.media, None, gw, spacing=12), None, spacing=8)
         self.setLayout(lay)
 
     def build_launcher(self):
@@ -593,7 +566,8 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text())
             p.drawText(QtCore.QRectF(24, y, 80, 30), Qt.AlignmentFlag.AlignVCenter, r.get("name", ""))
             kind = r.get("kind")
-            desc = "新邮件" if kind == "mail" else (f"{r['sender']} 发来消息" if r.get("sender") else "新消息")
+            desc = "新邮件" if kind == "mail" and not r.get("text") else (
+                r.get("text") or (f"{r['sender']} 发来消息" if r.get("sender") else "新消息"))
             p.setFont(ui_font(12.5))
             p.setPen(theme.text2())
             p.drawText(QtCore.QRectF(100, y, self.width() - 170, 30), Qt.AlignmentFlag.AlignVCenter,
@@ -607,15 +581,19 @@ class HistoryList(QtWidgets.QWidget, Themed):
 class MessagesPage(Page):
     key, glyph, title, height = "msg", G.MESSAGE, "消息", 270
 
+    # 已知应用的中文名 / 图标；配置里出现新 kind 时也能自动补上（默认聊天图标）
+    APP_NAMES = {"wechat": "微信", "qq": "QQ", "mail": "邮件", "feishu": "飞书", "lark": "飞书",
+                 "dingtalk": "钉钉", "wxwork": "企业微信", "telegram": "Telegram",
+                 "discord": "Discord", "slack": "Slack", "teams": "Teams", "whatsapp": "WhatsApp",
+                 "line": "LINE", "signal": "Signal"}
+    APP_GLYPHS = {"mail": G.MAIL, "wechat": G.MESSAGE}
+
     def __init__(self, ctx):
         super().__init__(ctx)
-        self.tiles = {
-            "qq": AppTile("qq", "QQ", G.CHAT),
-            "wechat": AppTile("wechat", "微信", G.MESSAGE),
-            "mail": AppTile("mail", "邮件", G.MAIL),
-        }
-        for k, t in self.tiles.items():
-            t.clicked.connect(lambda k=k: self._open(k))
+        self.tiles: dict[str, AppTile] = {}
+        self._kinds: list[str] = []
+        self._grid = QtWidgets.QGridLayout()
+        self._grid.setSpacing(8)
         self.hist = HistoryList()
         sc = ScrollArea()
         lay = QtWidgets.QVBoxLayout(sc.inner)
@@ -625,7 +603,36 @@ class MessagesPage(Page):
         clear = PillButton("全部已读", G.CHECK, height=26)
         clear.clicked.connect(self._clear_all)
         head = hbox(None, clear)
-        self.setLayout(vbox(hbox(*self.tiles.values(), spacing=8), head, (sc, 1), spacing=8))
+        self.setLayout(vbox(self._grid, head, (sc, 1), spacing=8))
+        self._rebuild(["wechat", "qq", "mail"])
+
+    # --- 动态磁贴：固定微信/QQ/邮件，其他软件在出现未读时自动加进来 ---
+    def _names(self) -> dict:
+        out = dict(self.APP_NAMES)
+        for src in ("notify.toast_apps", "notify.flash_processes"):
+            for _k, v in (cfg.get(src) or {}).items():
+                kind = v.get("kind")
+                if kind and v.get("name"):
+                    out[kind] = v["name"]
+        return out
+
+    def _rebuild(self, kinds: list[str]):
+        if kinds == self._kinds:
+            return
+        self._kinds = list(kinds)
+        while self._grid.count():
+            it = self._grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+        self.tiles = {}
+        names = self._names()
+        for i, k in enumerate(kinds):
+            t = AppTile(k, names.get(k, k), self.APP_GLYPHS.get(k, G.CHAT))
+            t.clicked.connect(lambda k=k: self._open(k))
+            self.tiles[k] = t
+            self._grid.addWidget(t, i // 3, i % 3)
+        self.set_height(270 + 92 * max(0, (len(kinds) + 2) // 3 - 1))
 
     def _open(self, kind):
         self.ctx.notify.open(kind)
@@ -639,6 +646,9 @@ class MessagesPage(Page):
     def refresh(self):
         counts = self.ctx.notify.counts
         hist = list(self.ctx.notify.history)
+        base = ["wechat", "qq", "mail"]
+        extra = [k for k, n in counts.items() if n and k not in base]
+        self._rebuild(base + extra)
         for k, t in self.tiles.items():
             last = next((h for h in hist if h.get("kind") == k), None)
             t.set_count(counts.get(k, 0), time.strftime("%H:%M", time.localtime(last["time"])) if last else "")

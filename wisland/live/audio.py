@@ -7,7 +7,25 @@ from typing import Callable, List
 
 import numpy as np
 
-import soundcard as sc
+# Python 3.14 + cffi 的 Windows 组合可能找不到无扩展名的「ole32」。
+# soundcard 固定传这个名称；仅在导入期间补全为系统 DLL，不修改第三方包。
+import ctypes.util
+import os
+
+if os.name == "nt":
+    _find_library = ctypes.util.find_library
+
+    def _compatible_find_library(name):
+        found = _find_library(name)
+        return found or ("ole32.dll" if name == "ole32" else None)
+
+    ctypes.util.find_library = _compatible_find_library
+    try:
+        import soundcard as sc
+    finally:
+        ctypes.util.find_library = _find_library
+else:
+    import soundcard as sc
 import soxr
 
 TARGET_RATE = 16000

@@ -19,7 +19,110 @@ def painter(w: QtWidgets.QWidget) -> QtGui.QPainter:
     p.setRenderHint(AA)
     p.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
     p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-    return p
+    return AdaptivePainter(p, w)
+
+
+INK_LIGHT = QtGui.QColor(12, 17, 28)      # 浅底上的字：近黑墨蓝
+INK_DARK = QtGui.QColor(246, 250, 255)    # 深底上的字：近白
+
+
+_SAMPLE_CACHE = {"gen": -1, "map": {}}
+
+
+def _tone(col: QtGui.QColor) -> float:
+    return 0.2126 * col.redF() + 0.7152 * col.greenF() + 0.0722 * col.blueF()
+
+
+class AdaptivePainter:
+    """QPainter 薄包装：drawText 之前按「文字所在位置的背景亮度」决定用浅色还是深色字。
+
+    只拦 drawText —— 其它调用全部原样转发给真正的 QPainter，所以页面里的
+    setBrush / fillPath / setClipRect 等行为完全不变。
+    设计意图：液态玻璃是透的，同一块面板左边压在深色桌面、右边压着白色文档，
+    只按整块平均亮度换色会有一半看不清，所以逐条文字就地取样。
+    """
+
+    __slots__ = ("_p", "_w")
+
+    def __init__(self, p: QtGui.QPainter, w: QtWidgets.QWidget):
+        self._p = p
+        self._w = w
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
+
+    # ---- 取样 ----
+    def _lum_at(self, rect: QtCore.QRectF):
+        probe = theme.probe
+        if probe is None:
+            return None
+        w = self._w
+        pts = [rect.center()]
+        if rect.width() > 180:                     # 长条文字两端各取一次，防跨区误判
+            pts = [QtCore.QPointF(rect.left() + rect.width() * 0.2, rect.center().y()),
+                   QtCore.QPointF(rect.left() + rect.width() * 0.8, rect.center().y())]
+        gen = theme.probe_gen
+        cache = _SAMPLE_CACHE
+        if cache["gen"] != gen:
+            cache["gen"] = gen
+            cache["map"] = {}
+        total, n = 0.0, 0
+        for pt in pts:
+            try:
+                g = w.mapToGlobal(pt.toPoint())
+            except RuntimeError:
+                break
+            key = (g.x() >> 4, g.y() >> 4)         # 16px 网格，同格共用一次取样
+            v = cache["map"].get(key, -1.0)
+            if v < 0.0:
+                v = probe(g)
+                if v is None:
+                    continue
+                cache["map"][key] = v
+            total += v
+            n += 1
+        return total / n if n else None
+
+    @staticmethod
+    def _rect_of(args):
+        if not args:
+            return None
+        a = args[0]
+        if isinstance(a, QtCore.QRectF):
+            return QtCore.QRectF(a)
+        if isinstance(a, QtCore.QRect):
+            return QtCore.QRectF(a)
+        if isinstance(a, (QtCore.QPointF, QtCore.QPoint)):
+            return QtCore.QRectF(QtCore.QPointF(a), QtCore.QSizeF(1.0, 1.0))
+        if isinstance(a, (int, float)) and len(args) >= 2 and isinstance(args[1], (int, float)):
+            return QtCore.QRectF(a, args[1], 1.0, 1.0)
+        return None
+
+    def drawText(self, *args):
+        rect = self._rect_of(args)
+        if rect is None:
+            return self._p.drawText(*args)
+        pen = self._p.pen()
+        col = pen.color()
+        if col.alpha() < 8:
+            return self._p.drawText(*args)
+        lum = self._lum_at(rect)
+        if lum is None:
+            return self._p.drawText(*args)
+        tone = _tone(col)
+        ink = None
+        if tone >= 0.55 and lum >= 0.52:
+            ink = QtGui.QColor(INK_LIGHT)
+        elif tone <= 0.35 and lum <= 0.34:
+            ink = QtGui.QColor(INK_DARK)
+        if ink is None:
+            return self._p.drawText(*args)
+        ink.setAlpha(col.alpha())
+        self._p.setPen(ink)
+        try:
+            return self._p.drawText(*args)
+        finally:
+            self._p.setPen(pen)
 
 
 class Themed:

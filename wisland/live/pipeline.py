@@ -13,7 +13,8 @@ import numpy as np
 from PySide6 import QtCore
 
 from .paths import MODELS
-from .asr import FinalASR
+from .asr import FinalASR, engine_for_language
+from ..core.languages import ASR_LANGUAGE_NAMES
 from .audio import AudioCapture, normalize_gain
 from .segment import Segment
 from .translate import Translator, TranslationCancelled, TranslationStream
@@ -180,11 +181,14 @@ class Pipeline(QtCore.QThread):
     # ------------------------------------------------------------- 初始化
     def _setup(self) -> None:
         cfg = self.cfg
-        # 0) 先定下整句校对引擎：草稿要不要和它共用同一份模型实例，取决于这里
-        engine = "parakeet"
+        # 0) 日语沿用 Parakeet；自动识别 / 中 / 英 / 韩 / 粤语使用 SenseVoice。
+        language = str(cfg.get("asr.language", "ja") or "ja")
+        if language not in ASR_LANGUAGE_NAMES:
+            language = "ja"
+        engine = engine_for_language(language)
         cloud = {}
-        if not FinalASR.available(engine):
-            raise FileNotFoundError("日语识别模型不完整，请重新安装软件")
+        if not FinalASR.available(engine, language):
+            raise FileNotFoundError(f"{ASR_LANGUAGE_NAMES[language]}识别模型不完整，请重新下载")
         final_threads = int(cfg.get("asr.final_threads", 6))
         # 1) 实时出字：用唯一模型滚动识别
         want_mode = str(cfg.get("asr.draft_mode", "rolling"))
@@ -192,9 +196,9 @@ class Pipeline(QtCore.QThread):
             want_mode = "off"
         self._draft_mode = "off"
         if want_mode != "off":
-            self.sig_status.emit("正在加载日语识别模型…")
-            # 草稿和整句校对共用唯一模型和原生服务进程。
-            self._draft_engine = FinalASR("parakeet", num_threads=final_threads)
+            self.sig_status.emit(f"正在加载{ASR_LANGUAGE_NAMES[language]}识别模型…")
+            # 草稿和整句校对共用同一模型实例。
+            self._draft_engine = FinalASR(engine, num_threads=final_threads, language=language)
             self._draft_engine.load()
             self._draft_mode = "rolling"
         # 2) 静音检测
@@ -219,7 +223,7 @@ class Pipeline(QtCore.QThread):
             # 共用上面已经加载好的那一份（草稿 ≠ 校对只是两个用途，模型是同一个）
             self._final = self._draft_engine
         else:
-            self._final = FinalASR(engine, num_threads=final_threads, cloud=cloud)
+            self._final = FinalASR(engine, num_threads=final_threads, cloud=cloud, language=language)
         self._preload_final()
         if self._stop.is_set():
             return

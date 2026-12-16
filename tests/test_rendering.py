@@ -29,6 +29,7 @@ class RenderingTests(unittest.TestCase):
             expanded=True,
             sw=SimpleNamespace(rest=False),
             sh=SimpleNamespace(rest=False),
+            pos_s=SimpleNamespace(rest=True),
             body=QtCore.QRectF(180, 100, 640, 400),
             _win_origin=QtCore.QPoint(),
             path=body_path(QtCore.QRectF(180, 100, 640, 400), (0, 0, 30, 30)),
@@ -73,7 +74,8 @@ class RenderingTests(unittest.TestCase):
         timer.setInterval(33)
         rest = SimpleNamespace(rest=True)
         moving = SimpleNamespace(rest=False)
-        window = SimpleNamespace(timer=timer, mode="anchored", sw=moving, sh=rest, poke=rest)
+        window = SimpleNamespace(timer=timer, mode="anchored", sw=moving, sh=rest, poke=rest,
+                                 pos_s=SimpleNamespace(rest=True))
         window._set_frame_interval = lambda interval: Island._set_frame_interval(window, interval)
         with (
             patch.object(timer, "isActive", return_value=True),

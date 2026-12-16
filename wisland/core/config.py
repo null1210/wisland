@@ -26,16 +26,22 @@ DEFAULTS: dict = {
         "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
         "hover_expand_ms": 120,
         "collapse_delay_ms": 320,
+        "expand_duration_ms": 500,  # 展开动画时长：从胶囊长到面板大约用这么久（毫秒），越大越慢
+        "expand_bounce": 0.4,       # 展开动画的弹跳：0 = 到位就停，0.4 ≈ 7% 过冲（Q 弹），0.9 = 很弹
+        "msg_auto_open": True,      # 有未读消息时，悬停展开直接落到「消息」页；没有未读时展开主页
+        "msg_preview": True,        # 新消息到达时，收起态显示一条消息预览（来源 + 发送者 + 未读数）
+        "msg_preview_s": 8,         # 消息预览停留多久后回到原来的收起视图（秒），0 = 一直留到全部已读
         "exclude_from_capture": False,  # False = 灵动岛出现在截图 / 录屏里（取背景时只临时排除自己）
         "blur_fps": 8,
         "scale": 1.0,
         "default_tab": "home",
         "expand_mode": "hover",     # hover = 悬停展开 / always = 常驻展开 / never = 保持收起
         "pinned": False,            # 旧版"保持展开"（兼容）
-        "compact_view": "clock",    # 收起态视图：clock / pet / music（滚轮切换）
+        "compact_view": "clock",    # 收起态视图：clock / music（滚轮切换；msg 为新消息预览）
         "edge_strip": False,        # 收起时仅显示沿吸附边的 4 像素细条
-        "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
+        "auto_cycle_s": 0,          # 小形象已移除；保留旧键仅为兼容，不再自动轮换
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
+        "home": None,               # 原点：{"edge": ..., "pos": ...}；右键「回原点」会贴回这里
     },
     "hotkeys": {
         "toggle": "Ctrl+Alt+I",
@@ -54,6 +60,18 @@ DEFAULTS: dict = {
             "QQ": {"name": "QQ", "kind": "qq"},
             "ThunderbirdToast": {"name": "邮件", "kind": "mail"},
             "Weixin": {"name": "微信", "kind": "wechat"},
+            # 以下为可选的扩展适配：装了就会自动出现磁贴，没装则完全无感
+            "Feishu": {"name": "飞书", "kind": "feishu"},
+            "Lark": {"name": "飞书", "kind": "feishu"},
+            "DingTalk": {"name": "钉钉", "kind": "dingtalk"},
+            "WXWork": {"name": "企业微信", "kind": "wxwork"},
+            "wxwork": {"name": "企业微信", "kind": "wxwork"},
+            "TelegramDesktop": {"name": "Telegram", "kind": "telegram"},
+            "Discord": {"name": "Discord", "kind": "discord"},
+            "Slack": {"name": "Slack", "kind": "slack"},
+            "com.slack.Slack": {"name": "Slack", "kind": "slack"},
+            "MSTeams": {"name": "Teams", "kind": "teams"},
+            "MicrosoftTeams": {"name": "Teams", "kind": "teams"},
         },
         # 任务栏闪烁（FlashWindow）的进程 -> 显示名 / 类型
         "flash_processes": {
@@ -61,6 +79,13 @@ DEFAULTS: dict = {
             "wechat.exe": {"name": "微信", "kind": "wechat"},
             "qq.exe": {"name": "QQ", "kind": "qq"},
             "thunderbird.exe": {"name": "邮件", "kind": "mail"},
+            "feishu.exe": {"name": "飞书", "kind": "feishu"},
+            "dingtalk.exe": {"name": "钉钉", "kind": "dingtalk"},
+            "wxwork.exe": {"name": "企业微信", "kind": "wxwork"},
+            "telegram.exe": {"name": "Telegram", "kind": "telegram"},
+            "discord.exe": {"name": "Discord", "kind": "discord"},
+            "slack.exe": {"name": "Slack", "kind": "slack"},
+            "ms-teams.exe": {"name": "Teams", "kind": "teams"},
         },
         "open": {
             "qq": "",          # 例：C:/Program Files/Tencent/QQNT/QQ.exe
@@ -91,11 +116,21 @@ DEFAULTS: dict = {
         "proxy_port": 7897,
         "app": "",                   # clash-verge.exe 路径（「打开 Clash Verge」按钮用）
     },
+    "downloads": {
+        "enabled": True,             # 监视浏览器 / 网盘 / 下载器里的下载进度
+        "interval_ms": 1000,         # 轮询间隔（毫秒）
+        "dirs": [],                  # 额外监视的下载目录；系统「下载」和浏览器默认下载目录会自动加入
+        "max_rows": 3,               # 控制页最多同时展示几条下载任务
+        "stale_s": 20,               # 临时文件多久没更新就不算正在下载（秒）
+        "done_keep_s": 5,            # 下载完成后在卡片里停留展示多久（秒）
+    },
     "translate": {
         "api_key": "",
         "base_url": "https://api.deepseek.com",
         "model": "deepseek-flash",
         "import_from": "",           # 可选：从另一个 JSON 配置的 translate.api_key 读取 Key
+        "source_lang": "auto",      # auto / zh / en / ja / ko / fr / de ...
+        "target_lang": "zh",
     },
     "apps": {
         # 托盘里的应用（窗口被隐藏）：发送应用自己的"显示窗口"热键让它恢复（微信默认 Ctrl+Alt+W）
@@ -114,9 +149,10 @@ DEFAULTS: dict = {
         "audio": {"source": "loopback", "device": "", "block_ms": 80},
         "vad": {"threshold": 0.4, "min_silence_ms": 350, "min_speech_ms": 200, "max_segment_s": 10},
         "asr": {"partial": True, "draft_mode": "rolling", "draft_interval_ms": 500, "draft_threads": 4,
+                "language": "ja",  # ja 用 Parakeet；auto / zh / en / ko / yue 用 SenseVoice 多语言模型
                 "final_engine": "parakeet", "final_threads": 6, "max_segment_s": 10, "context_prompt": False},
         "translate": {"enabled": True, "live": True, "live_min_interval_ms": 900, "live_min_new_chars": 4,
-                      "context_lines": 3},
+                      "target_lang": "zh", "context_lines": 3},
     },
     "learn": {
         "deck": "日语::生词",          # Anki 牌组

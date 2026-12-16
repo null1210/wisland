@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""剪贴板历史与日语翻译。"""
+"""剪贴板历史与多语言翻译。"""
 from __future__ import annotations
 
 import time
@@ -7,6 +7,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.config import cfg
+from ...core.languages import combo_index, fill_languages, language_name
 from ..anim import clamp
 from ..theme import G, W, icon_font, theme, ui_font
 from ..widgets import (Segmented, Card, Hoverable, IconButton, Label, LineEdit, PillButton, ScrollArea, TextEdit, hbox, painter,
@@ -620,10 +621,21 @@ class TranslatePage(Page):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.req = -1
-        self.input = TextEdit("日语")
+        self.input = TextEdit("输入要翻译的文字")
         self.input.setFixedHeight(86)
         self.input.focus_wanted.connect(self.want_focus)
         self.input.submit.connect(self.go)
+        self.source_lang = self._combo(105)
+        self.target_lang = self._combo(105)
+        fill_languages(self.source_lang, source=True)
+        fill_languages(self.target_lang)
+        self.source_lang.setCurrentIndex(combo_index(self.source_lang, cfg.get("translate.source_lang") or "auto"))
+        self.target_lang.setCurrentIndex(combo_index(self.target_lang, cfg.get("translate.target_lang") or "zh"))
+        self.source_lang.currentIndexChanged.connect(self._text_langs)
+        self.target_lang.currentIndexChanged.connect(self._text_langs)
+        swap = IconButton(G.REFRESH, 30, 13, "交换源语言与目标语言")
+        swap.clicked.connect(self._swap_langs)
+        lang_row = hbox(self.source_lang, swap, self.target_lang, None, spacing=6)
         go = PillButton("翻译", G.TRANSLATE, height=30, primary=True)
         go.clicked.connect(self.go)
         clipb = PillButton("翻译剪贴板", G.CLIP, height=30)
@@ -645,27 +657,39 @@ class TranslatePage(Page):
         self.out_card.setLayout(vbox(hbox(self.state, None, self.copy),
                                      (sc, 1), spacing=2, margins=(14, 6, 8, 10)))
         text_w = QtWidgets.QWidget()
-        text_w.setLayout(vbox(self.input, hbox(go, clipb, None, spacing=6), (self.out_card, 1), spacing=8))
+        text_w.setLayout(vbox(lang_row, self.input, hbox(go, clipb, None, spacing=6), (self.out_card, 1), spacing=8))
 
-        # 实时字幕（移植自译声：系统声音 → 日语识别 → 翻译）
+        # 实时字幕：识别语言与译文语言独立；非日语自动切换多语言模型。
         self.live_btn = PillButton("开始聆听", G.LIVE, height=30, primary=True)
         self.live_btn.clicked.connect(lambda: ctx.live.toggle())
         self.live_status = Label("", 11.5, level=3)
         self.level = LevelBar()
         clear = IconButton(G.TRASH, 30, 12, "清空")
+        self.live_source = self._combo(112)
+        self.live_target = self._combo(112)
+        fill_languages(self.live_source, asr=True)
+        fill_languages(self.live_target)
+        self.live_source.setCurrentIndex(combo_index(self.live_source, cfg.get("live.asr.language") or "ja"))
+        self.live_target.setCurrentIndex(combo_index(self.live_target, cfg.get("live.translate.target_lang") or "zh"))
+        self._live_source_snapshot = self.live_source.currentData()
+        self.live_source.currentIndexChanged.connect(self._apply_live_langs)
+        self.live_target.currentIndexChanged.connect(self._apply_live_langs)
+        live_langs = hbox(Label("识别", 11.5, level=2), self.live_source,
+                          Label("译为", 11.5, level=2), self.live_target, None, spacing=6)
         self.view = LiveView()
-        self.view.hint = "播放日语视频后点「开始聆听」" + (
-            "" if ctx.live.available()[0] else "\n（第一次使用会先自动下载约 630MB 的识别模型）")
+        self._update_live_hint()
         clear.clicked.connect(self.view.clear)
         live_card = Card(radius=16)
         live_card.setLayout(vbox((self.view, 1), margins=(10, 8, 10, 8)))
         live_w = QtWidgets.QWidget()
-        live_w.setLayout(vbox(hbox(self.live_btn, self.level, self.live_status, None, clear, spacing=8), (live_card, 1), spacing=8))
+        live_w.setLayout(vbox(live_langs,
+                              hbox(self.live_btn, self.level, self.live_status, None, clear, spacing=8),
+                              (live_card, 1), spacing=8))
 
         # 查词与单词本（Anki）
         from ..lookup import LookupPopup
         self.popup = LookupPopup(ctx.learn)
-        self.view.tokens_fn = ctx.learn.tokens
+        self.view.tokens_fn = self._live_tokens
         self.view.word_clicked.connect(self._word_clicked)
         self.book = WordbookView(ctx, self.lookup)
         self.book.want_focus(self.want_focus)
@@ -739,6 +763,7 @@ class TranslatePage(Page):
         self.modes.setCurrentIndex(1)
 
     def _dl_state(self, on: bool):
+        self.live_source.setEnabled(not on)  # 下载期间不换模型，避免新旧下载任务交错
         self.live_btn.set_text("取消下载" if on else "开始聆听")
         self.live_btn.primary = not on
         self.live_btn.update()
@@ -755,6 +780,53 @@ class TranslatePage(Page):
 
     def _style(self):
         self.out.setStyleSheet(f"color:{theme.qss_color(theme.text())};background:transparent")
+
+    @staticmethod
+    def _combo(width: int):
+        combo = QtWidgets.QComboBox()
+        combo.setFixedSize(width, 30)
+        combo.setStyleSheet(
+            f"QComboBox{{background:{theme.qss_color(theme.card())};color:{theme.qss_color(theme.text())};"
+            "border:1px solid rgba(127,127,127,.25);border-radius:9px;padding:0 8px;font-size:12px}"
+            "QComboBox::drop-down{border:0;width:20px}QComboBox QAbstractItemView{padding:5px}")
+        return combo
+
+    def _text_langs(self):
+        cfg.set("translate.source_lang", self.source_lang.currentData(), save=False)
+        cfg.set("translate.target_lang", self.target_lang.currentData())
+
+    def _swap_langs(self):
+        source, target = self.source_lang.currentData(), self.target_lang.currentData()
+        # 自动检测没有可交换的确定语言：把当前目标作为源语言，译文回到中文（目标已是中文则用英语）。
+        new_target = source if source != "auto" else ("en" if target == "zh" else "zh")
+        self.source_lang.setCurrentIndex(combo_index(self.source_lang, target))
+        self.target_lang.setCurrentIndex(combo_index(self.target_lang, new_target, 1))
+        self._text_langs()
+
+    def _update_live_hint(self):
+        lang = self.live_source.currentData() or "ja"
+        ok, _ = self.ctx.live.available(lang)
+        size = "630MB" if lang == "ja" else "163MB"
+        self.view.hint = f"播放{language_name(lang, source=True)}音频后点「开始聆听」" + (
+            "" if ok else f"\n（第一次使用会先自动下载{size}的识别模型）")
+
+    def _apply_live_langs(self):
+        source, target = self.live_source.currentData(), self.live_target.currentData()
+        restart = source != self._live_source_snapshot
+        self._live_source_snapshot = source
+        cfg.set("live.asr.language", source, save=False)
+        cfg.set("live.translate.target_lang", target)
+        self._update_live_hint()
+        if restart and self.ctx.live.running:
+            self.ctx.live.stop()
+            QtCore.QTimer.singleShot(450, self.ctx.live.start_listen)
+        elif not restart and self.ctx.live.running:
+            self.live_status.setText(f"下一句译为{language_name(target)}")
+
+    def _live_tokens(self, text: str):
+        lang = self.live_source.currentData()
+        japanese = any("\u3040" <= c <= "\u30ff" for c in text)
+        return self.ctx.learn.tokens(text) if lang == "ja" or (lang == "auto" and japanese) else []
 
     def go(self):
         txt = self.input.toPlainText().strip()

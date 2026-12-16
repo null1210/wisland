@@ -215,6 +215,16 @@ def parse(cur: dict, fc: dict | None) -> dict:
     return out
 
 
+def place_name(g: dict) -> str:
+    """把地理编码结果整理成可区分同名区县的名称。"""
+    parts = [str(g.get(k) or "").strip() for k in ("name", "admin2", "admin1", "country")]
+    out = []
+    for part in parts:
+        if part and part not in out:
+            out.append(part)
+    return " · ".join(out) or str(g.get("name") or "")
+
+
 class WeatherService(QtCore.QObject):
     """多城市天气。cities_updated(list) 每个城市一份 parse() 结果（含 name / index）；
     updated(dict) 只发第一个城市（灵动岛收起态显示它）。"""
@@ -249,53 +259,70 @@ class WeatherService(QtCore.QObject):
 
     def remove_city(self, i: int):
         cs = self.cities()
-        if 0 <= i < len(cs) and len(cs) > 1:
+        if not (0 <= i < len(cs)):
+            return
+        if len(cs) > 1:
             cs.pop(i)
             self._save(cs)
             if 0 <= i < len(self.cities_data):
                 self.cities_data.pop(i)
-            self._publish()
+        else:
+            # 至少保留收起态的一座默认城市；允许移除误加的地点后恢复默认配置。
+            from wisland.core.config import DEFAULTS
+            lat = float(cfg.get("weather.lat") or 31.2304)
+            lon = float(cfg.get("weather.lon") or 121.4737)
+            cs = [{"name": cfg.get("weather.city") or DEFAULTS["weather"]["city"],
+                   "lat": lat, "lon": lon}]
+            self._save(cs)
+            self.cities_data = []
+        self.refresh()
 
     def make_default(self, i: int):
         cs = self.cities()
-        if 0 < i < len(cs):
+        if 0 <= i < len(cs):
             cs.insert(0, cs.pop(i))
             self._save(cs)
             if i < len(self.cities_data):
                 self.cities_data.insert(0, self.cities_data.pop(i))
             self._publish()
 
-    def add_city(self, query: str):
+    def search_city(self, query: str, callback):
+        """异步返回多个地理编码结果，让调用方选择省 / 市 / 区县，而不是盲取第一条。"""
         query = (query or "").strip()
-        key = str(cfg.get("weather.api_key") or "").strip()
         if not query:
-            self.city_added.emit(False, "请输入城市名")
+            self.city_added.emit(False, "请输入城市、区县名")
             return
 
         def geo():
-            if not key:
-                return self._geocode(query)
-            r = self._client.get("https://api.openweathermap.org/geo/1.0/direct",
-                                 params={"q": query, "limit": 1, "appid": key})
-            r.raise_for_status()
-            js = r.json()
-            return js[0] if js else None
+            # 中文省市区县优先使用本地行政索引；国外城市仍走 Open-Meteo。
+            # 天气供应商是否填 Key 不影响地点搜索，添加后统一按所选坐标查询。
+            return self.geocode(query, limit=8)
 
-        def done(g):
-            if not g:
-                self.city_added.emit(False, f"找不到城市：{query}（可试试英文名）")
-                return
-            cs = self.cities()
-            cs.append({"name": query, "lat": round(g["lat"], 4), "lon": round(g["lon"], 4),
-                       "country": g.get("country", "")})
-            self._save(cs)
-            self.city_added.emit(True, f"已添加 {query}（{g.get('country', '')}）")
-            self.refresh()
+        run_bg(geo, on_done=lambda items: callback(query, items),
+               on_error=lambda e: self.city_added.emit(False, "查询失败：" + self._friendly(e)))
 
-        def fail(e):
-            self.city_added.emit(False, "查询失败：" + self._friendly(e))
+    def add_city_result(self, query: str, g: dict):
+        if not g:
+            self.city_added.emit(False, f"找不到城市或区县：{query}（可试试「区县名 + 市名」）")
+            return
+        name = place_name({**g, "name": g.get("name") or query}) or query
+        cs = self.cities()
+        lat, lon = round(float(g["lat"]), 4), round(float(g["lon"]), 4)
+        entry = {"name": name, "lat": lat, "lon": lon, "country": g.get("country", ""),
+                 "admin1": g.get("admin1", ""), "admin2": g.get("admin2", ""),
+                 "admin3": g.get("admin3", "")}
+        # 同一坐标只保留一份，避免反复选择搜索结果产生重复胶囊。
+        cs = [c for c in cs if not (c.get("lat") is not None and c.get("lon") is not None
+                                    and abs(float(c["lat"]) - lat) < 0.0002
+                                    and abs(float(c["lon"]) - lon) < 0.0002)]
+        cs.append(entry)
+        self._save(cs)
+        self.city_added.emit(True, f"已添加 {name}")
+        self.refresh()
 
-        run_bg(geo, on_done=done, on_error=fail)
+    def add_city(self, query: str):
+        # 保留旧接口：直接采用最佳匹配；页面使用 search_city 展示可选层级。
+        self.search_city(query, lambda q, items: self.add_city_result(q, items[0] if items else None))
 
     # ---------- 刷新 ----------
     def start(self):
@@ -325,15 +352,28 @@ class WeatherService(QtCore.QObject):
             p["q"] = c.get("q") or c.get("name")
         return p
 
-    def _geocode(self, name: str) -> dict | None:
-        """Open-Meteo 地理编码（支持中文城市名）-> {lat, lon, country} 或 None。"""
-        r = self._client.get(OM_GEO, params={"name": name, "count": 1, "language": "zh", "format": "json"})
+    def geocode(self, name: str, limit: int = 8) -> list[dict]:
+        """地理编码：中文省市区县走本地索引，全球地点走 Open-Meteo。"""
+        from .districts import search_china
+        local = search_china(name, limit=limit)
+        if local:
+            return local
+        r = self._client.get(OM_GEO, params={"name": name, "count": max(1, limit),
+                                             "language": "zh", "format": "json"})
         r.raise_for_status()
-        res = (r.json().get("results") or [])
-        if not res:
-            return None
-        g = res[0]
-        return {"lat": g["latitude"], "lon": g["longitude"], "country": g.get("country_code", "")}
+        out = []
+        for g in (r.json().get("results") or [])[:max(1, limit)]:
+            out.append({"name": g.get("name") or name, "lat": g["latitude"], "lon": g["longitude"],
+                        "country": g.get("country") or g.get("country_code") or "",
+                        "country_code": g.get("country_code", ""), "admin1": g.get("admin1", ""),
+                        "admin2": g.get("admin2", ""), "admin3": g.get("admin3", ""),
+                        "admin4": g.get("admin4", ""), "feature_code": g.get("feature_code", "")})
+        return out
+
+    def _geocode(self, name: str) -> dict | None:
+        """兼容天气刷新：缺少坐标时采用第一条结果。"""
+        items = self.geocode(name, limit=1)
+        return items[0] if items else None
 
     def _fetch_open_meteo(self, c: dict) -> dict:
         lat, lon = c.get("lat"), c.get("lon")

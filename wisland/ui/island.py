@@ -21,18 +21,20 @@ from ctypes import wintypes
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.config import cfg
-from .anim import Spring, clamp, lerp, smooth
+from .anim import Spring, clamp, lerp, smooth, spring_for
 from .compact import CompactView
 from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
 from .shape import anchored_path, body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
 from .theme import G, theme
+from .widgets import AdaptivePainter
 
 Qt = QtCore.Qt
 user32 = ctypes.WinDLL("user32")
 
 WIN_W, WIN_H = 900, 680          # 窗口（逻辑像素），需容纳展开尺寸 + 液桥 + 阴影
 EXP_W = 640
+SIDE_EXP_W, SIDE_EXP_H = 430, 600   # 左右吸附：窄而高的纵向面板
 PAD = 12
 NAV_H = 36
 FILLET = 13.0                    # 贴边两侧内凹圆角
@@ -186,6 +188,8 @@ class _BlankDoubleClick(QtCore.QObject):
 
     @staticmethod
     def _blank(w, ev) -> bool:
+        if w.property("wisland_interactive"):
+            return False
         from .nav import NavBar
         from .pages.base import Page
         from .widgets import Card
@@ -211,6 +215,7 @@ class Island(QtWidgets.QWidget):
     passthrough_changed = QtCore.Signal(bool)
     pin_changed = QtCore.Signal(bool)
     mode_changed = QtCore.Signal(str)
+    msg_hover_changed = QtCore.Signal(bool)
 
     play_pause_requested = QtCore.Signal()      # 收起态音乐视图的播放 / 暂停键
 
@@ -225,6 +230,7 @@ class Island(QtWidgets.QWidget):
         self.peak_fn = peak_fn or (lambda: 0.0)
 
         self.backdrop = Backdrop()
+        theme.probe = self._bg_lum
         self.compact = CompactView()
         self.pages = pages
         self.page_by_key = {pg.key: pg for pg in pages}
@@ -233,13 +239,18 @@ class Island(QtWidgets.QWidget):
         self.edge: str = cfg.get("island.edge", "top")
         if self.edge not in ("top", "bottom", "left", "right"):
             self.edge = "top"
+        self.compact.vertical = self.edge in ("left", "right")
         self.pos_frac: float = float(cfg.get("island.pos", 0.5))
+        # 沿边位置也用弹簧驱动：点「居中」时平顺滑到正中，而不是瞬间跳过去
+        self.pos_s = Spring(self.pos_frac, 190, 1.0, 0.0004)
         self.scr: QtGui.QScreen = self._pick_screen()
         self.mode = "anchored"
         self.expanded = False
+        self._strip_until = 0.0          # 细边模式下临时显示完整胶囊的截止时间
         cw, ch = self.target_size()
         self.sw = Spring(cw, 300, 0.62, 0.2)
         self.sh = Spring(ch, 300, 0.62, 0.2)
+        self.sw.snap_eps = self.sh.snap_eps = 0.5   # 亚像素吸附，收尾不拖
         self.fx = Spring(0, 900, 0.78, 0.2)
         self.fy = Spring(0, 900, 0.78, 0.2)
         self.along = Spring(0, 260, 0.72, 0.2)
@@ -249,8 +260,11 @@ class Island(QtWidgets.QWidget):
         self.drips: list[dict] = []
         self.content_a = Spring(0, 700, 1.0, 0.01)
         self.compact_a = Spring(1, 700, 1.0, 0.01)
+        self._page_dy = Spring(0, 900, 0.90, 0.03)   # 切页时新页面从下方一点点弹入（快、几乎不晃）
+        self._page_dy.snap_eps = 0.35
         self.drag_off = QtCore.QPointF()
         self.locks: set[str] = set()
+        self.unread = 0                  # 未读消息总数（app 注入），>0 时悬停直接打开消息页
         self._t0 = time.perf_counter()
         self._last = self._t0
         self._last_cap = 0.0
@@ -259,6 +273,18 @@ class Island(QtWidgets.QWidget):
         self.body = QtCore.QRectF()
         self._hover_since = None
         self._out_since = None
+        self._msg_hover = False
+        self._msg_hover_seen = False       # 正文子窗口是否已经真正展开（向外滑出时才衔接消息页）
+        self._msg_base_size: tuple[float, float] | None = None
+        self._msg_full_size: tuple[float, float] | None = None
+        self._msg_visual_t = QtCore.QTimer(self, singleShot=True, interval=220,
+                                           timeout=self._clear_compact_msg_visual)
+        self._dl_hover = False
+        self._dl_hover_seen = False        # 多任务列表是否已经真正展开（向外滑出时才衔接控制页）
+        self._dl_base_size: tuple[float, float] | None = None
+        self._dl_full_size: tuple[float, float] | None = None
+        self._dl_visual_t = QtCore.QTimer(self, singleShot=True, interval=220,
+                                          timeout=self._clear_compact_dl_visual)
         self._press: QtCore.QPointF | None = None
         self._fs_hidden = False
         self._prev_fg = None
@@ -289,6 +315,7 @@ class Island(QtWidgets.QWidget):
         self._nav_bottom = None
         self._place_nav()
         self.nav.changed.connect(self.show_page)
+        self.nav.hovered.connect(self._hover_nav)
         self.nav.drag_requested.connect(self.begin_drag)
         self.content.hide()
         self.veil = _Veil(self)
@@ -305,12 +332,15 @@ class Island(QtWidgets.QWidget):
         self.timer.timeout.connect(self._tick)
         self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
         self.lp_timer = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._long_press)
+        self._size_t = QtCore.QTimer(self, singleShot=True, interval=150, timeout=self._settle_size)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
         self._dbl_filter = _BlankDoubleClick(self)
         QtWidgets.QApplication.instance().installEventFilter(self._dbl_filter)
         self.backdrop.ready.connect(self._on_backdrop)
         theme.changed.connect(self.update)
 
+        if not cfg.get("island.home"):
+            self.set_home_here()          # 第一次启动：把当前位置当成原点，右键随时能回来
         self._place_initial()
         self.refresh_pages()
         QtGui.QGuiApplication.instance().screenRemoved.connect(self._screen_removed)
@@ -352,11 +382,80 @@ class Island(QtWidgets.QWidget):
     def _anchor_along(self, w: float, h: float) -> float:
         R = self._avail()
         if self.edge in ("top", "bottom"):
-            a = R.left() + self.pos_frac * R.width()
+            a = R.left() + self.pos_s.x * R.width()
         else:
-            a = R.top() + self.pos_frac * R.height()
+            a = R.top() + self.pos_s.x * R.height()
         lo, hi = self._along_range(self.edge, w, h)
         return clamp(a, lo, hi) if lo <= hi else (lo + hi) / 2
+
+    def center_on_edge(self, animate: bool = True):
+        """把灵动岛挪到当前吸附边的正中（沿边位置 0.5），并记住这个位置。"""
+        if self.mode != "anchored":
+            return
+        self.pos_frac = 0.5
+        if animate:
+            self.pos_s.to(0.5, 170, 1.0)          # 过阻尼：平顺滑过去，不来回弹
+        else:
+            self.pos_s.snap(0.5)
+        cfg.set("island.pos", 0.5)
+        self._kick()
+
+    # ---- 原点：一颗随时能叫回来的"家" ----
+    def home_anchor(self) -> dict:
+        """原点的 {edge, pos}；还没设过就退回当前吸附边与当前位置。"""
+        h = cfg.get("island.home") or {}
+        edge = h.get("edge") if h.get("edge") in ("top", "bottom", "left", "right") else self.edge
+        try:
+            pos = clamp(float(h.get("pos", self.pos_frac)), 0.0, 1.0)
+        except (TypeError, ValueError):
+            pos = 0.5
+        return {"edge": edge, "pos": pos}
+
+    def set_home_here(self) -> dict:
+        """把此刻的位置（吸附边 + 沿边比例 + 屏幕）记为原点。"""
+        screens = QtGui.QGuiApplication.screens()
+        pos = self.pos_s.x if self.mode == "anchored" else self.pos_frac
+        home: dict = {
+            "edge": self.edge,
+            "pos": round(clamp(float(pos), 0.0, 1.0), 4),
+            "screen_name": self.scr.name(),
+            "screen": screens.index(self.scr) if self.scr in screens else 0,
+        }
+        cfg.set("island.home", home)
+        return home
+
+    def go_home(self, animate: bool = True):
+        """回原点：同一条边就顺着边滑回去；换了边就先贴过去，再滑到原点的沿边位置。"""
+        home = self.home_anchor()
+        name = (cfg.get("island.home") or {}).get("screen_name")
+        if name and name != self.scr.name():
+            s = next((x for x in QtGui.QGuiApplication.screens() if x.name() == name), None)
+            if s is not None:
+                self.scr = s
+        if home["edge"] != self.edge:
+            if self.mode == "drag":
+                QtWidgets.QApplication.restoreOverrideCursor()
+            self.mode = "anchored"
+            self.edge = home["edge"]
+            self.neck_edge = None
+            self.neck_s.snap(0)
+            self.drips.clear()
+            if self.expanded:                   # 左右吸附与上下吸附的展开尺寸不同，重量一次
+                w, h = self.expanded_size()
+                k, r = self._expand_motion()
+                self.sw.to(w, k, r)
+                self.sh.to(h, k, r)
+            cfg.set("island.edge", self.edge)
+            self._place_nav()
+        elif self.mode != "anchored":
+            self.mode = "anchored"
+        self.pos_frac = home["pos"]
+        if animate:
+            self.pos_s.to(home["pos"], 260, 0.78)
+        else:
+            self.pos_s.snap(home["pos"])
+        cfg.set("island.pos", home["pos"])
+        self._kick()
 
     def _center_on_edge(self, edge: str, along: float, gap: float, w: float, h: float) -> QtCore.QPointF:
         line = self._line(edge)
@@ -375,6 +474,9 @@ class Island(QtWidgets.QWidget):
     def expanded_size(self) -> tuple[float, float]:
         """打开时的尺寸（按上次停留的页面的高度）。"""
         pg = self.pages[self.stack.currentIndex()]
+        if self.mode == "anchored" and self.edge in ("left", "right"):
+            available = self._avail().height()
+            return SIDE_EXP_W, min(SIDE_EXP_H, max(320, available - 16))
         return EXP_W, PAD - 2 + NAV_H + 8 + pg.preferred_height() + PAD
 
     def target_size(self) -> tuple[float, float]:
@@ -388,28 +490,163 @@ class Island(QtWidgets.QWidget):
 
     @property
     def edge_strip(self) -> bool:
-        return bool(cfg.get("island.edge_strip", False))
+        return bool(cfg.get("island.edge_strip", False)) and time.monotonic() >= getattr(self, "_strip_until", 0.0)
 
     def set_edge_strip(self, enabled: bool):
         cfg.set("island.edge_strip", enabled)
+        self._strip_until = 0.0
         self.poke.snap(0)
         self._kick()
+
+    def show_strip_briefly(self, seconds: float):
+        """「极简细边」模式下临时恢复完整胶囊，让新消息预览真的看得见。"""
+        if not cfg.get("island.edge_strip", False) or self.mode != "anchored":
+            return
+        self._strip_until = max(self._strip_until, time.monotonic() + max(0.5, float(seconds)))
+        self._kick()
+
+    def trim_strip(self):
+        """消息预览结束：允许立刻收回极简细边，而不是继续挂着一个空卡片。"""
+        if self.compact.view == "msg" or self.compact.msg_hover:
+            return                      # 新一轮预览还在，别把它的胶囊提前收掉
+        if cfg.get("island.edge_strip", False) and self.mode == "anchored":
+            self._strip_until = 0.0
+            self._kick()
+
+    def set_msg_vertical(self, on: bool):
+        """左右吸附时，让收起态组件改用竖排布局（由外部在切换吸附边时调用）。"""
+        self.compact.vertical = bool(on and self.mode == "anchored" and self.edge in ("left", "right"))
+
+    def set_unread(self, n: int):
+        """未读消息总数（app 在角标变化时注入）。"""
+        self.unread = max(0, int(n or 0))
+
+    def _set_msg_hover(self, on: bool):
+        on = bool(on and not self.expanded and self.compact.mode() == "msg")
+        if on == self._msg_hover:
+            return
+        self._msg_hover = on
+        if on or not self.expanded:
+            self._msg_visual_t.stop()
+            self.compact.set_msg_hover(on)
+        else:
+            # 正从正文子窗口顺势展开主面板：保留紧凑卡片的展开外观直到它淡出，
+            # 不要在半路把正文块瞬间抽走，这样看起来才是连续衔接到消息页。
+            self._msg_visual_t.start()
+        if not on:
+            self._msg_hover_seen = False
+        self.msg_hover_changed.emit(on)
+        self._kick()
+
+    def _clear_compact_msg_visual(self):
+        try:
+            if self.expanded:
+                self.compact.set_msg_hover(False)
+        except RuntimeError:
+            pass
+
+    def _msg_hover_progress(self) -> float:
+        """正文子窗口相对初始胶囊展开了多少（0..1），用于判断用户确实看到了它。"""
+        if not self._msg_base_size or not self._msg_full_size:
+            return 0.0
+        bw, bh = self._msg_base_size
+        fw, fh = self._msg_full_size
+        pw = (self.sw.x - bw) / max(1.0, fw - bw) if fw > bw else 0.0
+        ph = (self.sh.x - bh) / max(1.0, fh - bh) if fh > bh else 0.0
+        return max(pw, ph)
+
+    def _set_dl_hover(self, on: bool):
+        """下载多任务列表的悬停展开；衔接到控制页时保留列表外观直到胶囊淡出。"""
+        on = bool(on and not self.expanded and self.compact.mode() == "download"
+                  and self.compact.download_multi())
+        if on == self._dl_hover:
+            return
+        self._dl_hover = on
+        if on or not self.expanded:
+            self._dl_visual_t.stop()
+            self.compact.set_download_hover(on)
+        else:
+            self._dl_visual_t.start()
+        if not on:
+            self._dl_hover_seen = False
+        self._kick()
+
+    def _clear_compact_dl_visual(self):
+        try:
+            if self.expanded:
+                self.compact.set_download_hover(False)
+        except RuntimeError:
+            pass
+
+    def _dl_hover_progress(self) -> float:
+        """任务列表相对初始胶囊展开了多少（0..1），用于判断用户确实看到了列表。"""
+        if not self._dl_base_size or not self._dl_full_size:
+            return 0.0
+        bw, bh = self._dl_base_size
+        fw, fh = self._dl_full_size
+        pw = (self.sw.x - bw) / max(1.0, fw - bw) if fw > bw else 0.0
+        ph = (self.sh.x - bh) / max(1.0, fh - bh) if fh > bh else 0.0
+        return max(pw, ph)
+
+    def _hover_page(self) -> str | None:
+        """有未读消息时，悬停展开直接落到「消息」页（island.msg_auto_open 可关）。"""
+        if self.unread <= 0 or not cfg.get("island.msg_auto_open", True):
+            return None
+        return "msg" if "msg" in self.nav.keys() else None
+
+    def _open_page(self) -> str:
+        """没有指定页面时：下载预览落到「控制」页；有未读消息落到「消息」页；否则主页。"""
+        if self.compact.mode() == "download" and "ctl" in self.nav.keys():
+            return "ctl"
+        p = self._hover_page()
+        if p:
+            return p
+        d = cfg.get("island.default_tab", "home") or "home"
+        return d if d in self.nav.keys() else self.nav.keys()[0]
+
+    def _expand_motion(self) -> tuple[float, float]:
+        """展开动画的弹簧参数：用「时长 + 弹跳」（island.expand_duration_ms / expand_bounce）换算，
+        默认 500ms、bounce 0.4（约 7% 过冲）——放慢之后仍带一点回弹，手感丝滑 Q 弹。"""
+        ms = cfg.get("island.expand_duration_ms")
+        bounce = cfg.get("island.expand_bounce")
+        if ms is None:                     # 旧配置：只有刚度 / 阻尼比
+            k = float(cfg.get("island.expand_stiffness", 235) or 235)
+            r = float(cfg.get("island.expand_ratio", 0.9) or 0.9)
+        else:
+            k, r = spring_for(float(ms) / 1000.0, 0.4 if bounce is None else float(bounce))
+        return max(40.0, min(900.0, k)), max(0.3, min(1.3, r))
+
+    def _collapse_motion(self) -> tuple[float, float]:
+        """收起比展开稍快一点（同一套手感，收的时候不拖沓）。"""
+        k, r = self._expand_motion()
+        return k * 1.5, max(0.3, min(1.3, r * 0.95))
 
     def expand(self, page: str | None = None):
         if self.mode != "anchored" or self._fs_hidden:
             return
         if not self.expanded:
-            # 打开时停留在上次收起前的页面（热键 / 托盘等指定了页面的除外）
-            self.show_page(page or self._page_key)
+            # 没有指定页面时：有未读消息进消息页，没有未读就回到主页
+            self.show_page(page or self._open_page())
         elif page:
             self.show_page(page)
         if not self.expanded:
             self.expanded = True
-            self.compact_a.to(0, 900, 1.0)
+            if self._msg_hover:
+                self._set_msg_hover(False)        # 已进入展开态：紧凑卡片保留外观平滑淡出
+            if self._dl_hover:
+                self._set_dl_hover(False)         # 下载列表顺势衔接控制页：保留列表外观淡出
+            self.compact_a.to(0, 420, 1.0)
             self.poke.snap(0.0)                       # 展开时清掉按压形变
             w, h = self.target_size()
-            self.sw.to(w, 420, 0.62)
-            self.sh.to(h, 420, 0.62)
+            k, r = self._expand_motion()
+            cw, _ch = self.compact.size_hint()
+            frac = clamp((self.sw.x - cw) / max(1.0, w - cw), 0.0, 1.0)
+            if frac > 0.06:
+                # 收起还没走完又移回来：剩余行程用更快的弹簧，否则只有一小段位移，看起来像"没有展开动画"
+                k = min(1400.0, k * (1.0 + 1.6 * frac))
+                r = min(1.1, r + 0.1 * frac)
+            self.sw.to(w, k, r)
+            self.sh.to(h, k, r)
             self.content_a.snap(0)
             tw, th = self.target_size()
             self.content.setGeometry(self._content_rect(tw, th))   # 先隐藏，形状长大后再显示
@@ -423,6 +660,15 @@ class Island(QtWidgets.QWidget):
         if not self.expanded or self.pinned():     # 图钉：保持展开
             return
         self.expanded = False
+        self._msg_visual_t.stop()
+        self._dl_visual_t.stop()
+        self._msg_hover_seen = False
+        self._dl_hover_seen = False
+        self._set_msg_hover(False)
+        self._set_dl_hover(False)
+        self.compact.set_msg_hover(False)          # 衔接展开时保留了视觉状态，这里统一收尾
+        self.compact.set_download_hover(False)
+        self._dl_base_size = self._dl_full_size = None
         self.content_a.snap(0)
         self.content.hide()                   # 立即隐藏内容，玻璃形状再收回胶囊
         self.veil.hide()
@@ -454,35 +700,82 @@ class Island(QtWidgets.QWidget):
         self.nav.set_items(items, current)
         self.show_page(current)
 
-    def show_page(self, key: str):
+    def show_page(self, key: str, instant: bool = False):
         keys = self.nav.keys()
         if key not in keys:
             return
+        now = time.monotonic()
+        rapid = (now - getattr(self, "_page_t", 0.0)) < 0.18
+        self._page_t = now
         old = self.stack.currentIndex()
         i = self.stack.indexOf(self.page_by_key[key])
         self._page_key = key
-        self.nav.set_current(key)
+        self.nav.set_current(key, instant=instant, rapid=rapid)   # 横扫用更硬的弹簧，单次切换走果冻
         if i != old:
             if self.expanded:
                 self.pages[old].on_hide()
             self.stack.setCurrentIndex(i)
             if self.expanded:
                 self._defer_show(self.pages[i])
+                if rapid or instant:
+                    self._page_dy.snap(0)                       # 连续横扫不叠加落位动画
+                else:
+                    self._page_dy.snap(7)                       # 单次切页：保留一点"落下来"的手感
+                    self._page_dy.to(0, 900, 0.90)
         if self.expanded:
-            w, h = self.target_size()
-            self.sw.to(w, 440, 0.6)
-            self.sh.to(h, 440, 0.6)
+            if rapid:
+                # 横扫时先不改面板尺寸（否则每页都跳一次大小），等指针停下来再一次性收拢
+                self._size_t.start()
+            else:
+                w, h = self.target_size()
+                self.sw.to(w, 900, 0.92)        # 面板尺寸跟着切页走：短促、干脆
+                self.sh.to(h, 900, 0.92)
         self._kick()
+
+    def _settle_size(self):
+        """横扫结束、指针停住后，把面板尺寸一次性跟到当前页。"""
+        if not self.expanded:
+            return
+        w, h = self.target_size()
+        self.sw.to(w, 900, 0.92)
+        self.sh.to(h, 900, 0.92)
+        self._kick()
+
+    def _hover_nav(self, key: str):
+        """鼠标在导航标签上停留：直接切到该页，不用点击。"""
+        if not self.expanded or self.mode != "anchored" or self.passthrough():
+            return
+        if key == self._page_key:
+            return
+        self.show_page(key)          # 悬停也走弹簧：单次切换是果冻回弹，快速横扫自动变硬
+
+    def _apply_page_bounce(self):
+        """把切页弹簧的偏移落到当前页面；布局把它归零后由这里逐帧校正。"""
+        i = self.stack.currentIndex()
+        if not self.pages or not (0 <= i < len(self.pages)):
+            return
+        pg = self.pages[i]
+        dy = round(self._page_dy.x)
+        if dy:
+            pg.move(0, dy)
+        elif pg.pos().y() != 0:
+            pg.move(0, 0)
 
     def _defer_show(self, pg):
         """页面的数据刷新稍后执行，让形变动画先跑起来。"""
-        QtCore.QTimer.singleShot(40, lambda: pg.on_show() if self.expanded and self.pages[self.stack.currentIndex()] is pg else None)
+        def run():
+            try:
+                if self.expanded and self.pages[self.stack.currentIndex()] is pg:
+                    pg.on_show()
+            except RuntimeError:
+                pass                      # 窗口或页面已经销毁（退出 / 测试清理）
+        QtCore.QTimer.singleShot(16, run)   # 只等一帧：动画先起步，页面数据随后刷新，不抢第一帧
 
     def page_size_changed(self):
         """页面内容高度变化时由页面调用。"""
         if self.expanded:
             w, h = self.target_size()
-            self.sh.to(h, 440, 0.62)
+            self.sh.to(h, 900, 0.92)        # 和切页同一套参数：内容变高时不要另起一段慢悠悠的动画
             self._kick()
 
     def activity(self, act: dict, duration: float = 2.4):
@@ -595,14 +888,18 @@ class Island(QtWidgets.QWidget):
             self._set_frame_interval(16)
             self._last = time.perf_counter()
             self.timer.start()
-        elif self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.poke.rest):
+        elif self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.poke.rest and self.pos_s.rest):
             # 从空闲态进入展开、拖动或按压时，立即恢复动画的原定帧率。
             self._set_frame_interval(16)
 
     def _needs_frames(self) -> bool:
         if self.mode != "anchored" or self.drips or self._bd_prev is not None:
             return True
-        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s):
+        if not self._page_dy.rest:
+            return True                      # 切页回弹还没停
+        if self._strip_until > time.monotonic():
+            return True                      # 细边临时让位给预览：到点前保持动画，好让细边收回去
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.pos_s):
             if not s.rest:
                 return True
         if not self.expanded and not self._fs_hidden and not self.edge_strip:
@@ -622,19 +919,21 @@ class Island(QtWidgets.QWidget):
                 self.fx.to(cp.x())
                 self.fy.to(cp.y())
         if not self.expanded:
+            self.compact.vertical = self.mode == "anchored" and self.edge in ("left", "right")
             cw, ch = self.target_size()
             if abs(self.sw.target - cw) > 0.5 or abs(self.sh.target - ch) > 0.5:
                 if self.content_a.x < 0.12:
-                    self.sw.to(cw, 460, 0.64)
-                    self.sh.to(ch, 460, 0.64)
+                    ck, cr = self._collapse_motion()
+                    self.sw.to(cw, ck, cr)
+                    self.sh.to(ch, ck, cr)
                     if self.compact_a.target < 1:
                         self.compact_a.to(1, 420, 1.0)
         else:
             w, h = self.target_size()
-            # 形状长到完整尺寸后才显示内容（之后不会再缩到比内容小），全程不需要遮罩
-            if self.sh.x >= h - 1 and self.sw.x >= w - 1 and self.content_a.target < 1:
+            # 形状长到约 88% 就显示内容：内容被形状裁剪，配合玻璃面纱渐显，避免"长完再突然出现"
+            if self.sh.x >= h * 0.88 and self.sw.x >= w * 0.88 and self.content_a.target < 1:
                 self.content_a.snap(0)
-                self.content_a.to(1, 700, 1.0)
+                self.content_a.to(1, 420, 1.0)
                 tw, th = self.target_size()
                 self.content.setGeometry(self._content_rect(tw, th, self.body))
                 self.content.show()
@@ -644,18 +943,12 @@ class Island(QtWidgets.QWidget):
                 self.veil.raise_()
 
         for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.neck_s,
-                  self.content_a, self.compact_a, self.poke):
+                  self.content_a, self.compact_a, self.poke, self.pos_s, self._page_dy):
             s.step(dt)
         if abs(self.poke.x) > 0.01 or self.poke.target:
             if self._poke_sm.isNull():
                 self._poke_sm = QtCore.QPointF(self._poke_pt)
             self._poke_sm += (self._poke_pt - self._poke_sm) * 0.3
-        if not self.expanded:
-            # 小形象看向光标；靠近时开心
-            c = self.body.center() + QtCore.QPointF(self._win_origin)
-            rel = QtCore.QPointF(QtGui.QCursor.pos()) - c
-            self.compact.look = rel
-            self.compact.near = abs(rel.x()) < self.body.width() / 2 + 40 and abs(rel.y()) < self.body.height() / 2 + 40
         if self.expanded:
             # 展开态：越过目标后不再回落到目标以下（保留过冲回弹，但不会比内容小）
             for sp, key in ((self.sw, "w"), (self.sh, "h")):
@@ -679,6 +972,7 @@ class Island(QtWidgets.QWidget):
             horiz = self.edge in ("top", "bottom")
             self.pos_frac = clamp(((self.along.x - R.left()) / R.width()) if horiz
                                   else ((self.along.x - R.top()) / R.height()), 0, 1)
+            self.pos_s.snap(self.pos_frac)
             cfg.set("island.edge", self.edge, save=False)
             cfg.set("island.pos", round(self.pos_frac, 4), save=False)
             screens = QtGui.QGuiApplication.screens()
@@ -702,10 +996,13 @@ class Island(QtWidgets.QWidget):
                 self.veil.update()
 
         self._update_geometry()
+        if self.expanded:
+            self._apply_page_bounce()
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
             self._set_frame_interval(16)
-        elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest and not self.expanded:
+        elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest \
+                and self.pos_s.rest and not self.expanded:
             # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
             self._set_frame_interval(16 if self.compact.busy() else 33)
         else:
@@ -795,10 +1092,10 @@ class Island(QtWidgets.QWidget):
             R = self._avail()
             line = self._line(self.edge)
             if self.edge in ("top", "bottom"):
-                a = R.left() + self.pos_frac * R.width()
+                a = R.left() + self.pos_s.x * R.width()
                 cx_, cy_ = a, (line - 4 + WIN_H / 2) if self.edge == "top" else (line + 4 - WIN_H / 2)
             else:
-                a = R.top() + self.pos_frac * R.height()
+                a = R.top() + self.pos_s.x * R.height()
                 cx_, cy_ = ((line - 4 + WIN_W / 2) if self.edge == "left" else (line + 4 - WIN_W / 2)), a
             wx = int(clamp(round(cx_ - WIN_W / 2), sg.left(), sg.right() + 1 - WIN_W))
             wy = int(clamp(round(cy_ - WIN_H / 2), sg.top(), sg.bottom() + 1 - WIN_H))
@@ -818,8 +1115,8 @@ class Island(QtWidgets.QWidget):
             base_r = min(30.0, h / 2, w / 2)
         t_now = time.perf_counter() - self._t0
         fillet = FILLET
-        if self.mode == "anchored" and not self.expanded:
-            fillet *= 1.0 + 0.07 * math.sin(t_now * 1.7)            # 常态：圆角轻微"呼吸"
+        if self.mode == "anchored" and not self.expanded and not theme.pal.get("liquid"):
+            fillet *= 1.0 + 0.07 * math.sin(t_now * 1.7)            # 常态：圆角轻微"呼吸"（液态玻璃不做）
         fillet += min(12.0, (abs(self.sw.v) + abs(self.sh.v)) * 0.012)   # 形变越快，液面拉得越开
 
         path = QtGui.QPainterPath()
@@ -841,6 +1138,7 @@ class Island(QtWidgets.QWidget):
                              self.neck_s.x, fillet, corner_r)
         else:
             radii = (base_r,) * 4
+        self._body_radii = radii          # 边缘透镜要按同样的圆角做内缩环带
 
         speed = math.hypot(vx, vy)
         playing_wave = (self.mode == "anchored" and not strip and not self.expanded and self.compact.mode() == "media"
@@ -955,6 +1253,8 @@ class Island(QtWidgets.QWidget):
     def _place_nav(self):
         """吸附在屏幕底边时，导航栏放到面板最下方（靠近吸附边），其余位置放在最上方。"""
         bottom = self.edge == "bottom"
+        self.nav.set_icons_only(self.mode == "anchored" and self.edge in ("left", "right"))
+        self.nav.refresh()          # 面板宽度/导航形态变了：当前项底块重新滑到正确位置
         if bottom == self._nav_bottom:
             return
         self._nav_bottom = bottom
@@ -971,7 +1271,7 @@ class Island(QtWidgets.QWidget):
             lay.addWidget(self.stack, 1)
 
     def _request_backdrop(self):
-        moving = self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
+        moving = self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.pos_s.rest)
         if self.mode == "anchored":
             tw, th = self.target_size()
             tc = self._center_on_edge(self.edge, self._anchor_along(tw, th), 0, tw, th)
@@ -1004,7 +1304,31 @@ class Island(QtWidgets.QWidget):
         need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
         self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
 
+    def _bg_lum(self, gpt: QtCore.QPoint):
+        """全局坐标 -> 该点玻璃「最终」亮度（已算上压暗层与 Plus 提亮）。
+
+        文字绘制前用这个值决定用浅字还是深字：白背景压深字，深背景留白字。
+        取样自背景小图，所以是模糊后的区域平均，不会因为一个白像素就翻色。
+        """
+        tiny, rect, _ = self.backdrop.state
+        if tiny is None or tiny.isNull() or rect.width() < 2 or rect.height() < 2:
+            return None
+        if not rect.contains(gpt):
+            return None
+        fx = (gpt.x() - rect.x()) / rect.width()
+        fy = (gpt.y() - rect.y()) / rect.height()
+        x = min(tiny.width() - 1, max(0, int(fx * tiny.width())))
+        y = min(tiny.height() - 1, max(0, int(fy * tiny.height())))
+        c = tiny.pixelColor(x, y)
+        base = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF()
+        d = max(0.0, min(1.0, (theme.luminance - 0.32) / 0.68)) * (86 / 255)
+        v = base * (1.0 - d) + 0.05 * d
+        if theme.pal.get("liquid"):
+            v += 0.07                      # _paint_glass 里的 Plus 提亮
+        return max(0.0, min(1.0, v))
+
     def _on_backdrop(self, changed: bool):
+        theme.probe_gen += 1
         theme.feed_luminance(self.backdrop.luminance)
         if not changed:
             return
@@ -1028,17 +1352,153 @@ class Island(QtWidgets.QWidget):
             return
         # 1) 柔和阴影（几层半透明描边，廉价近似）
         sp = path.translated(0, 1.5)
-        for wdt, a in ((14, 5), (8, 9), (4, 14)):
+        sh = ((24, 4), (14, 7), (6, 12)) if theme.pal.get("liquid") else ((14, 5), (8, 9), (4, 14))
+        for wdt, a in sh:
             p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+        # 收起态（贴桌面那一条）比展开面板更透：雾层、提亮、压暗统一按这个系数打折，
+# 不然一坨乳白压在桌面上比展开的面板还显眼。
+        self._glass_soft = 1.0 if self.expanded else 0.42
         self._paint_glass(p, path)
         bb = self.body
-        # 4) 轮廓：外侧极淡暗线 + 内侧高光边
+        if theme.pal.get("liquid"):
+            self._paint_liquid(p, path, bb)
+        # 4) 轮廓：外侧极淡暗线 + 内侧高光边（液态玻璃的内侧高光在 _paint_liquid 里画）
         p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
-        rg = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
-        rg.setColorAt(0, theme.rim_top())
-        rg.setColorAt(1, theme.rim_bottom())
-        p.strokePath(path, QtGui.QPen(QtGui.QBrush(rg), 1.0))
+        if not theme.pal.get("liquid"):
+            rg = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
+            rg.setColorAt(0, theme.rim_top())
+            rg.setColorAt(1, theme.rim_bottom())
+            p.strokePath(path, QtGui.QPen(QtGui.QBrush(rg), 1.0))
         self._paint_rest(p, path, bb)
+
+    def _paint_liquid(self, p: QtGui.QPainter, path: QtGui.QPainterPath, bb: QtCore.QRectF):
+        """液态玻璃（对齐 iOS 26 Liquid Glass）：无色透光、只在边缘折射、顶缘一条 specular。
+        苹果的玻璃中间不压色也不变形，所以这里刻意不铺彩色渐变、不做整圈色散。"""
+        k = getattr(self, "_glass_soft", 1.0)
+        p.save()
+        p.setClipPath(path)
+        self._paint_liquid_edge(p, path, bb)          # 边缘透镜：背景在边上被掰弯 + 色散
+
+        # 对角泛光：左上、右下两个角各泛一点白（参考 CSS 液态玻璃的 45° 渐变）
+        p.fillPath(path, QtGui.QColor(255, 255, 255, int(16 * k)))   # 只留一层很薄的乳白，多了就成磨砂
+        dg = QtGui.QLinearGradient(bb.topLeft(), bb.bottomRight())
+        dg.setColorAt(0.0, QtGui.QColor(255, 255, 255, int(44 * k)))
+        dg.setColorAt(0.30, QtGui.QColor(255, 255, 255, 0))
+        dg.setColorAt(0.70, QtGui.QColor(255, 255, 255, 0))
+        dg.setColorAt(1.0, QtGui.QColor(255, 255, 255, int(32 * k)))
+        p.fillPath(path, dg)
+
+        # 角部光斑：光在圆角上聚集，左上最强、右上稍弱，苹果的玻璃角上总有这么两团亮
+        if k > 0.6:      # 收起那条只有 40px 高，这层光斑会糊满整条，直接省掉
+            for fx, fy, rr, aa in ((0.10, 0.0, 170, 38), (0.90, 0.0, 120, 22),
+                                   (0.10, 1.0, 120, 18), (0.90, 1.0, 170, 28)):
+                gl = QtGui.QRadialGradient(
+                    QtCore.QPointF(bb.left() + bb.width() * fx, bb.top() + bb.height() * fy), rr)
+                gl.setColorAt(0.0, QtGui.QColor(255, 255, 255, int(aa * k)))
+                gl.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+                p.fillPath(path, gl)
+
+        # 内侧湿润光晕：贴着边往里渗 12px 的白，玻璃才有"液体"的那种亮
+        p.save()
+        p.setClipPath(path)
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, int(16 * k)), 12.0))
+        p.drawPath(path)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, int(20 * k)), 5.0))
+        p.drawPath(path)
+        p.restore()
+
+        # 只留一根极细的内侧亮线 + 紧贴它的暗线：有了这一暗一亮，边缘才像"玻璃的边"而不是贴纸描边
+        p.save()
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(4, 8, 16, int(30 * k)), 2.6))
+        p.drawPath(path)
+        p.restore()
+        rg = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
+        # 亮线在收起态保留一大半：没有它，贴桌面时连轮廓都看不出是玻璃
+        hi = 0.55 + 0.45 * k
+        rg.setColorAt(0.0, QtGui.QColor(255, 255, 255, int(210 * hi)))
+        rg.setColorAt(0.45, QtGui.QColor(255, 255, 255, int(120 * hi)))
+        rg.setColorAt(1.0, QtGui.QColor(255, 255, 255, int(60 * hi)))
+        p.strokePath(path, QtGui.QPen(QtGui.QBrush(rg), 1.3))
+
+        # 顶缘 specular：只在上半圈，左右两端淡出（苹果那条"反光弧"）
+        sp = QtGui.QLinearGradient(bb.left(), 0, bb.right(), 0)
+        sp.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
+        sp.setColorAt(0.22, QtGui.QColor(255, 255, 255, 252))
+        sp.setColorAt(0.78, QtGui.QColor(255, 255, 255, 218))
+        sp.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+        p.save()
+        p.setClipRect(QtCore.QRectF(bb.left() - 2, bb.top() - 2, bb.width() + 4, bb.height() * 0.42))
+        p.strokePath(path, QtGui.QPen(QtGui.QBrush(sp), 2.6))
+        p.restore()
+
+        # 底缘反光：弱一档，只铺下半圈，给玻璃一点体积
+        bp = QtGui.QLinearGradient(bb.left(), 0, bb.right(), 0)
+        bp.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
+        bp.setColorAt(0.3, QtGui.QColor(255, 255, 255, 55))
+        bp.setColorAt(0.7, QtGui.QColor(255, 255, 255, 40))
+        bp.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+        p.save()
+        p.setClipRect(QtCore.QRectF(bb.left() - 2, bb.top() + bb.height() * 0.58,
+                                    bb.width() + 4, bb.height() * 0.42 + 4))
+        p.strokePath(path, QtGui.QPen(QtGui.QBrush(bp), 1.6))
+        p.restore()
+        p.restore()
+
+    def _paint_liquid_edge(self, p: QtGui.QPainter, path: QtGui.QPainterPath, bb: QtCore.QRectF):
+        """边缘透镜：把身后的背景按「越靠边放大越多」的倍率分段重铺，做出光路弯折。
+
+        液态玻璃的"折射感"全在这一圈：最外侧把背景狠狠挤一下（放大 22%），
+        往里逐渐回到 1.0，所以贴着边缘能看到背景被拉长、被压扁的扭曲，
+        中间仍然是平的 —— 不是"从侧面看玻璃厚度"。
+        """
+        state = self.backdrop.state
+        if not state or state[0] is None or bb.width() < 120 or bb.height() < 120:
+            return
+        tiny, rect, _ = state
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        sharp, srect = getattr(self.backdrop, "sharp", (None, None))
+        src = sharp if (sharp is not None and srect == rect) else tiny
+        cx, cy = bb.center().x(), bb.center().y()
+        base_w, base_h = rect.width(), rect.height()
+        radii = getattr(self, "_body_radii", (0.0,) * 4)
+
+        # 折射带深度：10~20px。窄一点、狠一点 —— 宽了会糊成磨砂边
+        depth = min(20.0, max(10.0, min(bb.width(), bb.height()) * 0.09))
+        n = 12
+
+        def _scale_at(u: float) -> float:          # u: 0 = 折射带内沿，1 = 贴边
+            return 1.0 + 0.46 * (u ** 2.0)         # 到最外圈放大 46%：边缘把背景狠狠压一下
+
+        for i in range(n - 1, -1, -1):
+            t = (i + 0.5) / n                        # 0 = 最内圈，1 = 最外圈
+            u = t
+            s = _scale_at(u)
+            sw, sh = base_w * s, base_h * s
+            target = QtCore.QRectF(cx - sw / 2, cy - sh / 2, sw, sh)
+            inset = depth * (1.0 - t)                # 这一层能盖到的范围：离边多远以内
+            clip = QtGui.QPainterPath()
+            r = bb.adjusted(inset, inset, -inset, -inset)
+            if r.width() <= 1.5 or r.height() <= 1.5:
+                continue
+            clip.addPath(body_path(r, tuple(max(0.0, v - inset) for v in radii)))
+            p.save()
+            p.setClipPath(clip, QtCore.Qt.ClipOperation.IntersectClip)
+            p.drawImage(target, src)
+            p.restore()
+
+        # 色散：不同波长折射率不同，边缘会溢出冷/暖两条细彩边（苹果的玻璃也有，只是很克制）
+        p.save()
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(96, 168, 255, 58), 9.0))
+        p.drawPath(path)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 146, 96, 38), 4.0))
+        p.drawPath(path)
+        p.setPen(QtGui.QPen(QtGui.QColor(150, 235, 255, 44), 1.4))
+        p.drawPath(path)
+        p.restore()
 
     def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
         """毛玻璃底 + 色调 + 光泽（灵动岛本体与内容渐显面纱共用）。"""
@@ -1065,18 +1525,30 @@ class Island(QtWidgets.QWidget):
         if crossfade:
             self._bd_shown = state
         # 3) 色调 + 纵向光泽
+        k = getattr(self, "_glass_soft", 1.0)
         p.fillPath(path, theme.tint_brush(self.body))
+        if theme.pal.get("liquid"):
+            # 苹果的玻璃是「提亮」而不是「刷白」：plus 混一点亮度，背景的颜色和层次还留着
+            p.save()
+            p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
+            p.setOpacity(base_opacity * (0.45 + 0.55 * k))
+            p.fillPath(path, QtGui.QColor(13, 15, 19))
+            p.restore()
+            # 身后太亮（白墙 / 亮色窗口）时压一层暗色，白字才不会糊进背景里；压得越少越透亮
+            dim = int(max(0.0, min(1.0, (theme.luminance - 0.38) / 0.62)) * 72 * k)
+            if dim > 0:
+                p.fillPath(path, QtGui.QColor(8, 11, 18, dim))
         bb = self.body
         g = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
-        g.setColorAt(0, QtGui.QColor(255, 255, 255, 26 if not theme.dark else 14))
+        g.setColorAt(0, QtGui.QColor(255, 255, 255, 26 if not theme.dark else 8))
         g.setColorAt(0.5, QtGui.QColor(255, 255, 255, 0))
-        g.setColorAt(1, QtGui.QColor(255, 255, 255, 10))
+        g.setColorAt(1, QtGui.QColor(255, 255, 255, 6))
         p.fillPath(path, g)
 
     def _paint_rest(self, p: QtGui.QPainter, path: QtGui.QPainterPath, bb: QtCore.QRectF):
-        # 5) 常态动画：沿边缘缓慢游走的流光
+        # 5) 常态动画：沿边缘缓慢游走的流光（液态玻璃保持静止：玻璃不自己发光）
         t = time.perf_counter() - self._t0
-        if not self.expanded:
+        if not self.expanded and not theme.pal.get("liquid"):
             ph = (math.sin(t * 0.55) * 0.5 + 0.5)
             far_y = bb.bottom() if self.edge != "bottom" else bb.top()
             pt = QtCore.QPointF(bb.left() + bb.width() * ph, far_y)
@@ -1099,15 +1571,29 @@ class Island(QtWidgets.QWidget):
             self.compact.squash = ((1 + 0.05 * pk, 1 - 0.16 * pk) if horiz else (1 - 0.16 * pk, 1 + 0.05 * pk))
             p.save()
             p.setClipPath(path)               # 内容（含表情）不超出灵动岛
-            self.compact.paint(p, bb, self.compact_a.x, self.peak_fn() if self.compact.mode() == "media" else 0.0)
+            self.compact.paint(AdaptivePainter(p, self), bb, self.compact_a.x,
+                               self.peak_fn() if self.compact.mode() == "media" else 0.0)
             p.restore()
         p.end()
 
     # ================================================================ 鼠标
+    def _strip_hot(self) -> QtCore.QRectF:
+        """极简细边的悬停热区：窗口只有 4px，判定范围朝屏幕内侧放宽，免得鼠标擦边就没反应。"""
+        b = self.body
+        px, py = 6.0, 6.0
+        if self.edge == "left":
+            return b.adjusted(0, -py, px, py)
+        if self.edge == "right":
+            return b.adjusted(-px, -py, 0, py)
+        if self.edge == "top":
+            return b.adjusted(-py, 0, py, px)
+        return b.adjusted(-py, -px, py, 0)
+
     def _inside(self, gp: QtCore.QPoint) -> bool:
         lp = QtCore.QPointF(gp - self._win_origin)
         if self.edge_strip and not self.expanded and self.mode == "anchored":
-            return self.path.contains(lp + QtCore.QPointF(0.5, 0.5))
+            return (self.path.contains(lp + QtCore.QPointF(0.5, 0.5))
+                    or self._strip_hot().contains(lp))
         if self.path.contains(lp):
             return True
         return self.body.adjusted(-4, -4, 4, 4).contains(lp)
@@ -1122,6 +1608,76 @@ class Island(QtWidgets.QWidget):
             return
         inside = self._inside(QtGui.QCursor.pos())
         now = time.monotonic()
+        if self.expanded and self.mode == "anchored" and not self.passthrough():
+            self.nav.sync_cursor()          # 兜底：指针所在标签永远说了算，25ms 一次
+        if (inside and not self.expanded and not self.passthrough()
+                and self.compact.mode() in ("msg", "download") and cfg.get("island.edge_strip", False)
+                and self._strip_until - now < 1.0):
+            # 悬停读正文 / 下载列表期间持续续期，否则细边模式到期会把卡片从指针下缩回 4px
+            self._strip_until = now + 2.0
+        if self._dl_hover and (self.compact.mode() != "download" or not self.compact.download_multi()):
+            self._set_dl_hover(False)
+        was_msg_hover = self._msg_hover
+        msg_hover = bool(inside and not self.expanded and not self.edge_strip
+                         and not self.passthrough() and self.compact.mode() == "msg")
+        if msg_hover:
+            if not was_msg_hover:
+                self._msg_base_size = (self.sw.x, self.sh.x)
+                self._set_msg_hover(True)
+                self._msg_full_size = self.compact.size_hint()
+            if not self._msg_hover_seen and self._msg_hover_progress() >= 0.6:
+                self._msg_hover_seen = True
+            # 悬停消息只展开正文块；只有继续向外滑出正文子窗口才衔接到完整消息页
+            self._hover_since = self._out_since = None
+            if self.poke.target != 0.0:
+                self.poke.to(0.0, 300, 0.5)
+            return
+        if (was_msg_hover and self._msg_hover_seen and not inside and not self.expanded
+                and not self.passthrough() and self.mode == "anchored"
+                and self.expand_mode() != "never"):
+            # 正文子窗口已经展开后向外滑动：顺势展开主面板并直接落在「消息」Tab，
+            # 交给同一套尺寸弹簧继续生长，而不是先缩回去再重新展开。
+            self._msg_hover_seen = False
+            self._hover_since = self._out_since = None
+            page = "msg" if "msg" in self.nav.keys() else self._hover_page()
+            self.expand(page)
+            if self._msg_hover:
+                self._set_msg_hover(False)
+            self._kick()
+            return
+        self._set_msg_hover(msg_hover)
+
+        # ---- 多任务下载预览：悬停纵向展开其余任务进度条；继续向外滑出则衔接到控制页 ----
+        was_dl_hover = self._dl_hover
+        dl_hover = bool(inside and not self.expanded and not self.edge_strip
+                        and not self.passthrough() and self.compact.mode() == "download"
+                        and self.compact.download_multi())
+        if dl_hover:
+            if not was_dl_hover:
+                self._dl_base_size = (self.sw.x, self.sh.x)
+                self._set_dl_hover(True)
+                self._dl_full_size = self.compact.size_hint()
+            if not self._dl_hover_seen and self._dl_hover_progress() >= 0.6:
+                self._dl_hover_seen = True
+            self._hover_since = self._out_since = None
+            if self.poke.target != 0.0:
+                self.poke.to(0.0, 300, 0.5)
+            return
+        if (was_dl_hover and self._dl_hover_seen and not inside and not self.expanded
+                and not self.passthrough() and self.mode == "anchored"
+                and self.expand_mode() != "never"
+                and self.compact.mode() == "download" and self.compact.download_multi()):
+            # 任务列表已经展开后向外滑动：顺势展开主面板并直接落在「控制」Tab，
+            # 保留列表外观淡出，交给同一套尺寸弹簧继续生长，而不是先缩回去。
+            self._dl_hover_seen = False
+            self._hover_since = self._out_since = None
+            page = "ctl" if "ctl" in self.nav.keys() else None
+            self.expand(page)
+            if self._dl_hover:
+                self._set_dl_hover(False)
+            self._kick()
+            return
+        self._set_dl_hover(dl_hover)
         if not self.expanded and not self.edge_strip:
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
             # 只有鼠标进入灵动岛范围才挤压；越靠近中心挤压越强（边缘处几乎不变形）。
@@ -1162,7 +1718,10 @@ class Island(QtWidgets.QWidget):
                 elif (now - self._hover_since) * 1000 >= cfg.get("island.hover_expand_ms", 220) \
                         and not (user32.GetAsyncKeyState(0x01) & 0x8000):
                     self._hover_since = None
-                    self.expand()
+                    page = self._hover_page()
+                    if self.compact.mode() == "download" and "ctl" in self.nav.keys():
+                        page = "ctl"
+                    self.expand(page)
         else:
             self._hover_since = None
             if self.expanded:
@@ -1423,3 +1982,4 @@ class Island(QtWidgets.QWidget):
 
 
 _ = G
+

@@ -15,7 +15,7 @@ from ctypes import wintypes as W
 from PySide6 import QtCore, QtGui
 
 WDA_EXCLUDEFROMCAPTURE = 0x11
-DOWN = 12  # 缩小倍数（越大越糊）
+DOWN = 5  # 缩小倍数（越大越糊；5 保留轮廓，配合多次平均模糊做出苹果那种"雾面透光"）
 
 _u32 = ctypes.WinDLL("user32")
 _gdi = ctypes.WinDLL("gdi32")
@@ -101,6 +101,9 @@ class Backdrop(QtCore.QObject):
         super().__init__()
         # (模糊小图, 对应的全局逻辑区域, 亮度)；整体替换，主线程读到的总是一致的一组
         self.state: tuple = (None, QtCore.QRect(), 0.5)
+        # 未模糊的小图 + 区域：边缘透镜要从这里取样——苹果的玻璃边缘是「清晰地在弯折」，
+        # 只有中间才是雾面，所以透镜带不能用糊掉的那张。
+        self.sharp: tuple = (None, QtCore.QRect())
         self._sig = None
         self._lock = threading.Lock()
         self._want: tuple | None = None     # (逻辑区域, 物理区域)
@@ -185,18 +188,27 @@ class Backdrop(QtCore.QObject):
 
     def _capture(self, r: QtCore.QRect, phys):
         tw, th = max(2, r.width() // DOWN), max(2, r.height() // DOWN)
+        # 透镜要清晰取样：先抓半分辨率（缩放倍数小、细节还在），再从它派生出雾面小图和取样图
+        hw, hh = max(2, r.width() // 2), max(2, r.height() // 2)
         toggle = self.self_exclude and self.hwnd
         if toggle:
             _u32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
         try:
-            img = grab_tiny(phys[0], phys[1], phys[2], phys[3], tw, th)
+            img = grab_tiny(phys[0], phys[1], phys[2], phys[3], hw, hh)
         finally:
             if toggle:
                 _u32.SetWindowDisplayAffinity(self.hwnd, 0)
         if img is None:
             return
-        img = img.convertToFormat(QtGui.QImage.Format.Format_ARGB32_Premultiplied)
-        img = _blur(_blur(img))
+        hi = img.convertToFormat(QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        # 玻璃面要"看得穿"：半分辨率 + 只霜化一遍，背景的轮廓、颜色、明暗都还在。
+        # 之前是 1/5 + 三遍模糊，出来的是磨砂（matte），只剩色块 —— 那不是液态玻璃。
+        # 现在只在半分辨率上做一次 3x3 平均（≈屏幕上 2px 的柔化），
+        # 后面的窗口边框、图标、文字轮廓都还认得出来，这就是"透"。
+        clear = _blur(_blur(hi))
+        img = clear
+        sharp = clear                          # 透镜和玻璃面共用同一张清晰取样
+        self.sharp = (sharp, QtCore.QRect(r))
         mode = QtCore.Qt.TransformationMode.SmoothTransformation
         sig = bytes(img.scaled(8, 4, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode).constBits())
         c = img.scaled(1, 1, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode).pixelColor(0, 0)

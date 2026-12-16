@@ -2,11 +2,55 @@
 """主题：浅色 / 深色毛玻璃配色、字体、图标码位。auto 模式按身后画面亮度自动切换。"""
 from __future__ import annotations
 
+import os
+
 from PySide6 import QtCore, QtGui
 
-UI_FAMILIES = ["HarmonyOS Sans", "MiSans", "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI"]
-NUM_FAMILIES = ["HarmonyOS Sans", "Segoe UI Variable Display", "Segoe UI"]
+UI_FAMILIES = ["HYWenHei", "汉仪文黑", "Genshin Han + Whimscape", "MiSans", "Segoe UI Variable Text",
+               "Microsoft YaHei UI", "Segoe UI"]
+NUM_FAMILIES = ["HYWenHei", "汉仪文黑", "Genshin Han + Whimscape", "Segoe UI Variable Display", "Segoe UI"]
 ICON_FAMILIES = ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+
+# 用户指定的桌面字体；可以用环境变量 WISLAND_FONT 覆盖
+FONT_FILE = os.environ.get("WISLAND_FONT") or os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), r"Microsoft\Windows\Fonts\原神汉字+Whimscape桌面字体.ttf")
+
+_font_loaded: dict = {"done": False, "ok": False}
+
+
+def load_fonts() -> bool:
+    """把 WISLAND_FONT 指向的 TTF 装进 Qt 并排到 UI 字体第一位（需在 QApplication 之后调用）。
+
+    文件缺失 / 加载失败就静默回退到原有字体链，不影响启动。
+    """
+    if _font_loaded["done"]:
+        return _font_loaded["ok"]
+    _font_loaded["done"] = True
+    try:
+        if not os.path.isfile(FONT_FILE):
+            return False
+        fid = QtGui.QFontDatabase.addApplicationFont(FONT_FILE)
+        if fid < 0:
+            return False
+        fams = QtGui.QFontDatabase.applicationFontFamilies(fid)
+        if not fams:
+            return False
+        for fam in reversed(fams):
+            if fam in UI_FAMILIES:
+                UI_FAMILIES.remove(fam)
+            UI_FAMILIES.insert(0, fam)
+            if fam in NUM_FAMILIES:
+                NUM_FAMILIES.remove(fam)
+            NUM_FAMILIES.insert(0, fam)
+        _font_loaded["ok"] = True
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ui_css() -> str:
+    """给 QSS（QMenu 提示框等）用的 font-family 串。"""
+    return ",".join(f"'{f}'" for f in UI_FAMILIES[:4])
 
 
 class G:
@@ -22,6 +66,7 @@ class G:
     CPU = "\uE950"
     PULSE = "\uE9D9"
     CLIP = "\uE77F"
+    STASH = "\uE74E"  # 暂存架：保存 / 收纳
     COPY = "\uE8C8"
     TRANSLATE = "\uF2B7"
     VOLUME = "\uE767"
@@ -37,6 +82,7 @@ class G:
     NEXT = "\uE893"
     PIN = "\uE718"
     UNPIN = "\uE77A"
+    CENTER = "\uE93C"   # 居中：方框内一个点
     CLOSE = "\uE711"
     REFRESH = "\uE72C"
     POWER = "\uE7E8"
@@ -119,10 +165,19 @@ PALETTES = {
         "rim1": (255, 255, 255, 210), "rim2": (255, 255, 255, 70), "outline": (12, 32, 56, 60),
         "menu": ("rgba(247,239,225,248)", "#0c2038", "rgba(50,171,253,70)"),
     },
+    # 液态玻璃：对齐 iOS 26 Liquid Glass——几乎不压色，靠边缘透镜和顶缘高光出质感（绘制在 island._paint_liquid）
+    "liquid": {
+        "dark": True, "liquid": True, "text": (246, 250, 255), "t2": 0.74, "t3": 0.56,
+        "tint": (236, 242, 252, 10), "card": (255, 255, 255, 46), "hover": (255, 255, 255, 36),
+        "pill": (255, 255, 255, 150), "pill_fg": "#0a1626", "track": (255, 255, 255, 40), "fill": (245, 250, 255, 240),
+        "on": "#79d8ff", "up": "#ff6b7a", "down": "#4fe0b0",
+        "rim1": (255, 255, 255, 215), "rim2": (255, 255, 255, 80), "outline": (10, 16, 32, 90),
+        "menu": ("rgba(20,22,28,238)", "white", "rgba(255,255,255,50)"),
+    },
 }
 
 THEME_NAMES = [("auto", "跟随背景自动"), ("light", "浅色毛玻璃"), ("dark", "深色毛玻璃"),
-               ("rouge", "胭脂撞色"), ("sky", "晴空渐变")]
+               ("rouge", "胭脂撞色"), ("sky", "晴空渐变"), ("liquid", "液态玻璃")]
 
 
 class Theme(QtCore.QObject):
@@ -132,6 +187,10 @@ class Theme(QtCore.QObject):
         super().__init__()
         self.mode = mode
         self._lum = 0.5
+        # 背景亮度探针：island 装入「全局坐标 -> 该点最终亮度(0..1)」的函数，
+        # 文字绘制前用它决定用浅色还是深色字，白背景上就不会白字糊成一片。
+        self.probe = None
+        self.probe_gen = 0          # 背景更新代数：变了就说明取样缓存要作废
         self.pal_name = None
         self._apply(mode if mode in PALETTES else "dark")
 
@@ -182,6 +241,11 @@ class Theme(QtCore.QObject):
 
     def text(self, a: float = 1.0) -> QtGui.QColor:
         return self._c("text", a)
+
+    @property
+    def luminance(self) -> float:
+        """身后画面的平均亮度（0..1，已做平滑），给液态玻璃做自适应对比度用。"""
+        return self._lum
 
     def text2(self, a: float = 1.0) -> QtGui.QColor:
         return self._c("text", self.pal["t2"] * a)
@@ -267,7 +331,17 @@ KIND_COLORS = {
     "wechat": QtGui.QColor("#07c160"),
     "mail": QtGui.QColor("#ff9f0a"),
     "stock": QtGui.QColor("#ff5a52"),
+    "feishu": QtGui.QColor("#3370ff"),
+    "dingtalk": QtGui.QColor("#3296fa"),
+    "wxwork": QtGui.QColor("#2c7feb"),
+    "telegram": QtGui.QColor("#2aabee"),
+    "discord": QtGui.QColor("#5865f2"),
+    "slack": QtGui.QColor("#7c3aed"),
+    "teams": QtGui.QColor("#6264a7"),
+    "whatsapp": QtGui.QColor("#25d366"),
     "other": QtGui.QColor("#8e8e93"),
 }
 
 theme = Theme()
+
+

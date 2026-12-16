@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""日译中：DeepSeek（OpenAI 兼容）流式接口。参考 译声 jpsub/core/translate.py。
+"""多语言翻译：DeepSeek（OpenAI 兼容）流式接口。
 
 信号
   delta(int, str)     (请求 id, 新增片段)
@@ -20,6 +20,7 @@ from PySide6 import QtCore
 
 from wisland.core.bg import launch, run_bg, ui
 from wisland.core.config import DATA_DIR, cfg, expand
+from wisland.core.languages import language_name
 from wisland.services.usage import balance_text, record_usage
 
 HISTORY_PATH = DATA_DIR / "translate_history.json"
@@ -27,17 +28,22 @@ HISTORY_MAX = 30
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 TOTAL_DEADLINE_S = 60.0
 
-SYSTEM_PROMPT = (
-    "你是专业的日译中翻译。把用户给出的文本翻译成简体中文。\n"
-    "要求：\n"
-    "1. 只输出译文，不加解释、原文、引号或任何前后缀。\n"
-    "2. 译文自然、简洁，符合中文表达习惯；保留原文的语气、情绪、敬语层次、时态、否定和疑问。\n"
-    "3. 保留原文的段落与换行结构；专有名词、作品名、人名使用中文圈通行译法，没有通行译法时音译或保留原文。\n"
-    "4. 网络用语与俚语按语境意译（如 草→笑死，エモい→戳心，推し→本命，やばい 按褒贬译为「绝了/不妙」）。\n"
-    "5. 原文省略主语时不擅自补出；句子没说完时保留未完成的语气。\n"
-    "6. 如果输入不是日语，也照样翻译成简体中文。\n"
-    "7. 如果输入只是一个日语单词或短词组：第一行给出中文释义；第二行写「读音：假名」并附一句简短的补充释义（词性或用法）。"
-)
+
+def system_prompt(source_lang: str = "auto", target_lang: str = "zh") -> str:
+    source = language_name(source_lang, source=True)
+    target = language_name(target_lang)
+    return (
+        f"你是专业的多语言翻译。把用户给出的文本从{source}翻译成{target}。\n"
+        "要求：\n"
+        "1. 只输出译文，不加解释、原文、引号或任何前后缀；自动识别时先判断原文语言。\n"
+        "2. 译文自然、简洁，符合目标语言表达习惯；保留原文的语气、情绪、敬语层次、时态、否定和疑问。\n"
+        "3. 保留原文的段落与换行结构；专有名词、作品名、人名使用目标语言通行译法，没有通行译法时音译或保留原文。\n"
+        "4. 网络用语与俚语按语境意译，不逐字硬译；原文省略主语时不擅自补出，句子没说完时保留未完成的语气。\n"
+        "5. 如果输入只是一个日语单词或短词组，且目标是中文：第一行给出中文释义；第二行写「读音：假名」并附一句简短的词性或用法说明。"
+    )
+
+
+SYSTEM_PROMPT = system_prompt()  # 保留给旧的外部调用方；新请求按实际语言对生成。
 
 
 class _Cancelled(Exception):
@@ -134,7 +140,7 @@ class TranslateService(QtCore.QObject):
             return self._client
 
     # ---------- translate ----------
-    def translate(self, text: str) -> int:
+    def translate(self, text: str, source_lang: str | None = None, target_lang: str | None = None) -> int:
         self._seq += 1
         rid = self._seq
         self._current = rid
@@ -142,7 +148,9 @@ class TranslateService(QtCore.QObject):
         if not text:
             QtCore.QTimer.singleShot(0, lambda: self.failed.emit(rid, "没有要翻译的文字"))
             return rid
-        run_bg(self._work, rid, text)
+        source = source_lang or str(cfg.get("translate.source_lang") or "auto")
+        target = target_lang or str(cfg.get("translate.target_lang") or "zh")
+        run_bg(self._work, rid, text, source, target)
         return rid
 
     def cancel(self):
@@ -151,7 +159,7 @@ class TranslateService(QtCore.QObject):
     def _alive(self, rid: int) -> bool:
         return self._current == rid
 
-    def _work(self, rid: int, text: str):
+    def _work(self, rid: int, text: str, source_lang: str = "auto", target_lang: str = "zh"):
         if not self._alive(rid):
             return  # 还没开始就已被更新的请求取代
         usage = None
@@ -161,7 +169,7 @@ class TranslateService(QtCore.QObject):
                 raise RuntimeError("未设置 DeepSeek API Key（config.json → translate.api_key）")
             payload = {
                 "model": model,
-                "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                "messages": [{"role": "system", "content": system_prompt(source_lang, target_lang)},
                              {"role": "user", "content": text}],
                 "temperature": 1.0,
                 "thinking": {"type": "disabled"},
@@ -204,7 +212,7 @@ class TranslateService(QtCore.QObject):
             if not out:
                 raise RuntimeError("DeepSeek 未返回译文")
             self.finished.emit(rid, out)
-            ui(lambda: self._add_history(text, out))
+            ui(lambda: self._add_history(text, out, source_lang, target_lang))
         except _Cancelled:
             return
         except Exception as e:  # noqa: BLE001
@@ -222,9 +230,10 @@ class TranslateService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             return []
 
-    def _add_history(self, src: str, dst: str):
+    def _add_history(self, src: str, dst: str, source_lang: str = "auto", target_lang: str = "zh"):
         self.history = [h for h in self.history if h.get("src") != src]
-        self.history.insert(0, {"src": src[:2000], "dst": dst[:4000], "time": time.time()})
+        self.history.insert(0, {"src": src[:2000], "dst": dst[:4000], "time": time.time(),
+                                "source_lang": source_lang, "target_lang": target_lang})
         del self.history[HISTORY_MAX:]
         try:
             tmp = HISTORY_PATH.with_suffix(".tmp")

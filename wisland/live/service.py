@@ -61,10 +61,14 @@ class LiveService(QtCore.QObject):
         from ..core.bg import run_bg
         run_bg(lambda: __import__("wisland.live.pipeline"))
 
-    def available(self) -> tuple[bool, str]:
+    def available(self, language: str | None = None) -> tuple[bool, str]:
+        from .asr import FinalASR, engine_for_language
         from .paths import MODELS
-        if not (MODELS / "parakeet-ja-0.6b-int8").exists() or not (MODELS / "silero_vad.onnx").exists():
-            return False, "缺少识别模型（约 630MB）"
+        lang = language or str(cfg.get("live.asr.language") or "ja")
+        if not (MODELS / "silero_vad.onnx").exists():
+            return False, "缺少静音检测模型"
+        if not FinalASR.available(engine_for_language(lang), lang):
+            return False, "缺少日语识别模型（约 630MB）" if lang == "ja" else "缺少多语言识别模型（约 240MB）"
         return True, ""
 
     @property
@@ -104,8 +108,9 @@ class LiveService(QtCore.QObject):
     def _download(self):
         """第一次使用：在后台下载模型，下完自动开始聆听。"""
         from .download import ModelDownloader
-        if self._dl is None:
-            self._dl = ModelDownloader(self)
+        language = str(cfg.get("live.asr.language") or "ja")
+        if self._dl is None or self._dl.language != language:
+            self._dl = ModelDownloader(self, language=language)
             self._dl.progress.connect(lambda f, text: self.status.emit(text))
             self._dl.finished.connect(self._downloaded)
         self.status.emit("正在连接下载服务器…")

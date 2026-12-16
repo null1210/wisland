@@ -110,27 +110,86 @@ def set_autostart(on: bool):
                 pass
 
 
+def _bring_existing_to_front() -> bool:
+    """第二个实例启动时，把已经在跑的那个岛叫到前台，而不是默默退出
+    （从桌面快捷方式双击时，默默退出看起来就像"闪退"）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.WinDLL("user32")
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _lp):
+        if not u.IsWindowVisible(hwnd):
+            return True
+        title = ctypes.create_unicode_buffer(64)
+        u.GetWindowTextW(hwnd, title, 64)
+        if title.value.strip().lower() == "wisland":
+            found.append(hwnd)
+            return False
+        return True
+
+    try:
+        u.EnumWindows(cb, 0)
+        for hwnd in found:
+            u.ShowWindow(hwnd, 9)                 # SW_RESTORE
+            u.SetForegroundWindow(hwnd)
+        return bool(found)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main():
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("wisland")
+    from .ui.theme import load_fonts, ui_font
+    load_fonts()                       # 用户指定的桌面字体（原神汉字 + Whimscape），失败则用默认链
+    app.setFont(ui_font(13))           # 提示框 / 右键菜单等全局默认也走同一套字体
     bg.init()
 
     lock = QtCore.QLockFile(str(DATA_DIR / "wisland.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock(100):
-        print("wisland 已在运行")
-        return 0
+    # 100ms 在杀软扫描 / 机械盘上会偶发抢不到锁，进程直接 return 0，看起来就是"双击后闪一下没了"
+    if not lock.tryLock(2000):
+        info = lock.getLockInfo()
+        pid = int(info[0]) if info else 0
+        running = False
+        if pid > 0:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if h:
+                code = ctypes.c_ulong()
+                ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+                ctypes.windll.kernel32.CloseHandle(h)
+                running = code.value == 259        # STILL_ACTIVE
+        if not running:
+            # 上次被强杀 / 崩溃留下的锁，清掉再来
+            lock.removeStaleLockFile()
+            if lock.tryLock(1500):
+                print("清理了残留的实例锁，继续启动", flush=True)
+            else:
+                print("wisland 锁仍被占用，把已有实例带到前台", flush=True)
+                _bring_existing_to_front()
+                return 0
+        else:
+            print("wisland 已在运行，把已有实例带到前台", flush=True)
+            _bring_existing_to_front()
+            return 0
     fix_autostart()
 
     from .services.audio import AudioService, BrightnessService
     from .services.clash import ClashService
     from .services.clipboard import ClipboardService
+    from .services.downloads import DownloadMonitor
+    from .services.torrent import TorrentLink
     from .services.mailcheck import MailCheckService
     from .services.media import MediaService
     from .services.notify import NotifyService
     from .services.stocks import StockService
+    from .services.stash import StashService
     from .services.system import RadioService, WindowService
     from .services.lyrics import LyricsService
     from .services.translate import TranslateService
@@ -139,6 +198,7 @@ def main():
     from .ui.pages.home import HomePage, MessagesPage
     from .ui.pages.info import StocksPage, WeatherPage
     from .ui.pages.system import ControlsPage, styled_menu
+    from .ui.pages.stash import StashDropFilter, StashPage
     from .ui.pages.tools import ClipboardPage, TranslatePage
     from .ui.pages.usage import UsagePage
     from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
@@ -153,8 +213,11 @@ def main():
     ctx.windows = WindowService()
     ctx.notify = NotifyService()
     ctx.stocks = StockService()
+    ctx.stash = StashService()
     ctx.weather = WeatherService()
     ctx.clash = ClashService()
+    ctx.torrent = TorrentLink()
+    ctx.downloads = DownloadMonitor()
     ctx.translate = TranslateService()
     ctx.lyrics = LyricsService()
     ctx.clipboard = ClipboardService()
@@ -169,7 +232,7 @@ def main():
     ctx.island = None
 
     pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
-             ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
+             ClipboardPage(ctx), StashPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
 
@@ -182,6 +245,24 @@ def main():
     island = Island(pages, peak_fn=peak)
     ctx.island = island
     compact = island.compact
+
+    # 外部文件 / 文本拖到收起胶囊或展开后的任意子控件，都统一进入暂存页。
+    island.setAcceptDrops(True)
+    stash_drops = StashDropFilter(island, ctx.stash)
+    app.installEventFilter(stash_drops)
+
+    def on_stashed(kind: str, count: int):
+        """文件 / 文本拖进来：直接把灵动岛展开到暂存页，并切到对应的标签。"""
+        P["stash"].set_kind(kind)
+        if island.expanded:
+            island.show_page("stash")
+        else:
+            island.expand("stash")
+        P["stash"].sc.verticalScrollBar().setValue(0)
+
+    stash_drops.accepted.connect(on_stashed)
+    stash_drops.failed.connect(lambda m: QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), m, island))
+    ctx.stash_drops = stash_drops
 
     # ---------------- 媒体 ----------------
     media_st = {"key": None, "lyr": None, "prev_view": None, "playing": False}
@@ -204,7 +285,7 @@ def main():
     ctx.lyrics.ready.connect(on_lyrics_ready)
 
     def back_to_view():
-        # 暂停一段时间后回到原来的收起视图（时间天气 / 小形象）
+        # 暂停一段时间后回到原来的收起视图（时间天气 / 音乐）
         if not compact.playing() and media_st["prev_view"] and compact.view == "music":
             compact.set_view(media_st["prev_view"])
             island._kick()
@@ -220,7 +301,7 @@ def main():
         if cfg.get("media.auto_show", True):
             if playing and (not media_st["playing"] or key != media_st["key"]):
                 back_timer.stop()
-                if compact.view in ("clock", "pet"):
+                if compact.view == "clock":
                     media_st["prev_view"] = compact.view
                     compact.set_view("music")
             elif not playing and media_st["playing"] and media_st["prev_view"]:
@@ -256,6 +337,9 @@ def main():
     compact.set_view(cfg.get("island.compact_view", "clock"))
 
     def on_wheel(d):
+        # 消息预览 / 下载进度预览不是普通轮播页，滚轮不会把它们切走。
+        if compact.view == "msg" or compact.download:
+            return
         v = compact.cycle_view(d)
         cfg.set("island.compact_view", v)
         island._kick()
@@ -271,29 +355,119 @@ def main():
         m = d.get("mode")
         if d.get("ok") and clash_state["mode"] and m != clash_state["mode"] and not island.expanded:
             names = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式"}
-            island.activity({"glyph": G.GLOBE, "title": "Clash", "sub": names.get(m, m)}, 2.2)
+            island.activity({"glyph": G.GLOBE, "title": d.get("client") or "代理",
+                             "sub": names.get(m, m)}, 2.2)
         if d.get("ok"):
             clash_state["mode"] = m
     ctx.clash.updated.connect(on_clash)
 
+    # 收起态下载进度预览：合并浏览器/网盘监视与 qBittorrent/Aria2 任务
+    dl_state = {"service": {}, "torrent": {}}
+
+    def sync_compact_download():
+        tasks = []
+        for key in ("service", "torrent"):
+            for t in (dl_state[key].get("tasks") or []):
+                if str(t.get("state") or "downloading") != "completed":
+                    tasks.append(t)
+        compact.set_download(tasks)
+        if compact.download:
+            # 极简细边模式下，有下载任务时临时恢复胶囊以显示进度预览
+            island.show_strip_briefly(2.2)
+        else:
+            island.trim_strip()
+        island._kick()
+
+    def on_downloads(d):
+        dl_state["service"] = d or {}
+        P["ctl"].set_downloads(d)
+        sync_compact_download()
+
+    def on_torrent(d):
+        dl_state["torrent"] = d or {}
+        P["ctl"].set_torrent(d)
+        sync_compact_download()
+
+    ctx.torrent.updated.connect(on_torrent)
+    ctx.downloads.updated.connect(on_downloads)
+
+    def on_download_finished(t):
+        if not island.expanded:
+            island.activity({"glyph": G.DOWN, "title": "下载完成",
+                             "sub": t.get("name") or ""}, 4.0)
+    ctx.downloads.finished.connect(on_download_finished)
+
+
+    # ---------------- 新消息预览（收起态） ----------------
+    msg_view = {"prev": None, "timer": QtCore.QTimer(app, singleShot=True)}
+
+    def end_msg_preview(force: bool = False):
+        """预览结束：回到之前的收起视图；悬停看正文时暂停倒计时。"""
+        if compact.msg_hover and not force:
+            return
+        if force:
+            island._set_msg_hover(False)
+        msg_view["timer"].stop()
+        if compact.view == "msg":
+            prev = msg_view["prev"] or cfg.get("island.compact_view", "clock")
+            if prev not in compact.views:
+                prev = "clock"
+            compact.set_view(prev)
+            island._kick()
+        msg_view["prev"] = None
+        island.trim_strip()
+
+    def on_msg_hover(on: bool):
+        msg_view["timer"].stop()
+        if not on and compact.view == "msg":
+            secs = float(cfg.get("island.msg_preview_s", 8) or 0)
+            if secs > 0:
+                msg_view["timer"].start(int(min(3.0, secs) * 1000))
+
+    def show_msg_preview(n) -> bool:
+        """新消息到达：收起态切到消息预览，停留 island.msg_preview_s 秒后回到原视图。
+        返回 False 表示这次没显示预览（展开中 / 可穿透 / 关掉了预览），调用方可以改用提示条。"""
+        if not cfg.get("island.msg_preview", True) or island.expanded or island.passthrough():
+            return False
+        if compact.view != "msg":
+            msg_view["prev"] = compact.view
+        secs = float(cfg.get("island.msg_preview_s", 8) or 0)
+        # 细边模式下先把胶囊放出来，否则预览只有 4 像素宽，根本看不见
+        island.show_strip_briefly((min(secs, 20.0) if secs > 0 else 15.0) + 0.6)
+        island.set_msg_vertical(True)      # 左右吸附时用窄高的竖排卡片
+        compact.set_msg({"kind": n.get("kind", "other"), "name": n.get("name", ""),
+                         "sender": n.get("sender", ""), "text": n.get("text", ""),
+                         "source": n.get("source", ""), "time": n.get("time") or time.time()})
+        compact.set_view("msg")
+        island._kick()
+        msg_view["timer"].stop()
+        if secs > 0:
+            msg_view["timer"].start(int(secs * 1000))
+        return True
+
+    msg_view["timer"].timeout.connect(end_msg_preview)
+    island.msg_hover_changed.connect(on_msg_hover)
 
     # ---------------- 消息提醒 ----------------
     def on_notified(n):
         kind = n.get("kind", "other")
         glyph = {"mail": G.MAIL, "qq": G.CHAT, "wechat": G.MESSAGE}.get(kind, G.BELL)
-        sub = "新邮件" if kind == "mail" else (n.get("sender") or "新消息")
-        compact.pet.react("surprise")
-        P["home"].pet.face.react("surprise")
-        island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
-                         "title": n.get("name", kind), "sub": sub}, 4.0)
+        sub = n.get("text") or ("新邮件" if kind == "mail" else (n.get("sender") or "新消息"))
+        if not show_msg_preview(n):
+            island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
+                             "title": n.get("name", kind), "sub": sub}, 4.0)
         if P["msg"].active:
             P["msg"].refresh()
 
     def on_counts(c):
         compact.badges = dict(c)
-        island.nav.set_badge("msg", sum(c.values()))
+        total = sum(int(v or 0) for v in c.values())
+        island.set_unread(total)
+        island.nav.set_badge("msg", total)
         if P["msg"].active:
             P["msg"].refresh()
+        if total <= 0:
+            end_msg_preview(force=True)       # 全部已读：即使正悬停也立即收回预览
         island._kick()
     ctx.notify.notified.connect(on_notified)
     ctx.notify.counts_changed.connect(on_counts)
@@ -413,6 +587,9 @@ def main():
         for mode, label in (("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")):
             a = em.addAction(("✓  " if island.expand_mode() == mode else "    ") + label)
             a.triggered.connect(lambda _=False, m=mode: island.set_expand_mode(m))
+        menu.addAction("居中吸附（贴到这条边的正中）").triggered.connect(lambda: island.center_on_edge())
+        menu.addAction("回原点").triggered.connect(lambda: island.go_home())
+        menu.addAction("把当前位置设为原点").triggered.connect(lambda: island.set_home_here())
         a = menu.addAction("收起时显示极简细边")
         a.setCheckable(True)
         a.setChecked(island.edge_strip)
@@ -461,14 +638,14 @@ def main():
     def on_pt(on):
         home.a_pt.set_on(on, None, "可穿透")
         if on:
-            compact.set_view("pet")            # 穿透时直接显示小形象
+            compact.set_view("clock")         # 穿透时使用静态时间视图，不再运行表情动画
             island._kick()
     island.mode_changed.connect(on_mode)
     island.passthrough_changed.connect(on_pt)
     on_mode(island.expand_mode())
     home.a_pt.set_on(island.passthrough(), None, "可穿透")
     if island.passthrough():
-        compact.set_view("pet")
+        compact.set_view("clock")
     island.nav.add_right_button(G.GEAR, "设置", lambda: show_menu(QtGui.QCursor.pos()))
 
     tray = QtWidgets.QSystemTrayIcon(QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff"))), app)
@@ -510,15 +687,8 @@ def main():
     tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()
 
-    # ---------------- 收起态：时间天气与小形象每隔几十秒自动轮换 ----------------
-    def auto_cycle():
-        if island.expanded or island.passthrough() or compact.view not in ("clock", "pet"):
-            return
-        compact.set_view("pet" if compact.view == "clock" else "clock")
-        island._kick()
-    cyc = int(cfg.get("island.auto_cycle_s", 30) or 0)
-    if cyc > 0:
-        QtCore.QTimer(app, interval=cyc * 1000, timeout=auto_cycle).start()
+    # ---------------- 收起态 ----------------
+    # 小形象模块已移除；时间天气与音乐仅由用户滚轮或播放状态切换。
 
     # ---------------- 全屏时隐藏 ----------------
     def check_fullscreen():
@@ -534,7 +704,8 @@ def main():
     # ---------------- 启动 ----------------
     island.show()
     for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
-              ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
+              ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.translate, ctx.clipboard, ctx.mailcheck,
+              ctx.learn):
         try:
             if hasattr(s, "start"):
                 s.start()
@@ -545,9 +716,12 @@ def main():
     fs_timer.start()
 
     def shutdown():
+        print("wisland 退出：aboutToQuit", flush=True)
+        ctx.stash.stop()               # 关机 / 退出前保存最后一次文本编辑和文件卡片
         ctx.live.stop(wait=True)
         for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
-                  ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
+                  ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.translate, ctx.clipboard,
+                  ctx.mailcheck, ctx.learn):
             try:
                 s.stop()
             except Exception:  # noqa: BLE001
