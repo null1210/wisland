@@ -9,6 +9,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.bg import launch
 from ...core.config import cfg, expand
+from ...services.notify import event_summary
 from ..anim import Spring, clamp
 from ..theme import KIND_COLORS, G, W, icon_font, theme, ui_font
 from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollArea, Themed, fmt_time, hbox,
@@ -566,8 +567,10 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text())
             p.drawText(QtCore.QRectF(24, y, 80, 30), Qt.AlignmentFlag.AlignVCenter, r.get("name", ""))
             kind = r.get("kind")
-            desc = "新邮件" if kind == "mail" and not r.get("text") else (
-                r.get("text") or (f"{r['sender']} 发来消息" if r.get("sender") else "新消息"))
+            if kind == "mail" and r.get("source") != "imap" and not (r.get("text") or r.get("sender_name")):
+                desc = "新邮件"
+            else:
+                desc = event_summary(r) or ("新邮件" if kind == "mail" else "新消息")
             p.setFont(ui_font(12.5))
             p.setPen(theme.text2())
             p.drawText(QtCore.QRectF(100, y, self.width() - 170, 30), Qt.AlignmentFlag.AlignVCenter,
@@ -602,7 +605,9 @@ class MessagesPage(Page):
         lay.addStretch(1)
         clear = PillButton("全部已读", G.CHECK, height=26)
         clear.clicked.connect(self._clear_all)
-        head = hbox(None, clear)
+        mail_accts = PillButton("邮箱账户", G.MAIL, height=26)
+        mail_accts.clicked.connect(self._open_mail_accounts)
+        head = hbox(None, mail_accts, clear, spacing=6)
         self.setLayout(vbox(self._grid, head, (sc, 1), spacing=8))
         self._rebuild(["wechat", "qq", "mail"])
 
@@ -635,9 +640,32 @@ class MessagesPage(Page):
         self.set_height(270 + 92 * max(0, (len(kinds) + 2) // 3 - 1))
 
     def _open(self, kind):
+        if kind == "mail" and not cfg.get("notify.open.mail"):
+            url = ""
+            for ev in getattr(self.ctx.notify, "history", []):
+                if ev.get("kind") == "mail" and ev.get("source") == "imap":
+                    acct = ev.get("account") or ""
+                    url = (self.ctx.mailcheck.webmail_for(acct)
+                           if hasattr(self.ctx.mailcheck, "webmail_for")
+                           else self.ctx.mailcheck.webmail_url(acct))
+                    if url:
+                        break
+            if url:
+                QtGui.QDesktopServices.openUrl(QtGui.QUrl(url))
+                self.ctx.notify.clear("mail")
+                if self.island:
+                    self.island.collapse()
+                return
+            self._open_mail_accounts()
+            return
         self.ctx.notify.open(kind)
         if self.island:
             self.island.collapse()
+
+    def _open_mail_accounts(self):
+        dlg = getattr(self.ctx, "mail_dialog", None)
+        if dlg is not None:
+            dlg.show_manage()
 
     def _clear_all(self):
         for k in list(self.ctx.notify.counts):

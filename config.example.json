@@ -44,6 +44,7 @@
     ]
   },
   "notify": {
+    "wechat_detail": true,
     "toast_apps": {
       "QQ": {
         "name": "QQ",
@@ -82,20 +83,6 @@
       "mail": ""
     }
   },
-  "stocks": {
-    "watchlist": [
-      "sh000001",
-      "sz399001",
-      "sz399006",
-      "hk00700",
-      "usAAPL",
-      "usNVDA",
-      "usQQQ"
-    ],
-    "interval": 5,
-    "pct_alert": 3.0,
-    "alerts": {}
-  },
   "weather": {
     "api_key": "",
     "city": "上海",
@@ -123,10 +110,6 @@
     "done_keep_s": 5
   },
   "translate": {
-    "api_key": "",
-    "base_url": "https://api.deepseek.com",
-    "model": "deepseek-flash",
-    "import_from": "",
     "source_lang": "auto",
     "target_lang": "zh"
   },

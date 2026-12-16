@@ -59,10 +59,21 @@ def _expand(p: str) -> str:
 
 
 def running_exes() -> set[str]:
-    """当前进程名（小写）。tasklist 一次约 20~40ms，调用方自己缓存。"""
+    """当前进程名（小写）。优先用 psutil，避免每次启动 tasklist 子进程。
+
+    以前用 subprocess.run(text=True) 读取中文 Windows 的 tasklist 输出，默认按 UTF-8 解码
+    GBK 字节会在线程里反复抛 UnicodeDecodeError（每 8 秒一次），既刷日志也留下线程/管道开销。
+    """
     try:
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+        import psutil
+        return {(p.info.get("name") or "").lower()
+                for p in psutil.process_iter(["name"]) if p.info.get("name")}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        raw = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
                              timeout=2.5, creationflags=0x08000000).stdout
+        out = raw.decode("mbcs", errors="replace")
     except Exception:  # noqa: BLE001
         return set()
     names = set()

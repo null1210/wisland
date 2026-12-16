@@ -10,6 +10,7 @@ import time
 
 from PySide6 import QtCore, QtGui
 
+from ..services.notify import event_body_text
 from .anim import clamp, ease_out
 from .theme import KIND_COLORS, G, W, icon_font, theme, ui_font
 from .widgets import fmt_bytes, rounded_pixmap
@@ -35,6 +36,15 @@ W_SIDE_SUB, H_SIDE_SUB = 248, 168
 W_SIDE_MSG, H_SIDE_MSG = 178, 238
 W_SIDE_MSG_HOVER, H_SIDE_MSG_HOVER = 208, 336
 W_SIDE_DL, H_SIDE_DL = 164, 158
+
+# 收起态暂存箱：拖入时纵向张开的"箱子"，放下后以小箱子展示最近暂存内容
+W_STASH_DROP, H_STASH_DROP = 252, 112
+H_SIDE_STASH_DROP = 126
+W_STASH, W_SIDE_STASH = 272, 204
+STASH_HEAD_H = 32
+STASH_ROW_H = 38
+STASH_ROWS_MAX = 3
+STASH_BASE_H = 50          # 上下留白 + 标题行
 
 
 def _wrap_lines(text: str, fm: QtGui.QFontMetrics, width: float, max_lines: int) -> list[str]:
@@ -336,6 +346,13 @@ class CompactView:
         self.download: dict | None = None
         self.download_tasks: list[dict] = []   # 当前全部进行中的任务（主任务在前）
         self.download_hover = False            # 多任务时悬停展开各任务进度条
+        # 暂存箱：外部拖入时张开；放下后保持小箱子，方便直接拖出
+        self.stash_drop_active = False
+        self.stash_box = False
+        self.stash_items: list[dict] = []
+        self.stash_counts: tuple[int, int] = (0, 0)
+        self.stash_rows: list[tuple[dict, QtCore.QRectF]] = []
+        self.stash_hover_id = None
         self._dl_motions: dict[str, dict] = {}  # 每个任务独立的平滑进度状态
         self._dl_id = ""
         self._dl_raw = None
@@ -444,6 +461,62 @@ class CompactView:
     def clear_msg(self):
         self.msg = None
         self.msg_hover = False
+
+    # --- 暂存箱 ---
+    def set_stash_drop(self, on: bool):
+        """外部文件/文本拖到收起态上方：纵向张开成打开的箱子。"""
+        on = bool(on)
+        if on != self.stash_drop_active:
+            self.stash_drop_active = on
+            self._view_t = time.monotonic()
+
+    def set_stash_box(self, items: list[dict] | None, counts: tuple[int, int] | None = None):
+        """拖入完成后的小箱子内容；items 按最近顺序传入。"""
+        rows = [dict(i) for i in (items or []) if isinstance(i, dict)]
+        self.stash_items = rows
+        self.stash_box = bool(rows)
+        if counts is None:
+            nf = sum(1 for i in rows if i.get("kind") == "file")
+            nt = len(rows) - nf
+            counts = (nf, nt)
+        self.stash_counts = (int(counts[0]), int(counts[1]))
+        if not rows:
+            self.stash_rows = []
+            self.stash_hover_id = None
+        self._view_t = time.monotonic()
+
+    def clear_stash_box(self):
+        self.stash_box = False
+        self.stash_items = []
+        self.stash_counts = (0, 0)
+        self.stash_rows = []
+        self.stash_hover_id = None
+
+    def clear_stash_all(self):
+        self.clear_stash_box()
+        self.set_stash_drop(False)
+
+    def stash_visible(self) -> bool:
+        return bool(self.stash_drop_active or (self.stash_box and self.stash_items))
+
+    @staticmethod
+    def _stash_row_rects(r: QtCore.QRectF, items: list[dict]) -> list[tuple[dict, QtCore.QRectF]]:
+        rows: list[tuple[dict, QtCore.QRectF]] = []
+        y = r.y() + 9 + STASH_HEAD_H
+        for item in items[:STASH_ROWS_MAX]:
+            rows.append((item, QtCore.QRectF(r.x() + 10, y, max(20.0, r.width() - 20),
+                                             STASH_ROW_H - 4)))
+            y += STASH_ROW_H
+        return rows
+
+    def stash_row_at(self, pos: QtCore.QPointF, body: QtCore.QRectF) -> dict | None:
+        """小箱子内命中的暂存条目（拖出用）；只在 stash 模式有效。"""
+        if self.mode() != "stash":
+            return None
+        for item, rect in self._stash_row_rects(body, self.stash_items):
+            if rect.contains(pos):
+                return item
+        return None
 
     @staticmethod
     def _dl_tid(task: dict) -> str:
@@ -607,6 +680,8 @@ class CompactView:
                 pct_txt = ""
         if st == "paused":
             return f"已暂停 · {pct_txt}" if pct_txt else "已暂停"
+        if str(d.get("source") or "") == "transfer" and float(d.get("received") or 0) <= 0:
+            return "传输中"
         sp = float(d.get("speed_total") or 0.0)
         speed_txt = f"↓ {fmt_bytes(sp, True)}" if sp > 0 else ""
         if pct_txt and speed_txt:
@@ -624,6 +699,8 @@ class CompactView:
                 pct_txt = ""
         if st == "paused":
             return f"已暂停 · {pct_txt}" if pct_txt else "已暂停"
+        if str(task.get("source") or "") == "transfer" and float(task.get("received") or 0) <= 0:
+            return "传输中"
         if pct_txt:
             return pct_txt
         sp = float(task.get("speed") or 0.0)
@@ -656,7 +733,11 @@ class CompactView:
         now = time.monotonic()
         msg_ready = self.view == "msg" and bool(self.msg)
         dl_ready = bool(self.download)
-        if self.activity and now < self.activity["until"] and not msg_ready:
+        if self.stash_drop_active:
+            m = "stash_drop"         # 外部拖入经过：优先张开箱子，不被消息/下载抢走
+        elif self.stash_box and self.stash_items:
+            m = "stash"              # 拖入后的暂存小箱子：保持可拖出，直到拖出或收起
+        elif self.activity and now < self.activity["until"] and not msg_ready:
             m = "activity"
         elif self.sub_active():
             m = "subtitle"            # 有人在说话时字幕优先；安静几秒后回到原视图（音乐 / 时间 / 小形象）
@@ -677,13 +758,21 @@ class CompactView:
 
     def busy(self) -> bool:
         """是否需要持续动画帧。"""
-        return (self.mode() in ("media", "activity", "subtitle", "download")
+        return (self.mode() in ("media", "activity", "subtitle", "download", "stash_drop", "stash")
                 or time.monotonic() - self._view_t < 1.4)
 
     # --- 尺寸 ---
     def size_hint(self) -> tuple[float, float]:
         m = self.mode()
         nb = sum(1 for v in self.badges.values() if v)
+        if m == "stash_drop":
+            if self.vertical:
+                return W_SIDE_STASH, H_SIDE_STASH_DROP
+            return W_STASH_DROP, H_STASH_DROP
+        if m == "stash":
+            n = max(1, min(len(self.stash_items), STASH_ROWS_MAX))
+            h = STASH_BASE_H + n * STASH_ROW_H
+            return (W_SIDE_STASH if self.vertical else W_STASH), h
         if m == "activity":
             if self.vertical:
                 return W_SIDE_ACT, H_SIDE_ACT
@@ -718,10 +807,11 @@ class CompactView:
             d = self.msg or {}
             fm = QtGui.QFontMetrics(ui_font(13, W.DemiBold))
             f2 = QtGui.QFontMetrics(ui_font(12))
-            w = 66 + fm.horizontalAdvance(d.get("sender") or "新消息") \
-                + f2.horizontalAdvance(d.get("name") or "") + 76
+            app_label = self._msg_app_name(d)
+            w = 66 + fm.horizontalAdvance(d.get("sender") or ("新邮件" if d.get("kind") == "mail" else "新消息")) \
+                + f2.horizontalAdvance(app_label) + 76
             if self.msg_hover:
-                body = " ".join((d.get("text") or "这条通知没有可显示的正文").split())
+                body = " ".join(self._msg_text().split())
                 w = max(w, 350, min(520, 80 + f2.horizontalAdvance(body) / 2))
             return clamp(w, 250, 520), H_MSG + (H_MSG_DETAIL if self.msg_hover else 0)
         if m == "media":
@@ -748,7 +838,11 @@ class CompactView:
                       Qt.ClipOperation.IntersectClip)
         if m != "media":
             self.play_rect = None
-        if m == "activity":
+        if m == "stash_drop":
+            self._paint_stash_drop(p, r, a)
+        elif m == "stash":
+            self._paint_stash_box(p, r, a)
+        elif m == "activity":
             self._paint_activity(p, r, a)
         elif m == "subtitle":
             self._paint_subtitle(p, r, a)
@@ -764,7 +858,7 @@ class CompactView:
         else:
             self._paint_idle(p, r, a)
         p.restore()
-        if m != "activity":
+        if m not in ("activity", "stash_drop", "stash"):
             self._paint_dots(p, r, alpha)
 
     def _paint_dots(self, p, r, alpha):
@@ -813,6 +907,202 @@ class CompactView:
         p.setFont(fz)
         p.setPen(theme.text(a))
         p.drawText(bot, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter, zh)
+
+    # --- 收起态：暂存箱（拖入打开 / 小箱子展示） ---
+    def _draw_open_box(self, p: QtGui.QPainter, rect: QtCore.QRectF, a: float,
+                       openness: float = 1.0, arrow: bool = True):
+        """手绘一只正在张开的箱子：箱体 + 掀开的盖子 + 向下的放入箭头。"""
+        p.save()
+        w, h = max(8.0, rect.width()), max(8.0, rect.height())
+        cx, cy = rect.center().x(), rect.center().y()
+        accent = QtGui.QColor(theme.accent)
+        accent.setAlphaF(clamp(accent.alphaF() * a, 0.0, 1.0))
+        bw, bh = w * 0.72, h * 0.34
+        bx, by = cx - bw / 2.0, cy - bh * 0.12
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent)
+        p.drawRoundedRect(QtCore.QRectF(bx, by, bw, bh), bh * 0.26, bh * 0.26)
+        # 箱口暗槽
+        slot = QtGui.QColor(12, 16, 24)
+        slot.setAlphaF(0.24 * a)
+        p.setBrush(slot)
+        p.drawRoundedRect(QtCore.QRectF(bx + bw * 0.12, by - 1.5, bw * 0.76, max(3.0, bh * 0.2)), 2.2, 2.2)
+        # 绕左上铰链掀起的箱盖
+        lid_h = max(3.2, h * 0.13)
+        lid = QtGui.QColor(accent)
+        lid.setAlphaF(accent.alphaF() * 0.78)
+        p.save()
+        p.translate(bx, by)
+        p.rotate(-38.0 * clamp(openness, 0.0, 1.0))
+        p.setBrush(lid)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QtCore.QRectF(0, -lid_h, bw, lid_h), lid_h * 0.42, lid_h * 0.42)
+        p.restore()
+        if arrow:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, round(220 * a)),
+                                max(1.5, w * 0.045), Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            ax = cx
+            ay = by + bh * 0.24
+            ah = bh * 0.40
+            aw = bh * 0.22
+            p.drawLine(QtCore.QPointF(ax, ay), QtCore.QPointF(ax, ay + ah))
+            p.drawLine(QtCore.QPointF(ax - aw, ay + ah - aw), QtCore.QPointF(ax, ay + ah))
+            p.drawLine(QtCore.QPointF(ax + aw, ay + ah - aw), QtCore.QPointF(ax, ay + ah))
+        p.restore()
+
+    def _paint_stash_drop(self, p: QtGui.QPainter, r: QtCore.QRectF, a: float):
+        """外部拖入经过收起态：纵向张开成一只打开的箱子，提示松手放入。"""
+        t = time.monotonic()
+        k = ease_out(clamp((t - self._mode_t) / 0.26, 0.0, 1.0))
+        mouth = r.adjusted(9, 9, -9, -9)
+        rad = min(18.0, r.height() * 0.18)
+        # 张开的箱口凹槽（比外框稍暗，像往里凹）
+        hole = QtGui.QColor(theme.card(1.25))
+        if hole.lightnessF() > 0.5:  # 浅色主题：稍微压暗，避免一片死白
+            hole = QtGui.QColor(theme.track())
+        hole.setAlphaF(clamp(hole.alphaF() * a * (0.72 + 0.28 * k), 0.0, 1.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(hole)
+        p.drawRoundedRect(mouth, rad, rad)
+        # 呼吸的强调色描边
+        pulse = 0.5 + 0.5 * math.sin(t * 4.4)
+        edge = QtGui.QColor(theme.accent)
+        edge.setAlphaF((0.26 + 0.34 * pulse) * a * k)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(edge, 1.3))
+        p.drawRoundedRect(mouth.adjusted(0.8, 0.8, -0.8, -0.8), max(2.0, rad - 0.8), max(2.0, rad - 0.8))
+        # 左侧箱子图标 + 右侧两行文案
+        icon_s = min(46.0, max(34.0, r.height() * 0.44))
+        pad = 16.0 if r.width() >= 230 else 12.0
+        ix = r.x() + pad
+        iy = r.center().y() - icon_s / 2.0 + (1.0 - k) * 5.0
+        self._draw_open_box(p, QtCore.QRectF(ix, iy, icon_s, icon_s), a, 0.25 + 0.75 * k)
+        tx = ix + icon_s + (11.0 if r.width() >= 230 else 8.0)
+        tw = max(30.0, r.right() - pad - tx)
+        cy = r.center().y()
+        title, sub = "松手放进暂存箱", "文件 · 文件夹 · 文本"
+        p.setFont(ui_font(12.5 if r.width() >= 230 else 12.0, W.DemiBold))
+        p.setPen(theme.text(a * (0.65 + 0.35 * k)))
+        p.drawText(QtCore.QRectF(tx, cy - 18, tw, 20),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
+        p.setFont(ui_font(10.5))
+        p.setPen(theme.text3(0.95 * a))
+        p.drawText(QtCore.QRectF(tx, cy + 3, tw, 17),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, sub)
+
+    def _draw_stash_item_icon(self, p: QtGui.QPainter, rect: QtCore.QRectF,
+                              item: dict, a: float, hot: bool = False):
+        """条目左侧小图标：文件画折角文档，文本画段落横线。"""
+        p.save()
+        accent = QtGui.QColor(theme.accent)
+        bg = QtGui.QColor(accent)
+        bg.setAlphaF((0.20 if hot else 0.14) * a)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, rect.width() * 0.28, rect.width() * 0.28)
+        fg = QtGui.QColor(accent)
+        fg.setAlphaF(0.95 * a)
+        if item.get("kind") == "file":
+            # 折角文档
+            w, h = rect.width(), rect.height()
+            doc = QtCore.QRectF(rect.x() + w * 0.30, rect.y() + h * 0.22, w * 0.40, h * 0.56)
+            p.setPen(QtGui.QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            fold = doc.width() * 0.36
+            path = QtGui.QPainterPath()
+            path.moveTo(doc.left(), doc.top())
+            path.lineTo(doc.right() - fold, doc.top())
+            path.lineTo(doc.right(), doc.top() + fold)
+            path.lineTo(doc.right(), doc.bottom())
+            path.lineTo(doc.left(), doc.bottom())
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawLine(QtCore.QPointF(doc.right() - fold, doc.top()),
+                       QtCore.QPointF(doc.right() - fold, doc.top() + fold))
+            p.drawLine(QtCore.QPointF(doc.right() - fold, doc.top() + fold),
+                       QtCore.QPointF(doc.right(), doc.top() + fold))
+        else:
+            # 文本段落
+            x0 = rect.x() + rect.width() * 0.27
+            x1 = rect.right() - rect.width() * 0.27
+            p.setPen(QtGui.QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for i, frac in enumerate((0.30, 0.45, 0.60, 0.75)):
+                y = rect.y() + rect.height() * frac
+                p.drawLine(QtCore.QPointF(x0, y), QtCore.QPointF(x1 if i < 2 else x0 + (x1 - x0) * 0.62, y))
+        p.restore()
+
+    def _paint_stash_box(self, p: QtGui.QPainter, r: QtCore.QRectF, a: float):
+        """拖入后的小箱子：标题 + 最近几条暂存内容，悬停某行可直接拖出。"""
+        rows = self._stash_row_rects(r, self.stash_items)
+        self.stash_rows = rows
+        head_y = r.y() + 9
+        icon_s = 22.0
+        hx = r.x() + 12
+        self._draw_open_box(p, QtCore.QRectF(hx, head_y + 2, icon_s, icon_s), a, 0.78, arrow=False)
+        p.setFont(ui_font(12.5, W.DemiBold))
+        p.setPen(theme.text(a))
+        p.drawText(QtCore.QRectF(hx + icon_s + 7, head_y, 80, STASH_HEAD_H - 4),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "暂存箱")
+        nf, nt = self.stash_counts
+        parts = []
+        if nf:
+            parts.append(f"{nf} 文件")
+        if nt:
+            parts.append(f"{nt} 文本")
+        cnt = " · ".join(parts) or f"{len(self.stash_items)} 项"
+        p.setFont(ui_font(10.5, num=True))
+        p.setPen(theme.text3(0.95 * a))
+        p.drawText(QtCore.QRectF(r.x() + 12, head_y, r.width() - 24, STASH_HEAD_H - 4),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, cnt)
+        # 细压条
+        p.setPen(Qt.PenStyle.NoPen)
+        line = QtGui.QColor(theme.text(0.12))
+        line.setAlphaF(min(1.0, line.alphaF() * a))
+        p.setBrush(line)
+        p.drawRoundedRect(QtCore.QRectF(r.x() + 12, head_y + STASH_HEAD_H - 4, r.width() - 24, 1.2), 0.6, 0.6)
+
+        for item, rr in rows:
+            iid = item.get("id")
+            hov = iid is not None and iid == self.stash_hover_id
+            bg = QtGui.QColor(theme.card(1.5 if hov else 0.85))
+            bg.setAlphaF(clamp(bg.alphaF() * a * (1.0 if hov else 0.8), 0.0, 1.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(rr, 11, 11)
+            irect = QtCore.QRectF(rr.x() + 7, rr.y() + (rr.height() - 22) / 2.0, 22, 22)
+            self._draw_stash_item_icon(p, irect, item, a, hov)
+            # 右侧标签：悬停时提示“拖出”
+            tag = "拖出" if hov else ("文件" if item.get("kind") == "file" else "文本")
+            p.setFont(ui_font(10.5, W.DemiBold if hov else W.Normal, num=hov))
+            tfm = QtGui.QFontMetrics(p.font())
+            tag_w = tfm.horizontalAdvance(tag) + (10 if hov else 0)
+            tag_rect = QtCore.QRectF(rr.right() - tag_w - 7, rr.y() + (rr.height() - 20) / 2.0,
+                                     max(18.0, tag_w), 20)
+            if hov:
+                chip = QtGui.QColor(theme.accent)
+                chip.setAlphaF(clamp(chip.alphaF() * 0.20 * a, 0.0, 1.0))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(chip)
+                p.drawRoundedRect(tag_rect, 7, 7)
+            tag_col = QtGui.QColor(theme.accent) if hov else QtGui.QColor(theme.text3(0.9 * a))
+            if hov:
+                tag_col.setAlphaF(clamp(tag_col.alphaF() * a, 0.0, 1.0))
+            p.setPen(tag_col)
+            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+            # 名称 / 文本首行
+            name = str(item.get("name") or "")
+            if not name:
+                txt = str(item.get("text") or "")
+                name = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "文本")
+            name_w = max(24.0, tag_rect.left() - (irect.right() + 8) - 4)
+            p.setFont(ui_font(12.5, W.Medium))
+            fm = QtGui.QFontMetrics(p.font())
+            show = fm.elidedText(name, Qt.TextElideMode.ElideMiddle, int(name_w))
+            p.setPen(theme.text((1.0 if hov else 0.92) * a))
+            p.drawText(QtCore.QRectF(irect.right() + 8, rr.y(), name_w, rr.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, show)
 
     # --- 收起态：下载进度预览 ---
     def _paint_download(self, p, r, a):
@@ -993,7 +1283,11 @@ class CompactView:
             y += 17
 
         # 大号百分比 / 状态
+        waiting_transfer = (str(d.get("source") or "") == "transfer"
+                            and float(d.get("received") or 0) <= 0 and not paused)
         pct_txt = f"{clamp(self._dl_disp, 0.0, 100.0):.0f}%" if self._dl_disp is not None else "下载中"
+        if waiting_transfer:
+            pct_txt = "传输中"
         p.setFont(ui_font(15, W.DemiBold, num=True))
         p.setPen(theme.text(a))
         p.drawText(QtCore.QRectF(r.x() + 10, r.y() + 88, r.width() - 20, 24),
@@ -1007,6 +1301,8 @@ class CompactView:
             footer = "已暂停"
         elif sp > 0:
             footer = f"↓ {fmt_bytes(sp, True)}"
+        elif waiting_transfer:
+            footer = "文件传输"
         else:
             footer = "下载中" if self._dl_disp is None else ""
         if footer:
@@ -1018,16 +1314,43 @@ class CompactView:
 
     def _msg_text(self) -> str:
         d = self.msg or {}
-        if d.get("text"):
-            return str(d["text"])
+        if d.get("text") or d.get("sender_name") or (
+                d.get("kind") == "mail" and d.get("source") == "imap" and (d.get("subject") or d.get("account"))):
+            body = event_body_text(d)
+            if body:
+                return body
         if d.get("source") == "flash":
             return "任务栏提醒不包含消息正文，点击可打开应用查看。"
         return "这条通知没有提供可显示的正文。"
 
+    @staticmethod
+    def _msg_app_name(d: dict) -> str:
+        if d.get("kind") == "mail":
+            return str(d.get("account_label") or d.get("name") or "邮件")
+        return str(d.get("name") or "")
+
+    def msg_detail_hint(self) -> str:
+        d = self.msg or {}
+        if d.get("kind") == "mail" and d.get("source") == "imap":
+            return "点击打开邮箱"
+        return ""
+
+    def _msg_detail_rect(self, r: QtCore.QRectF) -> QtCore.QRectF:
+        """悬停展开的正文块区域；横向 / 纵向吸附共用。"""
+        if self.vertical:
+            return QtCore.QRectF(r.x() + 11, r.y() + 172, r.width() - 22, r.height() - 184)
+        return QtCore.QRectF(r.x() + 12, r.y() + H_MSG + 3, r.width() - 24,
+                             max(36, r.height() - H_MSG - 13))
+
+    def msg_detail_contains(self, local: QtCore.QPointF, body: QtCore.QRectF) -> bool:
+        """鼠标是否点在已展开的详细消息正文区域（邮件点击后可打开邮箱）。"""
+        if not (self.msg_hover and self.mode() == "msg"):
+            return False
+        return self._msg_detail_rect(body).adjusted(-2, -2, 2, 2).contains(local)
+
     def _paint_msg_detail(self, p, r, a):
         """横向卡片：标题行下方追加正文块。"""
-        self._paint_detail_box(p, QtCore.QRectF(r.x() + 12, r.y() + H_MSG + 3, r.width() - 24,
-                                                max(36, r.height() - H_MSG - 13)), a)
+        self._paint_detail_box(p, self._msg_detail_rect(r), a)
 
     def _paint_detail_box(self, p, box: QtCore.QRectF, a):
         """具体消息内容块；文本只在本地绘制，超长部分裁剪。"""
@@ -1038,8 +1361,17 @@ class CompactView:
         p.drawRoundedRect(box, 12, 12)
         p.setFont(ui_font(10.5, W.Medium))
         p.setPen(theme.text3(0.9 * a))
+        box_title = "邮件内容" if (self.msg or {}).get("kind") == "mail" else "消息内容"
         p.drawText(QtCore.QRectF(box.x() + 10, box.y() + 5, box.width() - 20, 16),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "消息内容")
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, box_title)
+        hint = self.msg_detail_hint()
+        if hint:
+            acc = theme.on_color()
+            acc.setAlphaF(acc.alphaF() * 0.9 * a)
+            p.setFont(ui_font(10, W.Medium))
+            p.setPen(acc)
+            p.drawText(QtCore.QRectF(box.x() + 10, box.y() + 5, box.width() - 20, 16),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hint)
         text_rect = QtCore.QRectF(box.x() + 10, box.y() + 22, box.width() - 20, box.height() - 28)
         p.save()
         p.setClipRect(text_rect)
@@ -1095,7 +1427,7 @@ class CompactView:
         x = cr.right() + 10
         w = max(20.0, right - x)
         sender = d.get("sender") or ("新邮件" if kind == "mail" else "新消息")
-        app = d.get("name") or ""
+        app = self._msg_app_name(d)
         if app and (app in sender or sender in app):
             app = ""
         p.setFont(ui_font(13, W.DemiBold))
@@ -1134,7 +1466,7 @@ class CompactView:
                    {"qq": G.CHAT, "wechat": G.MESSAGE, "mail": G.MAIL}.get(kind, G.BELL))
 
         # 应用名、时间
-        app = d.get("name") or "消息"
+        app = self._msg_app_name(d) or "消息"
         p.setFont(ui_font(11, W.Medium))
         p.setPen(theme.text2(a))
         p.drawText(QtCore.QRectF(r.x() + 8, r.y() + 50, r.width() - 16, 15),
@@ -1174,13 +1506,13 @@ class CompactView:
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
 
         if self.msg_hover:
-            self._paint_detail_box(p, QtCore.QRectF(r.x() + 11, r.y() + 172, r.width() - 22,
-                                                    r.height() - 184), a)
+            self._paint_detail_box(p, self._msg_detail_rect(r), a)
         else:
             p.setFont(ui_font(10))
             p.setPen(theme.text3(a))
             p.drawText(QtCore.QRectF(r.x() + 8, r.bottom() - 30, r.width() - 16, 18),
-                       Qt.AlignmentFlag.AlignCenter, "悬停查看正文")
+                       Qt.AlignmentFlag.AlignCenter,
+                       "悬停查看邮件" if kind == "mail" else "悬停查看正文")
 
     def _badges_w(self) -> float:
         return 12 + 12 * sum(1 for v in self.badges.values() if v)

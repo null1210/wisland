@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import time
 from ctypes import wintypes
 
@@ -216,6 +217,8 @@ class Island(QtWidgets.QWidget):
     pin_changed = QtCore.Signal(bool)
     mode_changed = QtCore.Signal(str)
     msg_hover_changed = QtCore.Signal(bool)
+    msg_detail_clicked = QtCore.Signal(dict)   # 点击悬停展开的邮件详细消息正文
+    compact_stash_dragged_out = QtCore.Signal(str, object, bool)   # path / 全局落点 / 是否被接受
 
     play_pause_requested = QtCore.Signal()      # 收起态音乐视图的播放 / 暂停键
 
@@ -286,6 +289,10 @@ class Island(QtWidgets.QWidget):
         self._dl_visual_t = QtCore.QTimer(self, singleShot=True, interval=220,
                                           timeout=self._clear_compact_dl_visual)
         self._press: QtCore.QPointF | None = None
+        self._stash_drag = False           # 暂存卡片正在向外拖拽：冻结悬停/收起
+        self._stash_finish = None
+        self._stash_box_open = False       # 收起态暂存小箱子正在显示
+        self._stash_box_press = None       # (起点, item) 小箱子某一行被按住，准备拖出
         self._fs_hidden = False
         self._prev_fg = None
         self._registered_hotkeys: dict[int, str] = {}
@@ -490,6 +497,10 @@ class Island(QtWidgets.QWidget):
 
     @property
     def edge_strip(self) -> bool:
+        # 暂存拖入 / 小箱子状态必须完整显示，不能被极简细边缩成一条线
+        if not self.expanded and (getattr(self.compact, "stash_drop_active", False)
+                                  or getattr(self.compact, "stash_box", False)):
+            return False
         return bool(cfg.get("island.edge_strip", False)) and time.monotonic() >= getattr(self, "_strip_until", 0.0)
 
     def set_edge_strip(self, enabled: bool):
@@ -625,6 +636,11 @@ class Island(QtWidgets.QWidget):
         if self.mode != "anchored" or self._fs_hidden:
             return
         if not self.expanded:
+            # 打开完整面板时，收起态的拖入提示 / 暂存小箱子让位给页面
+            self._stash_box_open = False
+            self._stash_box_press = None
+            if self.compact.stash_drop_active or self.compact.stash_box:
+                self.compact.clear_stash_all()
             # 没有指定页面时：有未读消息进消息页，没有未读就回到主页
             self.show_page(page or self._open_page())
         elif page:
@@ -656,8 +672,8 @@ class Island(QtWidgets.QWidget):
             self.expanded_changed.emit(True)
         self._kick()
 
-    def collapse(self):
-        if not self.expanded or self.pinned():     # 图钉：保持展开
+    def collapse(self, force: bool = False):
+        if not self.expanded or (self.pinned() and not force):     # 图钉：保持展开（拖出暂存时 force 例外）
             return
         self.expanded = False
         self._msg_visual_t.stop()
@@ -786,6 +802,193 @@ class Island(QtWidgets.QWidget):
         """不再使用 QGraphicsOpacityEffect：在透明分层窗口里，带效果的子控件会单独重绘，
         偶尔出现"有内容、没有玻璃底"的帧。内容改为：形状长到约 70% 后直接显示（被形状裁剪），收起时立即隐藏。"""
         return
+
+    # ================================================================ 收起态暂存箱
+    def external_drag_over(self, on: bool):
+        """外部文件 / 文本拖到收起态上方：张开的箱子动画；离开则恢复原状。"""
+        on = bool(on)
+        if self.mode != "anchored" or self.expanded or self._fs_hidden or self.passthrough():
+            if not on and not self.expanded:
+                self.external_drag_over_off()
+            return
+        if on:
+            if self._msg_hover:
+                self._set_msg_hover(False)
+            if self._dl_hover:
+                self._set_dl_hover(False)
+            self._hover_since = self._out_since = None
+            self._click_timer.stop()
+            self._press = None
+            self._stash_box_press = None
+            if self.poke.target != 0.0:
+                self.poke.to(0.0, 300, 0.5)
+            was = self.compact.stash_drop_active
+            self.compact.set_stash_drop(True)
+            if not was:
+                self._kick()
+        else:
+            self.external_drag_over_off()
+
+    def external_drag_over_off(self):
+        if not self.compact.stash_drop_active:
+            return
+        self.compact.set_stash_drop(False)
+        self._hover_since = self._out_since = None
+        self._kick()
+
+    def external_drop(self):
+        """拖放落点已由过滤器处理：先结束"松手放进暂存箱"提示，再交给小箱子显示。"""
+        self._hover_since = self._out_since = None
+        self.compact.set_stash_drop(False)
+        self._kick()
+
+    @staticmethod
+    def _stash_counts(items: list[dict]) -> tuple[int, int]:
+        nf = sum(1 for i in items if i.get("kind") == "file")
+        return nf, len(items) - nf
+
+    def show_stash_box(self, items: list[dict] | None):
+        """收起态接收到暂存内容：以小箱子形态显示最近几条，保持可拖出。"""
+        if self.mode != "anchored" or self.expanded or self._fs_hidden:
+            return
+        rows = [dict(i) for i in (items or []) if isinstance(i, dict)]
+        self.compact.set_stash_drop(False)
+        self._hover_since = self._out_since = None
+        self._press = None
+        self._stash_box_press = None
+        self._click_timer.stop()
+        if self.poke.target != 0.0:
+            self.poke.to(0.0, 300, 0.5)
+        if self._msg_hover:
+            self._set_msg_hover(False)
+        if self._dl_hover:
+            self._set_dl_hover(False)
+        self._stash_box_open = bool(rows)
+        self.compact.set_stash_box(rows, self._stash_counts(rows))
+        self._kick()
+
+    def sync_stash_box(self, items: list[dict] | None):
+        """小箱子保持打开时同步内容（新拖入 / 删除）：空了就收起。"""
+        if self.expanded or not (self._stash_box_open or self.compact.stash_box):
+            return
+        rows = [dict(i) for i in (items or []) if isinstance(i, dict)]
+        if not rows:
+            self.dismiss_stash_box()
+            return
+        self.compact.set_stash_box(rows, self._stash_counts(rows))
+        self._kick()
+
+    def dismiss_stash_box(self):
+        if not (self._stash_box_open or self.compact.stash_box or self.compact.stash_drop_active):
+            return
+        self._stash_box_open = False
+        self._stash_box_press = None
+        self.compact.clear_stash_all()
+        self._hover_since = self._out_since = None
+        self._kick()
+
+    def _open_stash_from_box(self):
+        """点击小箱子（非拖出）：展开完整暂存页。"""
+        self.dismiss_stash_box()
+        self._hover_since = self._out_since = None
+        self._press = None
+        self._stash_box_press = None
+        self._click_timer.stop()
+        self.expand("stash" if "stash" in self.nav.keys() else None)
+        if self.expanded:
+            self.locks.add("pin")
+            QtCore.QTimer.singleShot(600, lambda: self.locks.discard("pin"))
+
+    def _start_compact_stash_drag(self, item: dict):
+        """从小箱子某一行直接拖出文件 / 文本。"""
+        if not isinstance(item, dict):
+            return
+        kind = item.get("kind")
+        if kind == "file":
+            path = str(item.get("path") or "")
+            if not os.path.exists(path):
+                self.activity({"glyph": G.STASH, "title": "暂存", "sub": "原文件或文件夹当前不可用"}, 3.0)
+                return
+            from .pages.stash import file_mime
+            mime = file_mime(path)
+            drag_path = path
+        elif kind == "text":
+            from .pages.stash import text_mime
+            text = str(item.get("text") or "")
+            if not text.strip():
+                return
+            mime = text_mime(text)
+            drag_path = ""
+        else:
+            return
+        # 取对应行的画面作为拖拽缩略图
+        pm = None
+        row_rect = QtCore.QRectF()
+        for it, rr in self.compact.stash_rows:
+            if it.get("id") == item.get("id"):
+                row_rect = rr
+                break
+        try:
+            if not row_rect.isEmpty():
+                rect = row_rect.toAlignedRect().intersected(self.rect())
+                if rect.isValid() and not rect.isEmpty():
+                    pm = self.grab(rect)
+            if pm is None or pm.isNull():
+                pm = self.grab()
+        except Exception:  # noqa: BLE001
+            pm = None
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(mime)
+        if pm is not None and not pm.isNull():
+            drag.setPixmap(pm)
+            cur = QtGui.QCursor.pos() - self._win_origin
+            hs = QtCore.QPoint(int(clamp(cur.x() - row_rect.x(), 10, max(10, pm.width() - 2))),
+                               int(clamp(cur.y() - row_rect.y(), 8, max(8, pm.height() - 2))))
+            drag.setHotSpot(hs)
+        self._stash_box_press = None
+        self.begin_stash_drag()
+        accepted = False
+        try:
+            res = drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+            accepted = res != Qt.DropAction.IgnoreAction
+        finally:
+            pos = QtGui.QCursor.pos()
+            self.finish_stash_drag(drag_path, pos, accepted)
+            self.compact_stash_dragged_out.emit(drag_path, pos, accepted)
+
+    # ================================================================ 暂存拖出
+    def begin_stash_drag(self):
+        """文件 / 文本卡片开始拖出：拖拽期间不响应悬停收起，也不隐藏内容窗口。"""
+        self._stash_drag = True
+        self._hover_since = self._out_since = None
+        self._click_timer.stop()
+        self._press = None
+
+    def finish_stash_drag(self, path: str, pos: QtCore.QPoint, accepted: bool):
+        """drag.exec 返回后调用：稍微让出一帧，等系统把拖拽图标清掉再收起并开始监视传输。"""
+        self._stash_finish = (str(path or ""), QtCore.QPoint(pos), bool(accepted))
+        if not accepted:
+            self._stash_drag = False
+            self._stash_finish = None
+            self._kick()
+            return
+        QtCore.QTimer.singleShot(20, self._finalize_stash_drag)
+
+    def _finalize_stash_drag(self):
+        self._stash_drag = False
+        self._hover_since = self._out_since = None
+        fin, self._stash_finish = self._stash_finish, None
+        if not fin or not fin[2]:
+            self._kick()
+            return
+        if self.expanded:
+            self.locks.discard("pin")
+            self.release_focus()
+            self.collapse(force=True)         # 拖出去后主动收起，收起态显示传输进度
+        elif self._stash_box_open or self.compact.stash_box:
+            # 从小箱子拖出且目标已接受：收起小箱子，让位给文件传输进度预览
+            self.dismiss_stash_box()
+        self._kick()
 
     # ================================================================ 拖动
     def begin_drag(self, gpos: QtCore.QPoint | None = None):
@@ -1606,8 +1809,31 @@ class Island(QtWidgets.QWidget):
         if self._fs_hidden or self.mode != "anchored":
             self._hover_since = self._out_since = None
             return
+        if self._stash_drag:
+            self._hover_since = self._out_since = None
+            return
         inside = self._inside(QtGui.QCursor.pos())
         now = time.monotonic()
+        if not self.expanded and self.compact.mode() in ("stash_drop", "stash"):
+            # 拖入张开 / 暂存小箱子：不触发悬停自动展开，也不抢消息、下载的悬停逻辑
+            self._hover_since = self._out_since = None
+            if self.poke.target != 0.0:
+                self.poke.to(0.0, 300, 0.5)
+            if self._msg_hover:
+                self._set_msg_hover(False)
+            if self._dl_hover:
+                self._set_dl_hover(False)
+            if self.compact.mode() == "stash":
+                lp = QtCore.QPointF(QtGui.QCursor.pos() - self._win_origin)
+                hit = self.compact.stash_row_at(lp, self.body)
+                hid = hit.get("id") if hit else None
+                if hid != self.compact.stash_hover_id:
+                    self.compact.stash_hover_id = hid
+                    self._kick()
+            elif self.compact.stash_hover_id is not None:
+                self.compact.stash_hover_id = None
+                self._kick()
+            return
         if self.expanded and self.mode == "anchored" and not self.passthrough():
             self.nav.sync_cursor()          # 兜底：指针所在标签永远说了算，25ms 一次
         if (inside and not self.expanded and not self.passthrough()
@@ -1739,11 +1965,28 @@ class Island(QtWidgets.QWidget):
             e.ignore()
             return
         if e.button() == Qt.MouseButton.LeftButton:
+            if not self.expanded and self.compact.mode() == "stash":
+                hit = self.compact.stash_row_at(e.position(), self.body)
+                if hit is not None:
+                    self._stash_box_press = (QtCore.QPointF(e.position()), dict(hit))
+                    self._press = None
+                    self._click_timer.stop()
+                    e.accept()
+                    return
             self._press = e.position()
         elif e.button() == Qt.MouseButton.RightButton:
             self.menu_requested.emit(e.globalPosition().toPoint())
 
     def mouseMoveEvent(self, e):
+        # 小箱子条目按住拖动：达到系统拖拽阈值后直接拖出
+        if self._stash_box_press is not None and self.compact.mode() == "stash":
+            start, item = self._stash_box_press
+            if (e.position() - start).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
+                self._stash_box_press = None
+                self._press = None
+                self._click_timer.stop()
+                self._start_compact_stash_drag(item)
+                return
         # 按住并移动即开始拖动（不需要长按）；固定时不允许拖动
         if self._press is not None and (e.position() - self._press).manhattanLength() > 4:
             self.lp_timer.stop()
@@ -1757,6 +2000,27 @@ class Island(QtWidgets.QWidget):
 
     def mouseReleaseEvent(self, e):
         self.lp_timer.stop()
+        if self._stash_box_press is not None:
+            self._stash_box_press = None
+            if (self.compact.mode() == "stash" and not self.expanded
+                    and self._inside(e.globalPosition().toPoint())):
+                self._open_stash_from_box()
+            return
+        if self._press is not None and self.compact.mode() == "stash" and not self.expanded:
+            self._press = None
+            self._click_timer.stop()
+            if self._inside(e.globalPosition().toPoint()):
+                self._open_stash_from_box()
+            return
+        if self._press is not None and self.mode == "anchored" and not self.expanded \
+                and (self.compact.msg or {}).get("kind") == "mail" \
+                and self.compact.msg_detail_contains(e.position(), self.body) \
+                and self._inside(e.globalPosition().toPoint()):
+            self._press = None
+            self._click_timer.stop()
+            if self.compact.msg:
+                self.msg_detail_clicked.emit(dict(self.compact.msg))
+            return
         if self._press is not None and self._on_play_button(e.position()) and self._on_play_button(self._press):
             self._press = None
             self.play_pause_requested.emit()
@@ -1767,12 +2031,23 @@ class Island(QtWidgets.QWidget):
         self._press = None
 
     def _single_click(self):
+        if self.mode == "anchored" and not self.expanded and self.compact.mode() == "stash":
+            self._open_stash_from_box()
+            return
         if self.mode == "anchored" and not self.expanded and self.expand_mode() != "never":
             self.expand()
             self.locks.add("pin")
             QtCore.QTimer.singleShot(600, lambda: self.locks.discard("pin"))
 
     def mouseDoubleClickEvent(self, e):
+        if (e.button() == Qt.MouseButton.LeftButton and not self.expanded
+                and self.compact.mode() == "stash"):
+            self._click_timer.stop()
+            self._press = None
+            self._stash_box_press = None
+            if self._inside(e.globalPosition().toPoint()):
+                self._open_stash_from_box()
+            return
         if e.button() == Qt.MouseButton.LeftButton and self._on_play_button(e.position()):
             self.play_pause_requested.emit()       # 快速连点播放键：当作第二次点击，不切换长关
             return
@@ -1872,6 +2147,9 @@ class Island(QtWidgets.QWidget):
 
     def wheelEvent(self, e):
         if not self.expanded:
+            if self.compact.mode() in ("stash", "stash_drop"):
+                e.accept()
+                return
             self.wheel_compact.emit(1 if e.angleDelta().y() > 0 else -1)
 
     # ================================================================ 焦点（输入框需要键盘）

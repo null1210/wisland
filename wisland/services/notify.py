@@ -5,6 +5,8 @@
   A. 轮询 Windows 通知数据库 wpndatabase.db（只读），新出现的 toast 按 PrimaryId 前缀映射。
   B. UI 收到 HSHELL_FLASH 时调用 on_flash(hwnd)，按进程名映射（8 秒内同类去重）。
   C. 邮件兜底：每 20 秒检查 Thunderbird 各账户 INBOX mbox 文件是否变大。
+另外，微信 4.x 不写系统 Toast，由 services/wechat.py 只读微信本地会话库拿到
+群名 / 发送者 / 消息摘要；这里负责让任务栏闪烁等它的详情，超时再退回通用提示。
 
 隐私：正文只保留在本机内存中，用户悬停消息预览时才展开显示；不上传、不写入日志。
 邮件不显示发件人；任务栏闪烁本身不含正文，会显示说明文字。
@@ -78,6 +80,47 @@ def toast_body(payload) -> str:
         if text not in body:
             body.append(text)
     return "\n".join(body)[:500]
+
+
+def event_body_text(n) -> str:
+    """消息正文；群聊带发送者前缀，邮件带主题，收起态正文块 / 提示条共用。"""
+    d = n or {}
+    if d.get("kind") == "mail" and d.get("source") == "imap":
+        subject = " ".join(str(d.get("subject") or "").split()).strip()
+        body = str(d.get("text") or "").strip()
+        if subject and body:
+            return f"主题：{subject}\n{body}"
+        if subject:
+            return f"主题：{subject}"
+        return body
+    text = str(d.get("text") or "")
+    sender_name = str(d.get("sender_name") or "")
+    if sender_name:
+        if not text:
+            return f"{sender_name} 发来消息"
+        if text.startswith(sender_name + "：") or text.startswith(sender_name + ":"):
+            return text
+        return f"{sender_name}：{text}"
+    return text
+
+
+def event_summary(n) -> str:
+    """消息页历史 / 通知提示用的单行摘要。"""
+    d = n or {}
+    if d.get("source") == "wechat_db":
+        chat = str(d.get("chat") or d.get("sender") or "")
+        body = event_body_text(d)
+        if chat and body and not body.startswith(chat + "："):
+            return f"{chat}：{body}"
+        return body or (f"{chat} 发来消息" if chat else "新消息")
+    if d.get("kind") == "mail" and d.get("source") == "imap":
+        sender = str(d.get("sender") or d.get("sender_email") or "新邮件")
+        subject = " ".join(str(d.get("subject") or "").split())
+        body = " ".join(str(d.get("text") or "").split())
+        label = str(d.get("account_label") or "").strip()
+        head = f"{sender}：{subject}" if subject else (f"{sender}：{body}" if body else sender)
+        return f"[{label}] {head}" if label else head
+    return event_body_text(d) or (f"{d.get('sender')} 发来消息" if d.get("sender") else "")
 
 
 # ---------------- hwnd -> exe ----------------
@@ -184,6 +227,13 @@ class NotifyService(QtCore.QObject):
         self._inbox_state: dict[str, tuple[int, float]] | None = None
         self._profile: Path | None = None
         self._running = False
+        # 微信 4.x 详情服务由 app 注入；没有注入时保持原来的闪烁兜底
+        self.wechat = None
+        self.mailcheck = None
+        self._pending_flash: dict | None = None
+        self._flash_grace_ms = 2200
+        self._last_wechat_emit = 0.0
+        self._last_generic_wechat = 0.0
 
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(POLL_MS)
@@ -191,6 +241,9 @@ class NotifyService(QtCore.QObject):
         self._mail_timer = QtCore.QTimer(self)
         self._mail_timer.setInterval(MAIL_FILE_MS)
         self._mail_timer.timeout.connect(self._mail_tick)
+        self._flash_timer = QtCore.QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._flash_fallback)
 
     # ---------- lifecycle ----------
     def start(self):
@@ -204,6 +257,8 @@ class NotifyService(QtCore.QObject):
         self._running = False
         self._timer.stop()
         self._mail_timer.stop()
+        self._flash_timer.stop()
+        self._pending_flash = None
 
     # ---------- public ----------
     def clear(self, kind: str):
@@ -234,21 +289,95 @@ class NotifyService(QtCore.QObject):
             now = time.time()
             if now - self._last_by_kind.get(kind, 0) < FLASH_DEDUPE_S:
                 return
+            if kind == "wechat" and self.wechat is not None:
+                if now - self._last_wechat_emit < 2.0:
+                    return
+                self._pending_flash = {"kind": kind, "name": m.get("name", kind),
+                                       "source": "flash", "time": now}
+                if not self._flash_timer.isActive():
+                    self._flash_timer.start(max(50, int(self._flash_grace_ms)))
+                try:
+                    self.wechat.request_poll(True)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            if kind == "mail" and self._mail_detail_enabled():
+                self._request_mail_check(immediate=True)
+                return
             self._emit({"kind": kind, "name": m.get("name", kind), "source": "flash", "time": now})
         except Exception:  # noqa: BLE001
             pass
+
+    def _flash_fallback(self):
+        """等详情超时：仍然只拿到任务栏闪烁时，退回通用的「微信 · 新消息」。"""
+        pending = self._pending_flash
+        self._pending_flash = None
+        self._flash_timer.stop()
+        if not pending or not self._running:
+            return
+        if time.time() - self._last_wechat_emit < 3.0:
+            return
+        self._last_generic_wechat = time.time()
+        self._emit(pending)
+
+    def on_wechat_message(self, d: dict):
+        """微信本地只读服务送来的详情：优先显示它，替代/补全闪烁提示。"""
+        if not d:
+            return
+        self._last_wechat_emit = time.time()
+        pending = self._pending_flash is not None or self._flash_timer.isActive()
+        self._pending_flash = None
+        self._flash_timer.stop()
+        recent_generic = (
+            not pending and self._last_generic_wechat
+            and time.time() - self._last_generic_wechat < 6.0
+            and self.history and self.history[0].get("kind") == "wechat"
+            and self.history[0].get("source") == "flash"
+        )
+        if recent_generic:
+            # 详情比 2.2 秒兜底慢了一步：直接把刚才那条通用提示升级成详情，不重复计数
+            self.history[0] = d
+            self.notified.emit(d)
+            return
+        self._emit(d)
+
+    def on_mail_message(self, d: dict):
+        """IMAP 邮箱服务送来的详细新邮件事件。"""
+        if not d:
+            return
+        self._emit(d)
+
+    def _mail_detail_enabled(self) -> bool:
+        mc = getattr(self, "mailcheck", None)
+        try:
+            return bool(mc and mc.active_accounts())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _request_mail_check(self, immediate: bool = True):
+        mc = getattr(self, "mailcheck", None)
+        if mc is not None:
+            try:
+                mc.request_check(immediate=immediate)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- internal ----------
     def _emit(self, d: dict):
         kind = d["kind"]
         self._last_by_kind[kind] = time.time()
         if kind == "mail":
-            d.pop("sender", None)
+            if d.get("source") != "imap":
+                d.pop("sender", None)
             if d.get("source") == "toast":
                 self._last_mail_toast = time.time()
+        try:
+            inc = max(1, min(int(d.get("delta") or 1), 99))
+        except (TypeError, ValueError):
+            inc = 1
         self.history.insert(0, d)
         del self.history[HISTORY_MAX:]
-        self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.counts[kind] = self.counts.get(kind, 0) + inc
         self.notified.emit(d)
         self.counts_changed.emit(dict(self.counts))
 
@@ -314,6 +443,10 @@ class NotifyService(QtCore.QObject):
                 if not m:
                     continue
                 kind = m.get("kind", "other")
+                if kind == "mail" and self._mail_detail_enabled():
+                    # 已绑定 IMAP 邮箱时以详细邮件服务为准，Thunderbird 提醒只用来触发立即检查
+                    self._request_mail_check(immediate=True)
+                    continue
                 d = {"kind": kind, "name": m.get("name", kind), "source": "toast",
                      "time": filetime_to_epoch(arrival)}
                 texts = toast_texts(payload)
@@ -375,5 +508,8 @@ class NotifyService(QtCore.QObject):
             return
         grew = any(path in prev and size > prev[path][0] for path, (size, _m) in st.items())
         if grew and time.time() - self._last_mail_toast > MAIL_TOAST_GRACE_S:
+            if self._mail_detail_enabled():
+                self._request_mail_check(immediate=True)
+                return
             m = (cfg.get("notify.toast_apps") or {}).get("ThunderbirdToast") or {}
             self._emit({"kind": "mail", "name": m.get("name", "邮件"), "source": "file", "time": time.time()})

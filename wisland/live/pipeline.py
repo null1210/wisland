@@ -489,7 +489,7 @@ class Pipeline(QtCore.QThread):
             except Exception as exc:
                 error = exc
                 # Retry the same configured service once; never silently change models.
-                if attempt or any(code in str(exc) for code in ("API Key", "余额", "无权限")):
+                if attempt or any(code in str(exc) for code in ("API Key", "余额", "无权限", "额度")):
                     with self._translation_state_lock:
                         self._failed_translations[sid] = str(exc)
                     self.sig_translate_failed.emit(sid, str(exc))
@@ -504,8 +504,8 @@ class Pipeline(QtCore.QThread):
         with self._translation_state_lock:
             self._failed_translations.pop(sid, None)
         self.sig_final_zh.emit(sid, out)
-        self.sig_translate_info.emit({"provider": "deepseek", "seconds": round(time.monotonic() - t0, 1),
-                                      "sid": sid, "usage": translator.last_usage})
+        self.sig_translate_info.emit({"provider": "free", "seconds": round(time.monotonic() - t0, 1),
+                                      "sid": sid})
 
     def _maybe_live_translate(self, now: float) -> None:
         if not self.cfg.get("translate.live", True) or not self.cfg.get("translate.enabled", True):
@@ -570,8 +570,8 @@ class Pipeline(QtCore.QThread):
             control.checkpoint()
             if out and out.count("*") < 4 and "＊＊" not in out:
                 self.sig_live_zh.emit(sid, out)
-                self.sig_translate_info.emit({"provider": "deepseek", "seconds": round(time.monotonic() - t0, 1),
-                                              "live": True, "usage": translator.last_usage})
+                self.sig_translate_info.emit({"provider": "free", "seconds": round(time.monotonic() - t0, 1),
+                                              "live": True})
         except TranslationCancelled:
             pass
         except Exception:

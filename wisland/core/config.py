@@ -21,7 +21,7 @@ DEFAULTS: dict = {
         "pos": 0.5,                 # 沿边位置 0..1
         "screen": 0,
         "screen_name": "",          # 拖动后记住显示器名称；兼容旧配置的序号
-        "hidden_pages": [],         # 隐藏的导航页；关闭股票页也会停止行情和提醒
+        "hidden_pages": [],         # 隐藏的导航页
         "theme": "auto",            # auto / light / dark
         "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
         "hover_expand_ms": 120,
@@ -55,6 +55,7 @@ DEFAULTS: dict = {
         "priority": ["cloudmusic", "bilibili", "chrome", "zen", "msedge", "firefox"],
     },
     "notify": {
+        "wechat_detail": True,       # 只读微信 4.x 本地会话库，显示群名/发送者/消息摘要
         # wpndatabase 中的 NotificationHandler.PrimaryId 前缀 -> 显示名 / 类型
         "toast_apps": {
             "QQ": {"name": "QQ", "kind": "qq"},
@@ -93,13 +94,6 @@ DEFAULTS: dict = {
             "mail": "",        # 例：C:/Program Files/Mozilla Thunderbird/thunderbird.exe
         },
     },
-    "stocks": {
-        # 自选（腾讯财经代码：sh/sz/bj + 6 位，hk + 5 位，us + 代码）；也可在股票页点 + 搜索添加、右键删除
-        "watchlist": ["sh000001", "sz399001", "sz399006", "hk00700", "usAAPL", "usNVDA", "usQQQ"],
-        "interval": 5,
-        "pct_alert": 3.0,            # 涨跌幅绝对值超过它时提醒（每只每天每个方向一次）
-        "alerts": {},                # {"sh688256": {"above": 1500, "below": 1200}}
-    },
     "weather": {
         "api_key": "",         # 留空 = 使用 Open-Meteo（免费、无需 Key）；填 OpenWeather Key 则改用 OpenWeather
         "city": "上海",
@@ -125,12 +119,8 @@ DEFAULTS: dict = {
         "done_keep_s": 5,            # 下载完成后在卡片里停留展示多久（秒）
     },
     "translate": {
-        "api_key": "",
-        "base_url": "https://api.deepseek.com",
-        "model": "deepseek-flash",
-        "import_from": "",           # 可选：从另一个 JSON 配置的 translate.api_key 读取 Key
         "source_lang": "auto",      # auto / zh / en / ja / ko / fr / de ...
-        "target_lang": "zh",
+        "target_lang": "zh",        # 译文使用免费 MyMemory 公共接口，无需 API Key
     },
     "apps": {
         # 托盘里的应用（窗口被隐藏）：发送应用自己的"显示窗口"热键让它恢复（微信默认 Ctrl+Alt+W）
@@ -140,9 +130,10 @@ DEFAULTS: dict = {
         },
     },
     "mail": {
-        "interval_s": 120,
-        # IMAP 账户（首次运行自动从 Thunderbird 读取服务器和用户名）；填入授权码 / 应用专用密码后才会检查
+        "interval_s": 60,
+        # 在「消息 → 邮箱账户」里添加多个 IMAP 邮箱（授权码只保存在本机）
         "imap": [],
+        "thunderbird_migrated": False,
     },
     "live": {
         "models_dir": "models",     # parakeet-ja-0.6b-int8/ 与 silero_vad.onnx 所在目录
@@ -172,7 +163,7 @@ DEFAULTS: dict = {
 def _merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in (over or {}).items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict) and k not in ("alerts",):
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
         else:
             out[k] = v

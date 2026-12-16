@@ -58,7 +58,6 @@ class G:
     HOME = "\uE80F"
     MESSAGE = "\uE8BD"
     MAIL = "\uE715"
-    STOCK = "\uEAFC"
     SUN = "\uE706"
     CLOUD = "\uE753"
     SLIDERS = "\uE9E9"
@@ -137,7 +136,7 @@ PALETTES = {
         "rim1": (255, 255, 255, 60), "rim2": (255, 255, 255, 14), "outline": (0, 0, 0, 70),
         "menu": ("rgba(36,36,40,240)", "white", "rgba(255,255,255,40)"),
     },
-    # 浅色：玻璃底做得更"实"（不透出身后的深色），文字更深，保证股票 / 天气等小字可读
+    # 浅色：玻璃底做得更"实"（不透出身后的深色），文字更深，保证天气等小字可读
     "light": {
         "dark": False, "text": (16, 18, 24), "t2": 0.74, "t3": 0.56,
         "tint": (238, 240, 245, 205), "card": (255, 255, 255, 150), "hover": (0, 0, 0, 14),
@@ -330,7 +329,6 @@ KIND_COLORS = {
     "qq": QtGui.QColor("#12b7f5"),
     "wechat": QtGui.QColor("#07c160"),
     "mail": QtGui.QColor("#ff9f0a"),
-    "stock": QtGui.QColor("#ff5a52"),
     "feishu": QtGui.QColor("#3370ff"),
     "dingtalk": QtGui.QColor("#3296fa"),
     "wxwork": QtGui.QColor("#2c7feb"),

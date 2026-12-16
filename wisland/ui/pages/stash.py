@@ -39,6 +39,7 @@ class FileCard(Card):
     open_requested = QtCore.Signal(int)
     remove_requested = QtCore.Signal(int)
     error = QtCore.Signal(str)
+    drag_finished = QtCore.Signal(str, object, bool)   # path, 全局落点, 是否被目标接受
 
     def __init__(self, item: dict, parent=None):
         super().__init__(parent, radius=15, alpha=0.85)
@@ -99,9 +100,25 @@ class FileCard(Card):
             drag.setPixmap(pm)
             drag.setHotSpot(QtCore.QPoint(min(28, pm.width() // 2), pm.height() // 2))
         self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        # 仅允许 Copy：拖到资源管理器 / 其他目标时复制，不移动原文件，也不删除卡片。
-        drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        win = self.window()
+        begin = getattr(win, "begin_stash_drag", None)
+        if callable(begin):
+            begin()                       # 拖拽期间冻结悬停收起，避免把拖拽源窗口藏掉导致拖影卡在鼠标上
+        accepted = False
+        try:
+            # 仅允许 Copy：拖到资源管理器 / 其他目标时复制，不移动原文件，也不删除卡片。
+            res = drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+            accepted = res != Qt.DropAction.IgnoreAction
+        finally:
+            try:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            except RuntimeError:
+                pass
+            pos = QtGui.QCursor.pos()
+            finish = getattr(win, "finish_stash_drag", None)
+            if callable(finish):
+                finish(self.item["path"], pos, accepted)
+            self.drag_finished.emit(self.item["path"], pos, accepted)
 
 
 class TextDragHandle(QtWidgets.QWidget):
@@ -206,8 +223,22 @@ class TextCard(Card):
         drag = QtGui.QDrag(self)
         drag.setMimeData(text_mime(text))
         self.handle.setCursor(Qt.CursorShape.ClosedHandCursor)
-        drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
-        self.handle.setCursor(Qt.CursorShape.OpenHandCursor)
+        win = self.window()
+        begin = getattr(win, "begin_stash_drag", None)
+        if callable(begin):
+            begin()
+        accepted = False
+        try:
+            res = drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+            accepted = res != Qt.DropAction.IgnoreAction
+        finally:
+            try:
+                self.handle.setCursor(Qt.CursorShape.OpenHandCursor)
+            except RuntimeError:
+                pass
+            finish = getattr(win, "finish_stash_drag", None)
+            if callable(finish):
+                finish("", QtGui.QCursor.pos(), accepted)
         # 不调用 remove：文本卡片只有右侧 X 能删除。
 
 
@@ -259,6 +290,9 @@ class StashPage(Page):
         self.cards.clear()
 
     def refresh(self):
+        if getattr(self.island, "_stash_drag", False):
+            self._dirty = True
+            return                        # 拖拽中不重建卡片，避免删除正在拖出的 QDrag 源控件
         self._dirty = False
         self._clear_cards()
         items = self.ctx.stash.items(self.kind)
@@ -268,6 +302,7 @@ class StashPage(Page):
             if self.kind == "file":
                 card.open_requested.connect(self._open)
                 card.error.connect(self._error)
+                card.drag_finished.connect(self._drag_finished)
             else:
                 card.edited.connect(self.ctx.stash.update_text)
                 card.copy_requested.connect(self._copy)
@@ -303,6 +338,16 @@ class StashPage(Page):
         if self.island is not None:
             self.island.activity({"glyph": G.BELL, "title": "暂存", "sub": message}, 3.5)
 
+    def _drag_finished(self, path: str, pos, accepted: bool):
+        if not accepted or not path:
+            return
+        monitor = getattr(self.ctx, "transfers", None)
+        if monitor is not None:
+            try:
+                monitor.track_drop(path, pos)
+            except Exception:  # noqa: BLE001
+                pass
+
     def on_show(self):
         super().on_show()
         if self._dirty:
@@ -318,6 +363,23 @@ class StashDropFilter(QtCore.QObject):
         super().__init__(island)
         self.island = island
         self.stash = stash
+        self._over = False
+
+    def _set_over(self, on: bool):
+        """收起态拖入经过：通知岛张开 / 合上暂存箱；普通 QWidget 测试替身自动跳过。"""
+        on = bool(on)
+        if on == self._over:
+            return
+        self._over = on
+        fn = getattr(self.island, "external_drag_over", None)
+        if callable(fn):
+            fn(on)
+
+    def _notify_drop(self):
+        self._over = False
+        fn = getattr(self.island, "external_drop", None)
+        if callable(fn):
+            fn()
 
     @staticmethod
     def acceptable(mime: QtCore.QMimeData) -> bool:
@@ -346,9 +408,15 @@ class StashDropFilter(QtCore.QObject):
             if self.acceptable(ev.mimeData()):
                 ev.setDropAction(Qt.DropAction.CopyAction)
                 ev.accept()
+                self._set_over(True)
                 return True
+            if et == QtCore.QEvent.Type.DragEnter:
+                self._set_over(False)          # 拖入不可接受的内容：把张开的箱口合上
+        elif et == QtCore.QEvent.Type.DragLeave:
+            self._set_over(False)              # 拖到窗口外：取消张开
         elif et == QtCore.QEvent.Type.Drop:
             result = self.drop_mime(ev.mimeData())
+            self._notify_drop()
             if result is not None:
                 ev.setDropAction(Qt.DropAction.CopyAction)
                 ev.accept()

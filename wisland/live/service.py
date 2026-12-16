@@ -2,43 +2,21 @@
 """实时字幕服务：包装移植来的 Pipeline，供翻译页和灵动岛收起态使用。"""
 from __future__ import annotations
 
-import json
-import os
-
 from PySide6 import QtCore
 
-from ..core.config import cfg, expand
+from ..core.config import cfg
 
 
 class _LiveConfig:
     """给 Pipeline / Translator 用的配置适配器：读 wisland config.json 的 live.* 节，
-    翻译 Key 与 wisland 翻译页共用（translate.api_key，或 translate.import_from 指向的译声配置）。"""
+    译文由免费 MyMemory 接口提供，无需 API Key。"""
 
     def get(self, path: str, default=None):
-        if path == "translate.api_key":
-            return _api_key()
-        if path in ("translate.base_url", "translate.model"):
-            v = cfg.get(path)
-            if v:
-                return v
         v = cfg.get("live." + path)
         return default if v is None else v
 
     def set(self, path, value, save=True):
         cfg.set("live." + path, value, save)
-
-
-def _api_key() -> str:
-    key = str(cfg.get("translate.api_key") or "").strip()
-    if key:
-        return key
-    src = expand(cfg.get("translate.import_from") or "")
-    if src and os.path.exists(src):
-        try:
-            return str(json.load(open(src, encoding="utf-8")).get("translate", {}).get("api_key") or "")
-        except Exception:  # noqa: BLE001
-            return ""
-    return ""
 
 
 class LiveService(QtCore.QObject):

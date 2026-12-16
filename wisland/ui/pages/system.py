@@ -83,6 +83,8 @@ def _download_detail(t: dict) -> str:
     speed = float(t.get("speed") or 0)
     if state == "completed":
         return f"已完成 · {fmt_bytes(recv)} · 点击打开所在文件夹"
+    if str(t.get("source") or "") == "transfer" and recv <= 0:
+        return "准备传输…"
     parts = []
     if total > 0:
         parts.append(f"{fmt_bytes(recv)} / {fmt_bytes(total)}")

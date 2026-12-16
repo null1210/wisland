@@ -198,6 +198,7 @@ _shell32 = ctypes.windll.shell32
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_VISIBLE = 0x10000000
 WS_MAXIMIZE, WS_CAPTION = 0x01000000, 0x00C00000
+WS_MAXIMIZEBOX = 0x00010000
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
 GW_OWNER = 4
 DWMWA_CLOAKED = 14
@@ -206,6 +207,7 @@ ICON_SMALL, ICON_BIG, ICON_SMALL2 = 0, 1, 2
 GCLP_HICON, GCLP_HICONSM = -14, -34
 SMTO_ABORTIFHUNG = 0x0002
 SW_RESTORE, SW_SHOW = 9, 5
+SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
 _VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B}
@@ -256,6 +258,8 @@ _u32.IsWindowVisible.argtypes = [W.HWND]
 _u32.IsWindow.argtypes = [W.HWND]
 _u32.IsIconic.argtypes = [W.HWND]
 _u32.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
+_u32.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, W.UINT]
 _u32.SetForegroundWindow.argtypes = [W.HWND]
 _u32.BringWindowToTop.argtypes = [W.HWND]
 _u32.GetForegroundWindow.restype = W.HWND
@@ -301,6 +305,20 @@ def _class(hwnd) -> str:
     return buf.value
 
 
+def _is_tray_helper_title(title: str) -> bool:
+    """微信/QQ 等托盘辅助窗口：标题像 WxTrayIconMessageWindow，隐藏在主窗口之外。
+
+    这些窗口不是真正的主界面。点击消息磁贴时如果误把它们当主窗口 ShowWindow 出来，
+    就会弹出一个只有标题栏的空白窗口。
+    """
+    t = str(title or "").strip().lower()
+    if not t:
+        return False
+    return "trayiconmessagewindow" in t or t in {
+        "wxtrayiconwindow", "wxmessagewindow", "wechattrayiconwindow",
+    }
+
+
 def _pid(hwnd) -> int:
     pid = W.DWORD()
     _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -328,6 +346,127 @@ def _cloaked(hwnd) -> bool:
     return False
 
 
+def _clean_exe_candidate(value: str) -> str:
+    """规范化注册表 / 配置里的可执行文件路径：去掉引号、`,0` 图标序号并展开环境变量。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    m = re.match(r'^["\']?(.*?\.exe)["\']?(?:,\s*-?\d+)?$', s, re.I)
+    if m:
+        s = m.group(1)
+    s = s.strip().strip("\"'")
+    s = os.path.expandvars(s)
+    return os.path.normpath(s) if os.path.isabs(s) else s
+
+
+def resolve_app_path(path: str) -> str:
+    """把裸 exe 名（如 qq.exe）或失效路径解析成本机可执行文件完整路径。
+
+    顺序：原路径存在 -> App Paths -> 正在运行的进程 -> 卸载信息里的 DisplayIcon
+    -> 常见安装目录 / PATH。解析不到时原样返回，交由 launch() 报错。
+    """
+    raw = _clean_exe_candidate(path)
+    if not raw:
+        return ""
+    if os.path.exists(raw):
+        return raw
+    exe = os.path.basename(raw).lower()
+    if not exe.endswith(".exe"):
+        return raw
+
+    def _accept(cand: str) -> str:
+        c = _clean_exe_candidate(cand)
+        if c and os.path.basename(c).lower() == exe and os.path.isfile(c):
+            return c
+        return ""
+
+    # 1) App Paths（64 位 + 32 位视图）
+    try:
+        import winreg
+    except Exception:  # noqa: BLE001
+        winreg = None
+    if winreg is not None:
+        views = (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY, 0)
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for view in views:
+                try:
+                    key = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+                    with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as k:
+                        val, _typ = winreg.QueryValueEx(k, None)
+                    got = _accept(str(val))
+                    if got:
+                        return got
+                except OSError:
+                    continue
+        # 2) 卸载信息里的 DisplayIcon / InstallLocation
+        roots = (
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        )
+        for hive, root in roots:
+            try:
+                with winreg.OpenKey(hive, root) as rk:
+                    count = winreg.QueryInfoKey(rk)[0]
+                    for i in range(count):
+                        try:
+                            sub = winreg.EnumKey(rk, i)
+                            with winreg.OpenKey(rk, sub) as sk:
+                                try:
+                                    icon, _t = winreg.QueryValueEx(sk, "DisplayIcon")
+                                    got = _accept(str(icon))
+                                    if got:
+                                        return got
+                                except OSError:
+                                    pass
+                                try:
+                                    loc, _t = winreg.QueryValueEx(sk, "InstallLocation")
+                                    if loc:
+                                        got = _accept(os.path.join(str(loc), os.path.basename(raw)))
+                                        if got:
+                                            return got
+                                except OSError:
+                                    pass
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    # 3) 进程正在运行时直接取它的真实路径（应用可能不在注册表里）
+    try:
+        import psutil
+        for p in psutil.process_iter(["name", "exe"]):
+            try:
+                if (p.info.get("name") or "").lower() == exe:
+                    got = _accept(p.info.get("exe") or "")
+                    if got:
+                        return got
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 4) 常见安装位置 / PATH 兜底
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        os.path.join(pf, "Tencent", "QQNT", "QQ.exe"),
+        os.path.join(pf86, "Tencent", "QQNT", "QQ.exe"),
+        os.path.join(local, "Programs", "QQ", "QQ.exe"),
+        os.path.join(pf, "Tencent", "Weixin", "Weixin.exe"),
+        os.path.join(pf86, "Tencent", "WeChat", "WeChat.exe"),
+        os.path.join(local, "Programs", "WeChat", "WeChat.exe"),
+    ]
+    for c in candidates:
+        got = _accept(c)
+        if got:
+            return got
+    import shutil
+    got = _accept(shutil.which(exe) or "")
+    return got or raw
+
+
 def _hicon_to_image(hicon) -> QtGui.QImage | None:
     if not hicon:
         return None
@@ -348,6 +487,7 @@ class WindowService(QtCore.QObject):
         self._icons: dict[int, QtGui.QImage | None] = {}
         self._exe_icons: dict[str, QtGui.QImage | None] = {}
         self._exe_cache: dict[int, str] = {}
+        self._last_main: dict[str, int] = {}
 
     def start(self):
         pass
@@ -526,7 +666,10 @@ class WindowService(QtCore.QObject):
             return None
         for h in hwnds:
             try:
-                if not self._is_alt_tab(h) or not _title(h).strip():
+                title = _title(h).strip()
+                if not title or _is_tray_helper_title(title):
+                    continue
+                if not self._is_alt_tab(h):
                     continue
                 pid = _pid(h)
                 path = self._exe_for(pid)
@@ -577,6 +720,81 @@ class WindowService(QtCore.QObject):
                 continue
         return best[0] if best else None
 
+    def find_hidden_app_window(self, exe: str) -> int | None:
+        """找被收进托盘（不可见）的应用主窗口。
+
+        有些应用（如 QQ）关闭到托盘时会把主窗口移到屏幕外隐藏，此时普通可见窗口匹配不到。
+        优先选被移到显示器工作区之外的窗口，其次按面积选最大的候选。
+        """
+        exe = os.path.basename(exe or "").lower()
+        if not exe:
+            return None
+        hwnds: list[int] = []
+
+        def cb(h, lp):
+            hwnds.append(h)
+            return True
+        try:
+            _u32.EnumWindows(_WNDENUMPROC(cb), 0)
+        except Exception:  # noqa: BLE001
+            return None
+        helper_classes = ("IME", "MSCTFIME UI", "GDI+ Hook Window Class",
+                          "Electron_NotifyIconHostWindow", "Base_PowerMessageWindow")
+        best = None                 # (score, hwnd)
+        for h in hwnds:
+            try:
+                if _u32.IsWindowVisible(h) or _u32.GetWindow(h, GW_OWNER):
+                    continue
+                title = _title(h).strip()
+                if not title or _is_tray_helper_title(title):
+                    continue
+                pid = _pid(h)
+                path = self._exe_for(pid)
+                name = os.path.basename(path)
+                rpid = self._real_pid(h, pid, name)
+                if rpid != pid:
+                    name = os.path.basename(self._exe_for(rpid) or path)
+                if name.lower() != exe:
+                    continue
+                ex = _u32.GetWindowLongPtrW(h, GWL_EXSTYLE)
+                if ex & WS_EX_TOOLWINDOW and not ex & WS_EX_APPWINDOW:
+                    continue
+                if ex & WS_EX_NOACTIVATE and not ex & WS_EX_APPWINDOW:
+                    continue
+                if _cloaked(h):
+                    continue
+                cls = _class(h)
+                if cls in helper_classes or cls.endswith("_WidgetWin_0"):
+                    continue
+                style = _u32.GetWindowLongPtrW(h, GWL_STYLE)
+                r = W.RECT()
+                _u32.GetWindowRect(h, ctypes.byref(r))
+                w, hgt = r.right - r.left, r.bottom - r.top
+                if w < 200 or hgt < 200:
+                    continue
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                hm = _u32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                if hm and _u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
+                    wk = mi.rcWork
+                    on_screen = (r.right > wk.left and r.left < wk.right
+                                 and r.bottom > wk.top and r.top < wk.bottom)
+                else:
+                    on_screen = True
+                # QQ 主面板不可最大化，而隐藏的聊天窗口带 WS_MAXIMIZEBOX；优先主面板
+                qq_main = 1 if (exe == "qq.exe" and not (style & WS_MAXIMIZEBOX)) else 0
+                preferred_titles = {
+                    "weixin.exe": {"微信", "weixin", "wechat"},
+                    "wechat.exe": {"微信", "wechat", "weixin"},
+                }.get(exe, set())
+                main_title = 1 if title.lower() in preferred_titles else 0
+                score = (main_title, qq_main, 0 if on_screen else 1, w * hgt)
+                if best is None or score > best[0]:
+                    best = (score, int(h))
+            except Exception:  # noqa: BLE001
+                continue
+        return best[1] if best else None
+
     def _process_running(self, exe: str) -> bool:
         import psutil
         exe = exe.lower()
@@ -594,32 +812,100 @@ class WindowService(QtCore.QObject):
 
     def show_hidden(self, hwnd: int) -> bool:
         try:
+            hwnd = int(hwnd)
             _u32.ShowWindow(hwnd, SW_SHOW)
             if _u32.IsIconic(hwnd):
                 _u32.ShowWindow(hwnd, SW_RESTORE)
+            # QQ 等应用收起托盘时会把窗口移到屏幕外，ShowWindow 后仍在屏幕外，需要拉回工作区
+            r = W.RECT()
+            _u32.GetWindowRect(hwnd, ctypes.byref(r))
+            w, hgt = r.right - r.left, r.bottom - r.top
+            if w > 0 and hgt > 0:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                hm = _u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                if hm and _u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
+                    wk = mi.rcWork
+                    visible = (r.right > wk.left and r.left < wk.right
+                               and r.bottom > wk.top and r.top < wk.bottom)
+                    if not visible:
+                        gap = max(0, min(32, wk.right - wk.left - w, wk.bottom - wk.top - hgt))
+                        x, y = r.left, r.top
+                        if r.right <= wk.left:
+                            x = wk.left + gap
+                        elif r.left >= wk.right:
+                            x = wk.right - w - gap
+                        else:
+                            x = min(max(x, wk.left), max(wk.left, wk.right - w))
+                        if r.bottom <= wk.top:
+                            y = wk.top + gap
+                        elif r.top >= wk.bottom:
+                            y = wk.bottom - hgt - gap
+                        else:
+                            y = min(max(y, wk.top), max(wk.top, wk.bottom - hgt))
+                        _u32.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0,
+                                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
             return self.activate(hwnd)
         except Exception:  # noqa: BLE001
             return False
 
+    def _fallback_show_hidden(self, exe: str, hwnd: int):
+        """微信隐藏到托盘时优先用官方快捷键恢复；若快捷键没生效再退回 Win32 显示。"""
+        if self.find_app_window(exe):
+            return
+        if (_u32.IsWindow(hwnd) and not _u32.IsWindowVisible(hwnd)
+                and not _is_tray_helper_title(_title(hwnd))):
+            if self.show_hidden(hwnd):
+                self._last_main[exe] = int(hwnd)
+
     def restore_running(self, exe: str) -> bool:
+        exe = os.path.basename(exe or "").lower()
         h = self.find_app_window(exe)
         if h and self.activate(h):
+            self._last_main[exe] = int(h)
             return True
+        # 应用最小化到托盘（主窗口不可见或被移到屏幕外）：先找记住的主窗口 / 隐藏主窗口
         from wisland.core.config import cfg
-        hk = (cfg.get("apps.restore_hotkey") or {}).get(exe.lower())
+        hk = (cfg.get("apps.restore_hotkey") or {}).get(exe)
+        cached = self._last_main.get(exe)
+        hidden = None
+        if cached and _u32.IsWindow(cached):
+            try:
+                if _is_tray_helper_title(_title(cached)):
+                    cached = None
+                if cached and _u32.IsWindow(cached) and not _u32.IsWindowVisible(cached):
+                    pid = _pid(cached)
+                    if os.path.basename(self._exe_for(pid)).lower() == exe:
+                        hidden = int(cached)
+            except Exception:  # noqa: BLE001
+                pass
+        if hidden is None:
+            hidden = self.find_hidden_app_window(exe)
+        # 微信 4.x 的主窗口是 Qt 窗口，直接 ShowWindow 绕过应用自己的托盘恢复逻辑会导致界面卡住；
+        # 优先发送微信自带的「打开微信」全局快捷键（默认 Ctrl+Alt+W），让它自己正常恢复。
+        if hidden and exe in ("weixin.exe", "wechat.exe") and hk and self._process_running(exe):
+            if send_hotkey(hk):
+                self._last_main[exe] = int(hidden)
+                QtCore.QTimer.singleShot(
+                    500, lambda e=exe, hh=int(hidden): self._fallback_show_hidden(e, hh))
+                return True
+        if hidden and self.show_hidden(hidden):
+            self._last_main[exe] = int(hidden)
+            return True
         if hk and self._process_running(exe) and send_hotkey(hk):
-            QtCore.QTimer.singleShot(600, lambda: self._focus_later(exe, hk))
+            QtCore.QTimer.singleShot(600, lambda e=exe, k=hk: self._focus_later(e, k))
             return True
         return False
 
     def open_or_focus(self, path: str, exe: str | None = None, args=None) -> str:
         """应用已打开 -> 切到它的窗口；否则启动。返回 "focused" / "launched" / "failed"。"""
-        exe = exe or (os.path.basename(path) if str(path).lower().endswith(".exe") else "")
+        resolved = resolve_app_path(path)
+        exe = exe or (os.path.basename(resolved) if resolved.lower().endswith(".exe") else "")
         if exe and self.restore_running(exe):
             return "focused"
         if args and isinstance(args, str):
             args = args.split()
-        return "launched" if launch(path, list(args or [])) else "failed"
+        return "launched" if launch(resolved, list(args or [])) else "failed"
 
     def close(self, hwnd: int) -> bool:
         try:

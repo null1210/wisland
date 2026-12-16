@@ -654,10 +654,11 @@ class TranslatePage(Page):
         lay.addWidget(self.out)
         lay.addStretch(1)
         self.state = Label("", 11, level=3)
-        self.out_card.setLayout(vbox(hbox(self.state, None, self.copy),
-                                     (sc, 1), spacing=2, margins=(14, 6, 8, 10)))
+        # 译文区只放正文，避免顶部状态/按钮行把译文顶下去、看起来像多了一行空行
+        self.out_card.setLayout(vbox((sc, 1), margins=(14, 10, 14, 10)))
+        action_row = hbox(go, clipb, None, self.state, self.copy, spacing=6)
         text_w = QtWidgets.QWidget()
-        text_w.setLayout(vbox(lang_row, self.input, hbox(go, clipb, None, spacing=6), (self.out_card, 1), spacing=8))
+        text_w.setLayout(vbox(lang_row, self.input, action_row, (self.out_card, 1), spacing=8))
 
         # 实时字幕：识别语言与译文语言独立；非日语自动切换多语言模型。
         self.live_btn = PillButton("开始聆听", G.LIVE, height=30, primary=True)

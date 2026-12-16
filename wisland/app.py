@@ -184,11 +184,12 @@ def main():
     from .services.clash import ClashService
     from .services.clipboard import ClipboardService
     from .services.downloads import DownloadMonitor
+    from .services.transfers import LocalTransferMonitor
     from .services.torrent import TorrentLink
     from .services.mailcheck import MailCheckService
     from .services.media import MediaService
-    from .services.notify import NotifyService
-    from .services.stocks import StockService
+    from .services.notify import NotifyService, event_body_text
+    from .services.wechat import WeChatMessageService
     from .services.stash import StashService
     from .services.system import RadioService, WindowService
     from .services.lyrics import LyricsService
@@ -196,11 +197,10 @@ def main():
     from .services.weather import WeatherService, weather_glyph
     from .ui.island import Island
     from .ui.pages.home import HomePage, MessagesPage
-    from .ui.pages.info import StocksPage, WeatherPage
+    from .ui.pages.info import WeatherPage
     from .ui.pages.system import ControlsPage, styled_menu
     from .ui.pages.stash import StashDropFilter, StashPage
     from .ui.pages.tools import ClipboardPage, TranslatePage
-    from .ui.pages.usage import UsagePage
     from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
     from .ui.widgets import glyph_pixmap
 
@@ -212,16 +212,20 @@ def main():
     ctx.radio = RadioService()
     ctx.windows = WindowService()
     ctx.notify = NotifyService()
-    ctx.stocks = StockService()
+    ctx.wechat_msgs = WeChatMessageService(enabled=cfg.get("notify.wechat_detail", True))
+    ctx.notify.wechat = ctx.wechat_msgs
+    ctx.wechat_msgs.message.connect(ctx.notify.on_wechat_message)
     ctx.stash = StashService()
     ctx.weather = WeatherService()
     ctx.clash = ClashService()
     ctx.torrent = TorrentLink()
     ctx.downloads = DownloadMonitor()
+    ctx.transfers = LocalTransferMonitor()
     ctx.translate = TranslateService()
     ctx.lyrics = LyricsService()
     ctx.clipboard = ClipboardService()
     ctx.mailcheck = MailCheckService()
+    ctx.notify.mailcheck = ctx.mailcheck
     from .live.service import LiveService
     ctx.live = LiveService()
     from .learn.service import LearnService
@@ -231,8 +235,8 @@ def main():
     ctx.windows.notice.connect(lambda t: ctx.island and ctx.island.activity({"glyph": _G().MESSAGE, "title": t}, 5.0))
     ctx.island = None
 
-    pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
-             ClipboardPage(ctx), StashPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
+    pages = [HomePage(ctx), MessagesPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
+             ClipboardPage(ctx), StashPage(ctx), TranslatePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
 
@@ -245,6 +249,8 @@ def main():
     island = Island(pages, peak_fn=peak)
     ctx.island = island
     compact = island.compact
+    from .ui.mail_dialog import MailAccountsDialog
+    ctx.mail_dialog = MailAccountsDialog(ctx)
 
     # 外部文件 / 文本拖到收起胶囊或展开后的任意子控件，都统一进入暂存页。
     island.setAcceptDrops(True)
@@ -252,16 +258,31 @@ def main():
     app.installEventFilter(stash_drops)
 
     def on_stashed(kind: str, count: int):
-        """文件 / 文本拖进来：直接把灵动岛展开到暂存页，并切到对应的标签。"""
+        """收起态放下后以小箱子展示暂存内容；展开态直接切到暂存页。"""
         P["stash"].set_kind(kind)
         if island.expanded:
             island.show_page("stash")
+            P["stash"].sc.verticalScrollBar().setValue(0)
+        elif hasattr(island, "show_stash_box"):
+            island.show_stash_box(ctx.stash.items())
         else:
             island.expand("stash")
-        P["stash"].sc.verticalScrollBar().setValue(0)
+
+    def sync_stash_box():
+        if getattr(island, "_stash_box_open", False) or compact.stash_box:
+            island.sync_stash_box(ctx.stash.items())
+
+    def on_compact_stash_drop(path: str, pos, accepted: bool):
+        if accepted and path:
+            try:
+                ctx.transfers.track_drop(path, pos)
+            except Exception:  # noqa: BLE001
+                pass
 
     stash_drops.accepted.connect(on_stashed)
     stash_drops.failed.connect(lambda m: QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), m, island))
+    ctx.stash.changed.connect(sync_stash_box)
+    island.compact_stash_dragged_out.connect(on_compact_stash_drop)
     ctx.stash_drops = stash_drops
 
     # ---------------- 媒体 ----------------
@@ -361,12 +382,21 @@ def main():
             clash_state["mode"] = m
     ctx.clash.updated.connect(on_clash)
 
-    # 收起态下载进度预览：合并浏览器/网盘监视与 qBittorrent/Aria2 任务
-    dl_state = {"service": {}, "torrent": {}}
+    # 收起态下载进度预览：合并浏览器/网盘监视、qBittorrent/Aria2 任务与暂存拖出的本地复制
+    dl_state = {"service": {}, "torrent": {}, "transfer": {}}
+
+    def merged_downloads() -> dict:
+        base = dict(dl_state["service"] or {})
+        tasks = list(base.get("tasks") or []) + list(dl_state["transfer"].get("tasks") or [])
+        out = dict(base)
+        out["ok"] = bool(tasks) or bool(base.get("ok"))
+        out["tasks"] = tasks
+        out["count"] = len(tasks)
+        return out
 
     def sync_compact_download():
         tasks = []
-        for key in ("service", "torrent"):
+        for key in ("service", "torrent", "transfer"):
             for t in (dl_state[key].get("tasks") or []):
                 if str(t.get("state") or "downloading") != "completed":
                     tasks.append(t)
@@ -378,18 +408,32 @@ def main():
             island.trim_strip()
         island._kick()
 
+    def push_download_views():
+        P["ctl"].set_downloads(merged_downloads())
+        sync_compact_download()
+
     def on_downloads(d):
         dl_state["service"] = d or {}
-        P["ctl"].set_downloads(d)
-        sync_compact_download()
+        push_download_views()
 
     def on_torrent(d):
         dl_state["torrent"] = d or {}
         P["ctl"].set_torrent(d)
         sync_compact_download()
 
+    def on_transfer(d):
+        dl_state["transfer"] = d or {}
+        push_download_views()
+
+    def on_transfer_finished(t):
+        if not island.expanded:
+            island.activity({"glyph": G.DOWN, "title": "传输完成",
+                             "sub": t.get("name") or ""}, 3.0)
+
     ctx.torrent.updated.connect(on_torrent)
     ctx.downloads.updated.connect(on_downloads)
+    ctx.transfers.updated.connect(on_transfer)
+    ctx.transfers.finished.connect(on_transfer_finished)
 
     def on_download_finished(t):
         if not island.expanded:
@@ -435,9 +479,9 @@ def main():
         # 细边模式下先把胶囊放出来，否则预览只有 4 像素宽，根本看不见
         island.show_strip_briefly((min(secs, 20.0) if secs > 0 else 15.0) + 0.6)
         island.set_msg_vertical(True)      # 左右吸附时用窄高的竖排卡片
-        compact.set_msg({"kind": n.get("kind", "other"), "name": n.get("name", ""),
-                         "sender": n.get("sender", ""), "text": n.get("text", ""),
-                         "source": n.get("source", ""), "time": n.get("time") or time.time()})
+        msg = dict(n)
+        msg.setdefault("time", time.time())
+        compact.set_msg(msg)
         compact.set_view("msg")
         island._kick()
         msg_view["timer"].stop()
@@ -448,11 +492,31 @@ def main():
     msg_view["timer"].timeout.connect(end_msg_preview)
     island.msg_hover_changed.connect(on_msg_hover)
 
+    # 点击悬停展开的邮件详细消息：打开已配置的邮件客户端，或按账户域名打开网页邮箱
+    def open_mail_detail(ev):
+        msg_view["timer"].stop()
+        end_msg_preview(force=True)
+        path = cfg.get("notify.open.mail")
+        if path:
+            ctx.notify.open("mail")
+            return
+        account = ev.get("account") or ev.get("sender_email") or ""
+        url = ctx.mailcheck.webmail_for(account) if hasattr(ctx.mailcheck, "webmail_for") \
+            else ctx.mailcheck.webmail_url(account)
+        if url:
+            QtGui.QDesktopServices.openUrl(QtGui.QUrl(url))
+            ctx.notify.clear("mail")
+        else:
+            island.activity({"glyph": G.MAIL, "title": "邮件",
+                             "sub": "未识别网页邮箱，请在邮箱客户端查看"}, 3.5)
+
+    island.msg_detail_clicked.connect(open_mail_detail)
+
     # ---------------- 消息提醒 ----------------
     def on_notified(n):
         kind = n.get("kind", "other")
         glyph = {"mail": G.MAIL, "qq": G.CHAT, "wechat": G.MESSAGE}.get(kind, G.BELL)
-        sub = n.get("text") or ("新邮件" if kind == "mail" else (n.get("sender") or "新消息"))
+        sub = event_body_text(n) or ("新邮件" if kind == "mail" else (n.get("sender") or "新消息"))
         if not show_msg_preview(n):
             island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
                              "title": n.get("name", kind), "sub": sub}, 4.0)
@@ -472,18 +536,8 @@ def main():
     ctx.notify.notified.connect(on_notified)
     ctx.notify.counts_changed.connect(on_counts)
     island.flash.connect(ctx.notify.on_flash)
-    ctx.mailcheck.new_mail.connect(lambda user, n: ctx.notify._emit(
-        {"kind": "mail", "name": "邮件", "source": "imap", "time": time.time()}))
-
-    # ---------------- 股票 ----------------
-    ctx.stocks.updated.connect(P["stock"].set_data)
-
-    def on_stock_alert(a):
-        pct = a.get("pct") or 0
-        col = theme.up() if pct > 0 else theme.down()
-        island.activity({"glyph": G.STOCK, "color": col, "title": a.get("name", a.get("code", "")),
-                         "sub": a.get("text", ""), "sub_color": col}, 5.0)
-    ctx.stocks.alert.connect(on_stock_alert)
+    ctx.mailcheck.new_mail.connect(ctx.notify.on_mail_message)
+    ctx.mailcheck.accounts_changed.connect(lambda: P["msg"].refresh() if P["msg"].active else None)
 
     # ---------------- 天气 ----------------
     def on_weather(d):
@@ -543,10 +597,6 @@ def main():
     # ---------------- 菜单 / 托盘 ----------------
     def apply_pages():
         island.refresh_pages()
-        if "stock" in island.nav.keys():
-            ctx.stocks.start()
-        else:
-            ctx.stocks.stop()
 
     def set_page_enabled(key, enabled):
         hidden = list(cfg.get("island.hidden_pages") or [])
@@ -555,10 +605,7 @@ def main():
         elif key not in hidden:
             hidden.append(key)
         cfg.set("island.hidden_pages", hidden)
-        if key == "stock":
-            apply_pages()
-        else:
-            island.refresh_pages()
+        island.refresh_pages()
 
     def reload_cfg():
         cfg.load()
@@ -703,24 +750,22 @@ def main():
 
     # ---------------- 启动 ----------------
     island.show()
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
-              ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.translate, ctx.clipboard, ctx.mailcheck,
+    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify, ctx.wechat_msgs,
+              ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.transfers, ctx.translate, ctx.clipboard, ctx.mailcheck,
               ctx.learn):
         try:
             if hasattr(s, "start"):
                 s.start()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
-    if "stock" in island.nav.keys():
-        ctx.stocks.start()
     fs_timer.start()
 
     def shutdown():
         print("wisland 退出：aboutToQuit", flush=True)
         ctx.stash.stop()               # 关机 / 退出前保存最后一次文本编辑和文件卡片
         ctx.live.stop(wait=True)
-        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
-                  ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.translate, ctx.clipboard,
+        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.wechat_msgs,
+                  ctx.weather, ctx.clash, ctx.torrent, ctx.downloads, ctx.transfers, ctx.translate, ctx.clipboard,
                   ctx.mailcheck, ctx.learn):
             try:
                 s.stop()
