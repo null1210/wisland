@@ -151,13 +151,15 @@ class Backdrop(QtCore.QObject):
         with self._lock:
             new = (QtCore.QRect(r), phys)
             moved = self._want is None or self._want[0] != new[0]
+            faster = interval < self._interval - 1e-9
             self._want = new
             self._interval = interval
-        if urgent or moved:
+        if urgent or moved or faster:
             self._wake.set()
 
     def _run(self):
         last = 0.0
+        stable = 0
         while not self._stop:
             with self._lock:
                 interval = self._interval
@@ -167,7 +169,13 @@ class Backdrop(QtCore.QObject):
                 self._wake.wait()
                 self._wake.clear()
                 continue
-            self._wake.wait(max(0.0, interval - (time.perf_counter() - last)))
+            # 画面静态时逐步拉长采样间隔，避免白耗 GDI 截图与模糊；
+            # 一旦内容变化或请求提速（展开 / 互动）立即恢复目标帧率。
+            wait = interval
+            if interval >= 0.12 and stable >= 2:
+                cap = 0.5 if interval < 0.2 else 1.0
+                wait = min(interval * (1.6 ** (stable - 1)), cap)
+            self._wake.wait(max(0.0, wait - (time.perf_counter() - last)))
             self._wake.clear()
             if self._stop:
                 break
@@ -177,14 +185,22 @@ class Backdrop(QtCore.QObject):
                 time.sleep(1 / 45 - gap)
             with self._lock:
                 want = self._want
+                fast = self._interval < 0.12
             if want is None:
                 continue
             last = time.perf_counter()
+            changed = None
             try:
-                self._capture(*want)
+                changed = self._capture(*want)
             except Exception:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+            if fast:
+                stable = 0
+            elif changed:
+                stable = 0
+            else:
+                stable = min(stable + 1, 6)
 
     def _capture(self, r: QtCore.QRect, phys):
         tw, th = max(2, r.width() // DOWN), max(2, r.height() // DOWN)
@@ -217,6 +233,7 @@ class Backdrop(QtCore.QObject):
         self._sig = sig
         self.state = (img, QtCore.QRect(r), lum)
         self.ready.emit(changed)
+        return changed
 
     def covers(self, grect: QtCore.QRect) -> bool:
         tiny, rect, _ = self.state

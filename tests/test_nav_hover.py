@@ -136,6 +136,40 @@ class NavHoverTests(unittest.TestCase):
         img.fill(0)
         nav.render(img)
 
+    def test_sync_cursor_does_not_restart_animation_when_hover_is_unchanged(self):
+        """指针不在标签上时，轮询兜底不能反复重启 16ms 动画定时器。"""
+        nav = self.make()
+        with patch.object(NavBar, "_cursor_index", return_value=-1):
+            nav.sync_cursor()
+            with patch.object(nav, "_kick") as kick:
+                for _ in range(5):
+                    nav.sync_cursor()
+                kick.assert_not_called()
+        nav._sync_hover(2)
+        with patch.object(nav, "_kick") as kick:
+            nav._sync_hover(2)
+            nav._sync_hover(2)
+            kick.assert_not_called()
+
+    def test_stationary_cursor_does_not_chase_shifting_tab(self):
+        """静止指针在导航栏上：标签宽度动画把邻项挪到指针下时不能来回切页空转。"""
+        nav = self.make()
+        got = []
+        nav.hovered.connect(lambda k: (got.append(k), nav.set_current(k)))
+        nav._last_switch = 0.0
+        nav._last_move = 0.0
+        nav._last_reassert = 0.0
+        with patch.object(NavBar, "_cursor_index", return_value=2):
+            nav._sync_hover(2, allow_switch=False, drift=True)
+            self.app.processEvents()
+        self.assertEqual(got, ["weather"])
+        # 模拟切页后标签展开，固定光标点现在落在相邻标签上
+        nav._last_reassert = 0.0
+        with patch.object(NavBar, "_cursor_index", return_value=3):
+            nav.sync_cursor()
+            self.app.processEvents()
+        self.assertEqual(got, ["weather"], "静止指针不应被标签位移动去反复切页")
+
 
 if __name__ == "__main__":
     unittest.main()

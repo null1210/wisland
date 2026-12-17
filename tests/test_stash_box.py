@@ -60,6 +60,10 @@ class CompactStashViewTests(unittest.TestCase):
         ]
         cv.set_stash_box(items, (4, 3))
         self.assertEqual(cv.mode(), "stash")
+        self.assertTrue(cv.busy(), "刚放入时保留入场淡入动画")
+        cv._view_t -= 2.0
+        cv._mode_t -= 2.0
+        self.assertFalse(cv.busy(), "静态暂存箱不应持续空转帧")
         w, h = cv.size_hint()
         self.assertEqual(w, compact_mod.W_STASH)
         self.assertEqual(h, compact_mod.STASH_BASE_H + compact_mod.STASH_ROWS_MAX * compact_mod.STASH_ROW_H)

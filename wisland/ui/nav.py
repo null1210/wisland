@@ -48,6 +48,8 @@ class NavBar(QtWidgets.QWidget):
         self._last_move = 0.0          # 最近一次真实鼠标移动（用来判断指针是不是"静止在标签上"）
         self._last_switch = 0.0        # 最近一次切页（防止布局在指针下挪动导致来回切）
         self._last_reassert = 0.0      # 兜底重申的节流
+        self._drift_pos: QtCore.QPoint | None = None   # 上次在静止指针下纠偏时的光标位置，防止标签动画位移引起来回切
+        self._drift_key: str | None = None
         self._hover_timer = QtCore.QTimer(self, singleShot=True, interval=HOVER_SWITCH_MS,
                                           timeout=self._hover_commit)
         theme.changed.connect(self.update)
@@ -248,9 +250,16 @@ class NavBar(QtWidgets.QWidget):
         # 绝不会出现"圆圈在这个图标上、页面停在别处"的僵持状态。
         if i >= 0:
             key = self.items[i][0]
+            pos = QtGui.QCursor.pos()
+            # 光标停在原处时，只认第一次锁定的标签；标签展开/收起导致命中漂移到邻项也不追着切
+            if self._drift_pos is not None and pos == self._drift_pos \
+                    and self._drift_key is not None and key != self._drift_key:
+                return
             now = time.perf_counter()
             if key != self.current() and now - self._last_reassert > 0.30:
                 self._last_reassert = now
+                self._drift_pos = pos
+                self._drift_key = key
                 self._hover_key = key
                 self._last_switch = now
                 self.hovered.emit(key)
@@ -269,7 +278,10 @@ class NavBar(QtWidgets.QWidget):
         指针就在当前页上，不会来回弹。
         """
         now = time.perf_counter()
-        if i != self._hover_i:
+        if i >= len(self.hover):
+            i = -1
+        changed = i != self._hover_i
+        if changed:
             for s in self.hover:
                 s.to(0)
             if i >= 0:
@@ -283,9 +295,14 @@ class NavBar(QtWidgets.QWidget):
         if allow_switch:
             self._arm(i)
         elif drift and i >= 0:
-            if now - self._last_switch > 0.28 and now - self._last_move > 0.16:
+            pos = QtGui.QCursor.pos()
+            if (self._drift_pos is None or pos != self._drift_pos) \
+                    and now - self._last_switch > 0.28 and now - self._last_move > 0.16:
+                self._drift_pos = pos
+                self._drift_key = self.items[i][0]
                 self._arm(i)
-        self._kick()
+        if changed:
+            self._kick()          # 悬停状态没变时不重启 16ms 定时器，避免静态展开面板空转重绘
 
     def _arm(self, i: int):
         """记录指针所在的标签并安排切页（0ms：当前事件处理完立刻执行）。"""
@@ -306,6 +323,8 @@ class NavBar(QtWidgets.QWidget):
 
     def mouseMoveEvent(self, e):
         self._last_move = time.perf_counter()
+        self._drift_pos = QtGui.QCursor.pos()
+        self._drift_key = None
         self._sync_hover(self._hit(e.position()))
         if self._press_pos is not None and (e.position().toPoint() - self._press_pos).manhattanLength() > 4:
             # 在空白处按住并移动 -> 立即拖动灵动岛
@@ -324,12 +343,16 @@ class NavBar(QtWidgets.QWidget):
     def leaveEvent(self, e):
         self._hover_timer.stop()
         self._hover_key = None
+        self._drift_pos = None
+        self._drift_key = None
         self._clear_hover()
 
     def hideEvent(self, e):
         # 收起时把悬停底直接清干净，下次展开不会带着上次的圆圈
         self._hover_timer.stop()
         self._hover_key = None
+        self._drift_pos = None
+        self._drift_key = None
         self._hover_i = -1
         for s in self.hover:
             s.snap(0)

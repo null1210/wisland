@@ -758,8 +758,34 @@ class CompactView:
 
     def busy(self) -> bool:
         """是否需要持续动画帧。"""
-        return (self.mode() in ("media", "activity", "subtitle", "download", "stash_drop", "stash")
-                or time.monotonic() - self._view_t < 1.4)
+        now = time.monotonic()
+        m = self.mode()
+        if m == "stash_drop":
+            return True                    # 箱子口呼吸描边
+        if m == "download":
+            if now - self._view_t < 1.4 or now - self._mode_t < 0.32:
+                return True
+            tasks = self.download_tasks or ([self.download] if self.download else [])
+            for task in tasks:
+                if str(task.get("state") or "downloading") == "paused":
+                    continue
+                ms = self._dl_motions.get(task.get("_tid") or self._dl_tid(task))
+                if ms is None or ms.get("disp") is None:
+                    return True            # 大小未知：流动光带
+                if float(ms.get("rate") or 0.0) > 0:
+                    return True            # 速度外推，进度条需要连续刷新
+                if ms.get("goal") is not None and abs(ms["goal"] - ms["disp"]) > 0.01:
+                    return True            # 进度平滑尚未收敛
+            return False
+        if m == "activity":
+            return True
+        if m == "subtitle":
+            return True                    # 需要持续到 7 秒后自动退回原视图
+        if m == "media":
+            return self.playing()          # 暂停 / 无歌曲时画面静止
+        if now - self._view_t < 1.4 or now - self._mode_t < 0.32:
+            return True                    # 视图入场淡入 / 切换过渡
+        return False                       # stash / msg / idle 静态画面，不空转帧
 
     # --- 尺寸 ---
     def size_hint(self) -> tuple[float, float]:

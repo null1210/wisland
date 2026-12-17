@@ -132,6 +132,26 @@ class RenderingTests(unittest.TestCase):
             self.assertFalse(backdrop._thread.is_alive())
             self.assertLessEqual(wait.call_count, 2)
 
+    def test_collapsed_liquid_idle_needs_no_continuous_frames(self):
+        rest = SimpleNamespace(rest=True)
+        window = SimpleNamespace(
+            mode="anchored", drips=[], _bd_prev=None, _page_dy=rest, _strip_until=0.0,
+            sw=rest, sh=rest, content_a=rest, compact_a=rest, neck_s=rest, pos_s=rest,
+            expanded=False, _fs_hidden=False, edge_strip=False,
+            compact=SimpleNamespace(busy=lambda: False),
+        )
+        with patch("wisland.ui.island.theme.pal", {"liquid": True}):
+            self.assertFalse(Island._needs_frames(window))
+            window.compact = SimpleNamespace(busy=lambda: True)
+            self.assertTrue(Island._needs_frames(window))
+            # 展开且所有弹簧静止时，收起态预览不应拖住整个展开面板的帧循环
+            window.expanded = True
+            self.assertFalse(Island._needs_frames(window))
+        with patch("wisland.ui.island.theme.pal", {"liquid": False}):
+            window.expanded = False
+            window.compact = SimpleNamespace(busy=lambda: False)
+            self.assertTrue(Island._needs_frames(window))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,6 +384,7 @@ def main():
 
     # 收起态下载进度预览：合并浏览器/网盘监视、qBittorrent/Aria2 任务与暂存拖出的本地复制
     dl_state = {"service": {}, "torrent": {}, "transfer": {}}
+    dl_vis = {"shown": False}
 
     def merged_downloads() -> dict:
         base = dict(dl_state["service"] or {})
@@ -401,12 +402,19 @@ def main():
                 if str(t.get("state") or "downloading") != "completed":
                     tasks.append(t)
         compact.set_download(tasks)
-        if compact.download:
+        if island.expanded:
+            # 展开态根本不画收起组件：下载轮询只更新数据，别唤醒整窗玻璃重绘
+            dl_vis["shown"] = False
+            return
+        shown = compact.mode() == "download"
+        if shown or dl_vis["shown"]:
             # 极简细边模式下，有下载任务时临时恢复胶囊以显示进度预览
-            island.show_strip_briefly(2.2)
-        else:
-            island.trim_strip()
-        island._kick()
+            if shown:
+                island.show_strip_briefly(2.2)
+            else:
+                island.trim_strip()
+            island._kick()
+        dl_vis["shown"] = shown
 
     def push_download_views():
         P["ctl"].set_downloads(merged_downloads())

@@ -353,6 +353,10 @@ class DownloadMonitor(QtCore.QObject):
             self.last = d
             self.updated.emit(d)
             interval = max(0.5, float(cfg.get("downloads.interval_ms", 1000) or 1000) / 1000.0)
+            tasks = d.get("tasks") or []
+            if not any(t.get("state") != "completed" for t in tasks):
+                # 没有进行中的下载时降低扫描频率，避免每秒递归扫描下载目录抢占磁盘 / CPU
+                interval = max(interval, 2.0)
             self._wake.wait(max(0.2, interval - (time.monotonic() - t0)))
             self._wake.clear()
 

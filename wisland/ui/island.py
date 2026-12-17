@@ -337,7 +337,8 @@ class Island(QtWidgets.QWidget):
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
-        self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
+        self.poll = QtCore.QTimer(self, interval=33, timeout=self._poll_hover)
+        self._clock_t = QtCore.QTimer(self, singleShot=True, timeout=self._kick)
         self.lp_timer = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._long_press)
         self._size_t = QtCore.QTimer(self, singleShot=True, interval=150, timeout=self._settle_size)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
@@ -1105,8 +1106,13 @@ class Island(QtWidgets.QWidget):
         for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.pos_s):
             if not s.rest:
                 return True
-        if not self.expanded and not self._fs_hidden and not self.edge_strip:
-            return True                  # 收起态：常态动画（圆角呼吸 + 边缘流光）持续运行
+        if not self.expanded:
+            if self.compact.busy():
+                return True              # 收起态预览/活动还在播放动画
+            if not self._fs_hidden and not self.edge_strip:
+                # 液态玻璃保持静止：收起空闲时不空转 30fps，只在数据/背景变化或分钟翻牌时唤醒一帧。
+                # 其他主题仍有沿边流光动画，维持原有帧率。
+                return not theme.pal.get("liquid")
         return False
 
     def _tick(self):
@@ -1204,6 +1210,10 @@ class Island(QtWidgets.QWidget):
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
             self._set_frame_interval(16)
+            # 空闲停帧后，在下个整分钟唤醒一次刷新时钟（液态玻璃静止时没有其他动画驱动重绘）。
+            if not self._clock_t.isActive():
+                rem = 60.0 - (time.time() % 60.0) + 0.08
+                self._clock_t.start(max(200, int(rem * 1000)))
         elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest \
                 and self.pos_s.rest and not self.expanded:
             # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
@@ -1499,7 +1509,7 @@ class Island(QtWidgets.QWidget):
             interval = 1 / 40
         else:
             fps = max(2.0, float(cfg.get("island.blur_fps", 10)))
-            interval = 1 / (fps if self.expanded else min(fps, 3.0))   # 收起静止时身后画面变化不敏感
+            interval = 1 / (fps if self.expanded else min(fps, 2.0))   # 收起静止时身后画面变化不敏感
             if self.capture_visible():
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
                 # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
@@ -1802,6 +1812,13 @@ class Island(QtWidgets.QWidget):
         return self.body.adjusted(-4, -4, 4, 4).contains(lp)
 
     def _poll_hover(self):
+        # 展开/悬停/拖拽期间 60Hz 保证跟手；收起空闲降到 30Hz，减少无意义的系统调用与重绘唤醒。
+        fast = (self.expanded or self.mode != "anchored" or self._hover_since is not None
+                or self._out_since is not None or self._msg_hover or self._dl_hover
+                or "focus" in self.locks)
+        target_poll = 16 if fast else 33
+        if self.poll.interval() != target_poll:
+            self.poll.setInterval(target_poll)
         # 输入框的键盘焦点：切到别的窗口后立即释放，否则会一直保持展开
         if "focus" in self.locks and user32.GetForegroundWindow() != int(self.winId()):
             self._prev_fg = None
@@ -1812,7 +1829,8 @@ class Island(QtWidgets.QWidget):
         if self._stash_drag:
             self._hover_since = self._out_since = None
             return
-        inside = self._inside(QtGui.QCursor.pos())
+        cursor = QtGui.QCursor.pos()
+        inside = self._inside(cursor)
         now = time.monotonic()
         if not self.expanded and self.compact.mode() in ("stash_drop", "stash"):
             # 拖入张开 / 暂存小箱子：不触发悬停自动展开，也不抢消息、下载的悬停逻辑
@@ -1824,7 +1842,7 @@ class Island(QtWidgets.QWidget):
             if self._dl_hover:
                 self._set_dl_hover(False)
             if self.compact.mode() == "stash":
-                lp = QtCore.QPointF(QtGui.QCursor.pos() - self._win_origin)
+                lp = QtCore.QPointF(cursor - self._win_origin)
                 hit = self.compact.stash_row_at(lp, self.body)
                 hid = hit.get("id") if hit else None
                 if hid != self.compact.stash_hover_id:
@@ -1908,7 +1926,7 @@ class Island(QtWidgets.QWidget):
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
             # 只有鼠标进入灵动岛范围才挤压；越靠近中心挤压越强（边缘处几乎不变形）。
             # 靠近但没碰到时只有表情变化（由小形象自己处理），不挤压。
-            gp = QtCore.QPointF(QtGui.QCursor.pos())
+            gp = QtCore.QPointF(cursor)
             lp = gp - QtCore.QPointF(self._win_origin)
             b = self.body
             if b.contains(lp):
@@ -1923,7 +1941,7 @@ class Island(QtWidgets.QWidget):
             elif self.poke.target != 0.0:
                 self.poke.to(0.0, 300, 0.22)          # 欠阻尼：弹回时会外鼓几下
                 self._kick()
-        on_btn = inside and self._on_play_button(QtCore.QPointF(QtGui.QCursor.pos()) - QtCore.QPointF(self._win_origin))
+        on_btn = inside and self._on_play_button(QtCore.QPointF(cursor) - QtCore.QPointF(self._win_origin))
         hv = 1.0 if on_btn and not self.passthrough() else 0.0
         if abs(self.compact.play_hover - hv) > 0.01:
             self.compact.play_hover += (hv - self.compact.play_hover) * 0.5
