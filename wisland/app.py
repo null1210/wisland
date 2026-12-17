@@ -16,6 +16,63 @@ from .core.config import CONFIG_PATH, DATA_DIR, ROOT, cfg, expand
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
+_TOPMOST_API = None
+
+
+def _topmost_api():
+    global _TOPMOST_API
+    if _TOPMOST_API is not None:
+        return _TOPMOST_API
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    d = ctypes.windll.dwmapi
+    u.GetTopWindow.argtypes = [wintypes.HWND]
+    u.GetTopWindow.restype = wintypes.HWND
+    u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.GetWindow.restype = wintypes.HWND
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
+    u.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.SetWindowPos.restype = wintypes.BOOL
+    d.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    d.DwmGetWindowAttribute.restype = ctypes.c_long
+    _TOPMOST_API = (ctypes, wintypes, u, d)
+    return _TOPMOST_API
+
+
+def keep_island_topmost(island):
+    """Windows 有时会把置顶窗口挤到普通窗口后面（全屏应用/切桌面后），丢了顶置就重新声明。"""
+    if sys.platform != "win32":
+        return
+    try:
+        if not island.isVisible():
+            return
+        ctypes, wintypes, u, d = _topmost_api()
+        hwnd = int(island.winId())
+        h = u.GetTopWindow(None)
+        demoted = False
+        steps = 0
+        while h and steps < 400:
+            if int(h) == hwnd:
+                break
+            if u.IsWindowVisible(h):
+                cloaked = wintypes.DWORD(0)
+                d.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                if not cloaked.value and not (u.GetWindowLongW(h, -20) & 0x00000008):
+                    demoted = True
+                    break
+            h = u.GetWindow(h, 2)
+            steps += 1
+        if demoted:
+            u.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,
+                           0x0001 | 0x0002 | 0x0010 | 0x0200)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 class Actions(QtCore.QObject):
     """跨页面的动作（热键 / 快捷按钮共用）。"""
@@ -767,6 +824,11 @@ def main():
         except Exception:  # noqa: BLE001
             traceback.print_exc()
     fs_timer.start()
+    # 置顶看门狗：只在上方出现普通窗口（被挤下顶置层）时重新置顶，不抢焦点
+    topmost_timer = QtCore.QTimer(app, interval=1500)
+    topmost_timer.timeout.connect(lambda: keep_island_topmost(island))
+    topmost_timer.start()
+    QtCore.QTimer.singleShot(400, lambda: keep_island_topmost(island))
 
     def shutdown():
         print("wisland 退出：aboutToQuit", flush=True)
