@@ -263,6 +263,8 @@ class Island(QtWidgets.QWidget):
         self.drips: list[dict] = []
         self.content_a = Spring(0, 700, 1.0, 0.01)
         self.compact_a = Spring(1, 700, 1.0, 0.01)
+        # 玻璃雾度：收起时更透（0.42），展开时更实（1.0），用弹簧过渡避免展开第一帧明暗跳变
+        self.glass_k = Spring(0.42, 520, 0.95, 0.002)
         self._page_dy = Spring(0, 900, 0.90, 0.03)   # 切页时新页面从下方一点点弹入（快、几乎不晃）
         self._page_dy.snap_eps = 0.35
         self.drag_off = QtCore.QPointF()
@@ -653,7 +655,9 @@ class Island(QtWidgets.QWidget):
             if self._dl_hover:
                 self._set_dl_hover(False)         # 下载列表顺势衔接控制页：保留列表外观淡出
             self.compact_a.to(0, 420, 1.0)
-            self.poke.snap(0.0)                       # 展开时清掉按压形变
+            self.glass_k.to(1.0, 520, 0.95)
+            # 悬停按压形变平滑释放，不要在展开第一帧硬切回未按压状态
+            self.poke.to(0.0, 320, 1.0)
             w, h = self.target_size()
             k, r = self._expand_motion()
             cw, _ch = self.compact.size_hint()
@@ -677,6 +681,7 @@ class Island(QtWidgets.QWidget):
         if not self.expanded or (self.pinned() and not force):     # 图钉：保持展开（拖出暂存时 force 例外）
             return
         self.expanded = False
+        self.glass_k.to(0.42, 420, 1.0)
         self._msg_visual_t.stop()
         self._dl_visual_t.stop()
         self._msg_hover_seen = False
@@ -1103,7 +1108,7 @@ class Island(QtWidgets.QWidget):
             return True                      # 切页回弹还没停
         if self._strip_until > time.monotonic():
             return True                      # 细边临时让位给预览：到点前保持动画，好让细边收回去
-        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.pos_s):
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.pos_s, self.poke, self.glass_k):
             if not s.rest:
                 return True
         if not self.expanded:
@@ -1152,7 +1157,7 @@ class Island(QtWidgets.QWidget):
                 self.veil.raise_()
 
         for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.neck_s,
-                  self.content_a, self.compact_a, self.poke, self.pos_s, self._page_dy):
+                  self.content_a, self.compact_a, self.poke, self.pos_s, self._page_dy, self.glass_k):
             s.step(dt)
         if abs(self.poke.x) > 0.01 or self.poke.target:
             if self._poke_sm.isNull():
@@ -1215,7 +1220,7 @@ class Island(QtWidgets.QWidget):
                 rem = 60.0 - (time.time() % 60.0) + 0.08
                 self._clock_t.start(max(200, int(rem * 1000)))
         elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest \
-                and self.pos_s.rest and not self.expanded:
+                and self.pos_s.rest and self.glass_k.rest and self.compact_a.rest and not self.expanded:
             # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
             self._set_frame_interval(16 if self.compact.busy() else 33)
         else:
@@ -1246,8 +1251,9 @@ class Island(QtWidgets.QWidget):
         squash = 0.0
         if self.mode == "anchored":
             pk = clamp(self.poke.x, -0.5, 1.2)
-            if abs(pk) > 0.002 and not self.expanded and not strip:
+            if abs(pk) > 0.002 and not strip:
                 # 可穿透时被鼠标"按住"：整颗水滴朝屏幕边压扁、略微变宽，松开后带回弹
+                # 展开时继续沿用到按压弹簧收敛，避免第一帧突然弹回造成衔接跳变
                 if self.edge in ("top", "bottom"):
                     h, w = h * (1 - 0.16 * pk), w * (1 + 0.05 * pk)
                 else:
@@ -1570,7 +1576,7 @@ class Island(QtWidgets.QWidget):
             p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
         # 收起态（贴桌面那一条）比展开面板更透：雾层、提亮、压暗统一按这个系数打折，
 # 不然一坨乳白压在桌面上比展开的面板还显眼。
-        self._glass_soft = 1.0 if self.expanded else 0.42
+        self._glass_soft = self.glass_k.x
         self._paint_glass(p, path)
         bb = self.body
         if theme.pal.get("liquid"):
@@ -1773,7 +1779,7 @@ class Island(QtWidgets.QWidget):
             p.strokePath(path, QtGui.QPen(QtGui.QBrush(rad), 1.0))
         # 6) 收起状态内容
         if self.compact_a.x > 0.01 and (not self.edge_strip or self.mode == "drag"):
-            pk = clamp(self.poke.x, -0.5, 1.2) if (self.mode == "anchored" and not self.expanded) else 0.0
+            pk = clamp(self.poke.x, -0.5, 1.2) if self.mode == "anchored" else 0.0
             _horiz = self.edge in ("top", "bottom")
             _cu = bb.center().x() if _horiz else bb.center().y()
             _half = max(1.0, (bb.width() if _horiz else bb.height()) / 2)
@@ -1832,6 +1838,12 @@ class Island(QtWidgets.QWidget):
         cursor = QtGui.QCursor.pos()
         inside = self._inside(cursor)
         now = time.monotonic()
+        # 指针进入 / 贴近灵动岛时立即切到 60Hz 轮询，不等下一次 30Hz 轮询周期，
+        # 保证 120ms 悬停判定与按压形变启动的节奏稳定，而不是忽快忽慢。
+        near = inside or self.body.adjusted(-28, -28, 28, 28).contains(
+            QtCore.QPointF(cursor - self._win_origin))
+        if near and self.poll.interval() != 16:
+            self.poll.setInterval(16)
         if not self.expanded and self.compact.mode() in ("stash_drop", "stash"):
             # 拖入张开 / 暂存小箱子：不触发悬停自动展开，也不抢消息、下载的悬停逻辑
             self._hover_since = self._out_since = None

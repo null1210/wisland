@@ -137,6 +137,7 @@ class RenderingTests(unittest.TestCase):
         window = SimpleNamespace(
             mode="anchored", drips=[], _bd_prev=None, _page_dy=rest, _strip_until=0.0,
             sw=rest, sh=rest, content_a=rest, compact_a=rest, neck_s=rest, pos_s=rest,
+            poke=rest, glass_k=rest,
             expanded=False, _fs_hidden=False, edge_strip=False,
             compact=SimpleNamespace(busy=lambda: False),
         )
@@ -144,6 +145,15 @@ class RenderingTests(unittest.TestCase):
             self.assertFalse(Island._needs_frames(window))
             window.compact = SimpleNamespace(busy=lambda: True)
             self.assertTrue(Island._needs_frames(window))
+            # 收起态按压形变 / 玻璃雾度过渡必须持续出帧，不能停在半路
+            window.compact = SimpleNamespace(busy=lambda: False)
+            moving = SimpleNamespace(rest=False)
+            window.poke = moving
+            self.assertTrue(Island._needs_frames(window))
+            window.poke = rest
+            window.glass_k = moving
+            self.assertTrue(Island._needs_frames(window))
+            window.glass_k = rest
             # 展开且所有弹簧静止时，收起态预览不应拖住整个展开面板的帧循环
             window.expanded = True
             self.assertFalse(Island._needs_frames(window))
