@@ -1420,7 +1420,9 @@ class Island(QtWidgets.QWidget):
         speed = math.hypot(vx, vy)
         playing_wave = (self.mode == "anchored" and not strip and not self.expanded and self.compact.mode() == "media"
                         and self.compact.playing())
-        poking = self.mode == "anchored" and not strip and abs(self.poke.x) > 0.01
+        poking = self.mode == "anchored" and not strip and not self.expanded and abs(self.poke.x) > 0.01
+        # 展开过程中按压形变由 w/h 的轻微挤压释放来延续；不再用几百段折线做整体凹陷。
+        # 大面板上对折线路径做填充/裁剪/发光会让单帧绘制飙到 20ms+，展开动画掉到 30fps。
         if speed > 30 or playing_wave or poking:
             pts = body_points(lbody, radii, 4.0)
             wave = None
@@ -1749,6 +1751,8 @@ class Island(QtWidgets.QWidget):
         def _scale_at(u: float) -> float:          # u: 0 = 折射带内沿，1 = 贴边
             return 1.0 + 0.46 * (u ** 2.0)         # 到最外圈放大 46%：边缘把背景狠狠压一下
 
+        # 只画每一层真正露出来的那一圈（外环减去更内一层的剪裁区，奇偶填充规则留洞），
+        # 而不是 12 层各铺满整块面板：观感完全一致，像素工作量从 12 块面板降到 1 块。
         for i in range(n - 1, -1, -1):
             t = (i + 0.5) / n                        # 0 = 最内圈，1 = 最外圈
             u = t
@@ -1756,11 +1760,19 @@ class Island(QtWidgets.QWidget):
             sw, sh = base_w * s, base_h * s
             target = QtCore.QRectF(cx - sw / 2, cy - sh / 2, sw, sh)
             inset = depth * (1.0 - t)                # 这一层能盖到的范围：离边多远以内
-            clip = QtGui.QPainterPath()
             r = bb.adjusted(inset, inset, -inset, -inset)
             if r.width() <= 1.5 or r.height() <= 1.5:
                 continue
+            clip = QtGui.QPainterPath()
             clip.addPath(body_path(r, tuple(max(0.0, v - inset) for v in radii)))
+            if i > 0:
+                # 再内一层的剪裁区；孔洞比它再内缩 0.75px，让当前这圈多铺一点垫在下一层的
+                # 抗锯齿边缘下面，两道相邻折射层之间不会露出缝隙
+                nxt = depth * (1.0 - ((i - 1) + 0.5) / n) + 0.75
+                rn = bb.adjusted(nxt, nxt, -nxt, -nxt)
+                if rn.width() > 1.5 and rn.height() > 1.5:
+                    clip.setFillRule(Qt.FillRule.OddEvenFill)
+                    clip.addPath(body_path(rn, tuple(max(0.0, v - nxt) for v in radii)))
             p.save()
             p.setClipPath(clip, QtCore.Qt.ClipOperation.IntersectClip)
             p.drawImage(target, src)
