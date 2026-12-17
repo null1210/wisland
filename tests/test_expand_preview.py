@@ -101,6 +101,42 @@ class PreviewAndDefaultPageTests(unittest.TestCase):
         island.expand()
         self.assertEqual(island._page_key, "msg")
 
+    def test_expand_spreads_along_the_docked_edge_before_growing_perpendicular(self):
+        """贴底/顶先左右铺开再长高，贴左/右先上下铺开再变宽；两侧都要有明显伸出过程。"""
+        dt = 1 / 60
+        for edge in ("bottom", "top", "left", "right"):
+            with self.subTest(edge=edge):
+                cfg.set("island.edge", edge, save=False)
+                island = self.make_island()
+                sw0, sh0 = island.sw.x, island.sh.x
+                island.expand("home")
+                w, h = island.expanded_size()
+                horiz = edge in ("top", "bottom")
+                along, perp = (island.sw, island.sh) if horiz else (island.sh, island.sw)
+                along0, perp0 = (sw0, sh0) if horiz else (sh0, sw0)
+                along_goal, perp_goal = (w, h) if horiz else (h, w)
+                # 第一拍：沿边方向已经朝完整宽度/高度展开，垂直方向暂时保持收起尺寸
+                self.assertAlmostEqual(along.target, along_goal, delta=1.0)
+                self.assertAlmostEqual(perp.target, perp0, delta=1.0)
+                self.assertIsNotNone(island._expand_perp)
+                # 跑 5 帧（约 83ms）：两侧已明显伸出，但垂直方向还没开始长
+                for _ in range(5):
+                    along.step(dt)
+                    perp.step(dt)
+                    island._advance_expand_motion()
+                self.assertGreater(abs(along.x - along0), 30.0)
+                self.assertLess(abs(perp.x - perp0), 1.0)
+                self.assertAlmostEqual(perp.target, perp0, delta=1.0)
+                # 继续跑到沿边方向跨过阈值：垂直方向启动，两段弹簧交叠完成
+                for _ in range(240):
+                    along.step(dt)
+                    perp.step(dt)
+                    island._advance_expand_motion()
+                self.assertIsNone(island._expand_perp)
+                self.assertAlmostEqual(perp.target, perp_goal, delta=1.0)
+                self.assertAlmostEqual(along.x, along_goal, delta=2.0)
+                self.assertAlmostEqual(perp.x, perp_goal, delta=2.0)
+
     # ---------- 新消息预览 ----------
     def test_new_message_preview_has_its_own_compact_mode(self):
         view = CompactView()

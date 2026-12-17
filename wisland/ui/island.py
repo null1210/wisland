@@ -305,6 +305,7 @@ class Island(QtWidgets.QWidget):
         self._poke_pt = QtCore.QPointF()
         self._poke_sm = QtCore.QPointF()          # 平滑后的按压位置（凹陷跟着鼠标滑动）
         self._floor_on: dict = {}
+        self._expand_perp: dict | None = None      # 展开第一阶段尚未启动的垂直轴参数
         self._bd_shown = None
         self._bd_prev = None
         self._bd_fade_t0 = 0.0
@@ -453,6 +454,7 @@ class Island(QtWidgets.QWidget):
             if self.expanded:                   # 左右吸附与上下吸附的展开尺寸不同，重量一次
                 w, h = self.expanded_size()
                 k, r = self._expand_motion()
+                self._expand_perp = None
                 self.sw.to(w, k, r)
                 self.sh.to(h, k, r)
             cfg.set("island.edge", self.edge)
@@ -635,6 +637,44 @@ class Island(QtWidgets.QWidget):
         k, r = self._expand_motion()
         return k * 1.5, max(0.3, min(1.3, r * 0.95))
 
+    def _begin_expand_motion(self, w: float, h: float, k: float, r: float):
+        """展开分两拍：先沿吸附边方向铺开，再让垂直方向跟上。
+
+        吸附在底边时先左右铺满（带一点回弹），再向上长高；吸附在左右边时先上下铺开，
+        再向屏幕内展开。两段弹簧在 40% 左右就交叠，所以不是生硬的两段式，但左右（或
+        上下）两端的伸出过程清晰可见，不会被垂直方向一口气盖过去。
+        """
+        horiz = self.edge in ("top", "bottom")
+        along, perp = (self.sw, self.sh) if horiz else (self.sh, self.sw)
+        along_goal, perp_goal = (w, h) if horiz else (h, w)
+        along_start = along.x
+        ka = max(40.0, k * 0.86)
+        ra = max(0.55, min(1.2, r * 0.94))
+        kp = max(40.0, k * 0.82)
+        rp = max(0.55, min(1.2, r * 1.06))
+        along.to(along_goal, ka, ra)
+        self._expand_perp = None
+        if abs(along_goal - along_start) < 2.0:
+            perp.to(perp_goal, kp, rp)
+            return
+        self._expand_perp = {
+            "along": along, "perp": perp,
+            "from": along_start, "to": along_goal,
+            "goal": perp_goal, "k": kp, "r": rp,
+            "t0": time.monotonic(),
+        }
+
+    def _advance_expand_motion(self):
+        """沿边方向展开到 ~42% 时启动垂直轴；超时兜底避免弹簧被外部改动后卡住。"""
+        p = self._expand_perp
+        if p is None:
+            return
+        denom = p["to"] - p["from"]
+        progress = 1.0 if abs(denom) < 1.0 else (p["along"].x - p["from"]) / denom
+        if progress >= 0.42 or time.monotonic() - p["t0"] >= 0.24:
+            self._expand_perp = None
+            p["perp"].to(p["goal"], p["k"], p["r"])
+
     def expand(self, page: str | None = None):
         if self.mode != "anchored" or self._fs_hidden:
             return
@@ -660,14 +700,15 @@ class Island(QtWidgets.QWidget):
             self.poke.to(0.0, 320, 1.0)
             w, h = self.target_size()
             k, r = self._expand_motion()
-            cw, _ch = self.compact.size_hint()
-            frac = clamp((self.sw.x - cw) / max(1.0, w - cw), 0.0, 1.0)
+            cw, ch = self.compact.size_hint()
+            horiz = self.edge in ("top", "bottom")
+            along_x, along_from, along_to = (self.sw.x, cw, w) if horiz else (self.sh.x, ch, h)
+            frac = clamp((along_x - along_from) / max(1.0, along_to - along_from), 0.0, 1.0)
             if frac > 0.06:
                 # 收起还没走完又移回来：剩余行程用更快的弹簧，否则只有一小段位移，看起来像"没有展开动画"
                 k = min(1400.0, k * (1.0 + 1.6 * frac))
                 r = min(1.1, r + 0.1 * frac)
-            self.sw.to(w, k, r)
-            self.sh.to(h, k, r)
+            self._begin_expand_motion(w, h, k, r)
             self.content_a.snap(0)
             tw, th = self.target_size()
             self.content.setGeometry(self._content_rect(tw, th))   # 先隐藏，形状长大后再显示
@@ -681,6 +722,7 @@ class Island(QtWidgets.QWidget):
         if not self.expanded or (self.pinned() and not force):     # 图钉：保持展开（拖出暂存时 force 例外）
             return
         self.expanded = False
+        self._expand_perp = None
         self.glass_k.to(0.42, 420, 1.0)
         self._msg_visual_t.stop()
         self._dl_visual_t.stop()
@@ -750,6 +792,7 @@ class Island(QtWidgets.QWidget):
                 self._size_t.start()
             else:
                 w, h = self.target_size()
+                self._expand_perp = None
                 self.sw.to(w, 900, 0.92)        # 面板尺寸跟着切页走：短促、干脆
                 self.sh.to(h, 900, 0.92)
         self._kick()
@@ -759,6 +802,7 @@ class Island(QtWidgets.QWidget):
         if not self.expanded:
             return
         w, h = self.target_size()
+        self._expand_perp = None
         self.sw.to(w, 900, 0.92)
         self.sh.to(h, 900, 0.92)
         self._kick()
@@ -797,6 +841,15 @@ class Island(QtWidgets.QWidget):
         """页面内容高度变化时由页面调用。"""
         if self.expanded:
             w, h = self.target_size()
+            if self._expand_perp is not None:
+                # 展开第一阶段还没启动垂直轴：只更新目标高度，别抢跑把纵向动画截断
+                if self._expand_perp["perp"] is self.sh:
+                    self._expand_perp["goal"] = h
+                elif self._expand_perp["along"] is self.sh:
+                    self._expand_perp["to"] = h
+                    self.sh.to(h, self.sh.k, self.sh.c / (2 * math.sqrt(max(1.0, self.sh.k))))
+                self._kick()
+                return
             self.sh.to(h, 900, 0.92)        # 和切页同一套参数：内容变高时不要另起一段慢悠悠的动画
             self._kick()
 
@@ -1004,6 +1057,7 @@ class Island(QtWidgets.QWidget):
         c = self.body.center() + QtCore.QPointF(self._win_origin)
         if self.expanded:
             self.expanded = False
+            self._expand_perp = None
             self.content_a.snap(0)
             self._set_content_opacity(0)
             self.content.hide()
@@ -1108,6 +1162,8 @@ class Island(QtWidgets.QWidget):
             return True                      # 切页回弹还没停
         if self._strip_until > time.monotonic():
             return True                      # 细边临时让位给预览：到点前保持动画，好让细边收回去
+        if getattr(self, "_expand_perp", None) is not None:
+            return True                      # 展开第一阶段还在等垂直轴启动
         for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.pos_s, self.poke, self.glass_k):
             if not s.rest:
                 return True
@@ -1133,6 +1189,7 @@ class Island(QtWidgets.QWidget):
                 self.fx.to(cp.x())
                 self.fy.to(cp.y())
         if not self.expanded:
+            self._expand_perp = None
             self.compact.vertical = self.mode == "anchored" and self.edge in ("left", "right")
             cw, ch = self.target_size()
             if abs(self.sw.target - cw) > 0.5 or abs(self.sh.target - ch) > 0.5:
@@ -1159,6 +1216,7 @@ class Island(QtWidgets.QWidget):
         for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.neck_s,
                   self.content_a, self.compact_a, self.poke, self.pos_s, self._page_dy, self.glass_k):
             s.step(dt)
+        self._advance_expand_motion()
         if abs(self.poke.x) > 0.01 or self.poke.target:
             if self._poke_sm.isNull():
                 self._poke_sm = QtCore.QPointF(self._poke_pt)

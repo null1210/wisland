@@ -68,15 +68,14 @@ import faulthandler
 import threading
 
 _crash = open(os.path.join(ROOT, "data", "crash.log"), "a", encoding="utf-8", buffering=1)
-# 漏洞（gh-140815）：Qt / COM 内部会抛一些可恢复的 Windows 异常（0x8001010d 等），
-# faulthandler 抓到后会转储所有线程栈；若这时别的线程正在 GC 或销毁 code/frame 对象，
-# 会在 PyCode_Addr2Line 里访问已释放对象，把进程直接带走（WER 崩溃偏移 0xc20c 即此函数）。
-# 该问题在 3.14.1 修复；在 3.14.0 上即使外部通过 PYTHONFAULTHANDLER / 开发模式打开了，
-# 这里也强制关闭，只保留 Python 级异常日志。
-if sys.version_info[:3] == (3, 14, 0) and os.environ.get("WISLAND_FAULTHANDLER") != "1":
-    faulthandler.disable()
-else:
+# 崩溃取证默认不开启：Python 3.14.11 已修复 gh-140815，但 Qt / COM 内部的可恢复异常
+# （0x8001010d 等）仍会被 faulthandler 当成致命错误，每次转储全部线程栈并刷盘，
+# 既让 crash.log 暴涨，也会在悬停动画等交互中造成短暂卡顿。需要抓 native 崩溃栈时
+# 设置环境变量 WISLAND_FAULTHANDLER=1 再启动。
+if os.environ.get("WISLAND_FAULTHANDLER") == "1":
     faulthandler.enable(file=_crash, all_threads=True)
+else:
+    faulthandler.disable()
 
 
 def _note(tag, text=""):
@@ -105,6 +104,15 @@ sys.excepthook = _uncaught
 threading.excepthook = _thread_uncaught
 atexit.register(lambda: _note("EXIT", "normal"))
 _note("START", "pid=%d" % os.getpid())
+
+# CPython 3.14.0 ~ 3.14.4 的增量式循环 GC 有已知缺陷（3.14.5 起已回退为分代 GC），
+# 偶发在 GC 扫描阶段访问损坏的对象链，表现为 pythonw.exe 0xc0000005（python314.dll GC 偏移）
+# 无 traceback 直接闪退。若用户本机仍是这几个补丁版本，先关掉自动循环 GC 兜底并留下提示；
+# 正确做法是升级到 Python 3.14.5+（当前开发环境为 3.14.11）。
+if (3, 14, 0) <= sys.version_info[:3] < (3, 14, 5):
+    import gc
+    gc.set_threshold(0)
+    _note("GC-SAFEGUARD", "Python %s: automatic cyclic GC disabled; upgrade to 3.14.5+" % sys.version.split()[0])
 
 _log = open(os.path.join(ROOT, "data", "wisland.log"), "a", encoding="utf-8", buffering=1)
 sys.stdout = _Tee(sys.stdout, _log)
