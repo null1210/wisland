@@ -4,6 +4,8 @@
 
 > **二改声明**：本项目是基于 [AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)（MIT License）修改的版本，原项目作者为 [AsamiAkito](https://github.com/AsamiAkito) 及 wisland contributors。当前仓库为 [null1210/wisland](https://github.com/null1210/wisland)，二改内容与完整声明见 [NOTICE.md](NOTICE.md) 和文末「来源与致谢」。
 
+> **Rust 原生版**：仓库内的 [`wisland-rs/`](wisland-rs/README.md) 是用 Rust（wgpu + winit）重写的 Windows 原生核心版，可独立编译运行（桌面快捷方式 `Wisland-Rust`）；微信 / 邮箱 / 翻译 / 音乐字幕等功能完整版仍为当前 Python 实现。
+
 <p align="center"><img src="docs/home.png" width="720"></p>
 
 ## Windows 安装与卸载

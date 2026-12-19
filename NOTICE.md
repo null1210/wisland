@@ -15,6 +15,7 @@
 - 仓库地址：<https://github.com/null1210/wisland>
 - 维护者：null1210
 - 修改说明：基于原项目进行的二改，包含液态玻璃主题、多邮箱提醒、微信消息预览（含免打扰过滤）、文件传输暂存、浏览器 / 网盘下载进度联动、免费翻译、移除股票与用量页面，以及稳定性和交互修复等。
+- Rust 原生重写版：仓库内 `wisland-rs/` 是基于同一设计、用 Rust（wgpu + winit + Win32 分层窗口）重写的 Windows 原生核心版，同样沿用 MIT License，详见 [wisland-rs/README.md](wisland-rs/README.md)。
 
 ## 第三方组件与数据致谢
 

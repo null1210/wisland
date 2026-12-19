@@ -11,6 +11,10 @@ data/
 # 调试脚本与截图（含屏幕内容）
 scratch/
 
+# Rust 版构建产物与本地数据
+wisland-rs/target/
+wisland-rs/data/
+
 # 译声原项目、模型、字典（体积大，本地使用）
 translator/
 models/

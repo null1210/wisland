@@ -1,0 +1,425 @@
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HALFTONE, HGDIOBJ, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
+};
+
+// ───────────────────────── 光标 ─────────────────────────
+
+pub fn cursor_pos() -> (i32, i32) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+// ───────────────────────── 窗口辅助 ─────────────────────────
+
+pub fn raw_hwnd(hwnd: isize) -> HWND {
+    HWND(hwnd as *mut c_void)
+}
+
+/// 切换鼠标穿透（命中测试在灵动岛本体之外时穿透给桌面）。
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let next = if on { ex | flag } else { ex & !flag };
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+// ───────────────────────── 分层窗口逐像素合成 ─────────────────────────
+
+struct LayerCache {
+    w: i32,
+    h: i32,
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut c_void,
+}
+
+thread_local! {
+    static LAYER_CACHE: std::cell::RefCell<Option<LayerCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 给窗口加上 WS_EX_LAYERED（之后由 UpdateLayeredWindow 负责呈现与透明）。
+pub fn enable_layered(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_LAYERED.0 as isize;
+        if ex & flag == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | flag);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+static LAYER_LOG_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// 用预乘 alpha 的 BGRA 像素更新分层窗口内容。
+pub fn present_layered(hwnd: HWND, w: u32, h: u32, bgra_premul: &[u8]) {
+    let (wi, hi) = (w as i32, h as i32);
+    if wi <= 0 || hi <= 0 || bgra_premul.len() < (w * h * 4) as usize {
+        return;
+    }
+    LAYER_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let recreate = match guard.as_ref() {
+            Some(c) => c.w != wi || c.h != hi,
+            None => true,
+        };
+        if recreate {
+            if let Some(old) = guard.take() {
+                unsafe {
+                    let _ = SelectObject(old.hdc, HGDIOBJ(old.hbitmap.0));
+                    let _ = DeleteObject(HGDIOBJ(old.hbitmap.0));
+                    let _ = DeleteDC(old.hdc);
+                }
+            }
+            unsafe {
+                let screen_dc = GetDC(None);
+                let hdc = CreateCompatibleDC(Some(screen_dc));
+                ReleaseDC(None, screen_dc);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: wi,
+                        biHeight: -hi, // top-down
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: 0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let hbitmap = match CreateDIBSection(
+                    Some(hdc),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let _ = DeleteDC(hdc);
+                        return;
+                    }
+                };
+                let _ = SelectObject(hdc, HGDIOBJ(hbitmap.0));
+                *guard = Some(LayerCache { w: wi, h: hi, hdc, hbitmap, bits });
+            }
+        }
+        let Some(c) = guard.as_ref() else { return };
+        unsafe {
+            let len = (w * h * 4) as usize;
+            std::ptr::copy_nonoverlapping(bgra_premul.as_ptr(), c.bits as *mut u8, len);
+            let size = SIZE { cx: wi, cy: hi };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let screen_dc = GetDC(None);
+            let r = UpdateLayeredWindow(
+                hwnd,
+                Some(screen_dc),
+                None,
+                Some(&size),
+                Some(c.hdc),
+                Some(&src_pt),
+                windows::Win32::Foundation::COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ReleaseDC(None, screen_dc);
+            if let Err(e) = r {
+                if !LAYER_LOG_ONCE.swap(true, Ordering::Relaxed) {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("[layered] UpdateLayeredWindow 失败: {e:?} os={err:?} hwnd={:x}", hwnd.0 as usize);
+                }
+            }
+        }
+    });
+}
+
+/// 置顶看门狗：防止被其它置顶/全屏窗口挤到下面（不抢焦点）。
+pub fn keep_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT::default();
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r).ok()?;
+    }
+    Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
+
+// ───────────────────────── 背景捕获 ─────────────────────────
+
+pub struct CaptureRegion {
+    pub x: AtomicI32,
+    pub y: AtomicI32,
+    pub w: AtomicI32,
+    pub h: AtomicI32,
+}
+
+impl CaptureRegion {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            x: AtomicI32::new(x),
+            y: AtomicI32::new(y),
+            w: AtomicI32::new(w),
+            h: AtomicI32::new(h),
+        }
+    }
+    pub fn set(&self, x: i32, y: i32, w: i32, h: i32) {
+        self.x.store(x, Ordering::Relaxed);
+        self.y.store(y, Ordering::Relaxed);
+        self.w.store(w, Ordering::Relaxed);
+        self.h.store(h, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+pub struct BackdropFrame {
+    pub seq: u64,
+    pub w: usize,
+    pub h: usize,
+    /// RGBA8（sRGB），半分辨率
+    pub pixels: Vec<u8>,
+    /// 平均亮度 0..1，用于白字压暗
+    pub lum: f32,
+}
+
+pub struct BackdropCapture {
+    pub latest: Arc<Mutex<Option<BackdropFrame>>>,
+    pub region: Arc<CaptureRegion>,
+    interval_ms: Arc<AtomicU64>,
+    wake: Arc<AtomicBool>,
+}
+
+impl BackdropCapture {
+    pub fn start(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let latest: Arc<Mutex<Option<BackdropFrame>>> = Arc::new(Mutex::new(None));
+        let region = Arc::new(CaptureRegion::new(x, y, w, h));
+        let paused = Arc::new(AtomicBool::new(false));
+        let interval_ms = Arc::new(AtomicU64::new(700));
+        let wake = Arc::new(AtomicBool::new(false));
+        let latest2 = latest.clone();
+        let region2 = region.clone();
+        let paused2 = paused.clone();
+        let interval2 = interval_ms.clone();
+        let wake2 = wake.clone();
+        let hwnd_val = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut seq = 0u64;
+            while !paused2.load(Ordering::Relaxed) {
+                let rx = region2.x.load(Ordering::Relaxed);
+                let ry = region2.y.load(Ordering::Relaxed);
+                let rw = region2.w.load(Ordering::Relaxed);
+                let rh = region2.h.load(Ordering::Relaxed);
+                if rw > 8 && rh > 8 {
+                    if let Some(frame) = capture_region(hwnd_val as *mut c_void, rx, ry, rw, rh, seq) {
+                        seq += 1;
+                        if let Ok(mut g) = latest2.lock() {
+                            *g = Some(frame);
+                        }
+                    }
+                }
+                // 分片等待：主线程需要提速（展开动画/拖拽）时能立刻响应
+                let mut waited = 0u64;
+                loop {
+                    let target = interval2.load(Ordering::Relaxed);
+                    if waited >= target {
+                        break;
+                    }
+                    let step = 35.min(target - waited);
+                    std::thread::sleep(Duration::from_millis(step));
+                    waited += step;
+                    if wake2.swap(false, Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            latest,
+            region,
+            interval_ms,
+            wake,
+        }
+    }
+
+    /// 调整背景采样间隔（毫秒）；提速时立即唤醒采集线程。
+    pub fn set_interval(&self, ms: u64) {
+        let prev = self.interval_ms.swap(ms.max(60), Ordering::Relaxed);
+        if ms < prev {
+            self.wake.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn capture_region(hwnd_raw: *mut c_void, x: i32, y: i32, w: i32, h: i32, seq: u64) -> Option<BackdropFrame> {
+    let sw = 450usize;
+    let sh = 340usize;
+    unsafe {
+        let hwnd = HWND(hwnd_raw);
+        // 仅在截取这一瞬间排除自己，截完立刻恢复（窗口本身仍可被其它截图/录屏看到）
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        std::thread::sleep(Duration::from_millis(12));
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: sw as i32,
+            biHeight: -(sh as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = match CreateDIBSection(Some(mem_dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                return None;
+            }
+        };
+        let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        // 不用 CAPTUREBLT：避免把分层窗体自身/闪烁捕获进来
+        let ok = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            sw as i32,
+            sh as i32,
+            Some(screen_dc),
+            x,
+            y,
+            w,
+            h,
+            SRCCOPY,
+        );
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        let mut rgba = vec![0u8; sw * sh * 4];
+        if ok.as_bool() && !bits.is_null() {
+            let raw = std::slice::from_raw_parts(bits as *const u8, sw * sh * 4);
+            let mut sum = 0f32;
+            for i in 0..(sw * sh) {
+                let b = raw[i * 4] as f32 / 255.0;
+                let g = raw[i * 4 + 1] as f32 / 255.0;
+                let r = raw[i * 4 + 2] as f32 / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                rgba[i * 4] = raw[i * 4 + 2];
+                rgba[i * 4 + 1] = raw[i * 4 + 1];
+                rgba[i * 4 + 2] = raw[i * 4];
+                rgba[i * 4 + 3] = 255;
+            }
+            let lum = sum / (sw * sh) as f32;
+                        SelectObject(mem_dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            // 两次 3x3 均值模糊（可分离实现，比逐邻域快）
+            box_blur_3x3(&mut rgba, sw, sh);
+            box_blur_3x3(&mut rgba, sw, sh);
+            return Some(BackdropFrame {
+                seq,
+                w: sw,
+                h: sh,
+                pixels: rgba,
+                lum,
+            });
+        }
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+    }
+    None
+}
+
+fn box_blur_3x3(px: &mut [u8], w: usize, h: usize) {
+    let src = px.to_vec();
+    let idx = |x: usize, y: usize| (y * w + x) * 4;
+    for y in 0..h {
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    let p = idx(xx, yy);
+                    r += src[p] as u32;
+                    g += src[p + 1] as u32;
+                    b += src[p + 2] as u32;
+                }
+            }
+            let n = ((x1 - x0 + 1) * (y1 - y0 + 1)) as u32;
+            let o = idx(x, y);
+            px[o] = (r / n) as u8;
+            px[o + 1] = (g / n) as u8;
+            px[o + 2] = (b / n) as u8;
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn _unused(_: PCWSTR) {}

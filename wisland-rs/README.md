@@ -1,0 +1,60 @@
+# Wisland · Rust 原生版（Windows）
+
+> **二改声明**：本项目是基于 [AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)（MIT License）二改的 [null1210/wisland](https://github.com/null1210/wisland) 的 **Rust 原生重写版**。原项目版权归 AsamiAkito 及 wisland contributors 所有，完整声明见仓库根目录 [NOTICE.md](../NOTICE.md) 与 [LICENSE](../LICENSE)。
+
+`wisland-rs/` 用 **Rust + wgpu + winit** 重写核心灵动岛，直接调用 Win32 分层窗口呈现 GPU 自绘的液态玻璃，不再依赖 Python / PySide6 / Qt。
+
+## 当前版本已实现
+
+- **液态玻璃折叠胶囊**：wgpu 离屏渲染（折射、色散、顶缘高光、实时桌面背景采样）+ `UpdateLayeredWindow` 逐像素透明合成
+- **60fps 悬停展开 / 收起**：两段式弹簧动画（先左右铺宽、再纵向长高），移开 0.3 秒后收起；支持「常驻展开」模式
+- **下载进度**：监控 Chromium 系浏览器下载记录与常见网盘/下载器临时文件；收起态显示下载进度小胶囊，展开后有下载任务页
+- **文件 / 文本暂存**：
+  - 拖入收起态胶囊：纵向开箱动画 → 松手后收起为「暂存箱」小箱子，直接列出最近暂存条目
+  - 小箱子和暂存页条目都支持 **按住拖出**（OLE `DoDragDrop`，文件走 `CF_HDROP`、文本走 `CF_UNICODETEXT`），拖出成功后自动收起；点击可打开文件或复制文本
+  - 暂存记录保存在 `data/stash.json`，重启后恢复
+- **系统托盘与设置**：托盘显示/收起、退出；设置页可切换常驻展开、开关液态玻璃折射、打开数据目录
+- **单实例数据继承**：首次运行可从上一级 Python 版的 `config.json` 继承位置与展开方式，并复制 `data/stash.json`
+
+> 微信 / QQ / 邮箱消息、免费翻译、音乐歌词、实时字幕、天气、音量亮度控制等仍由仓库根目录的 Python 完整版提供，后续再逐步迁移到 Rust 版。
+
+## 环境要求
+
+- Windows 10 / 11 x64
+- Rust stable（MSVC 工具链，需安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」）
+- 首次构建需要联网拉取 crates（网络受限时可配置代理）
+
+## 构建与运行
+
+```powershell
+cd wisland-rs
+cargo build --release
+.\target\release\wisland-rs.exe
+```
+
+也可以直接双击本目录的 **`build.bat`** 重新编译，或双击 **`wisland-rs.vbs`** 无黑框启动（桌面另有 `Wisland-Rust` 快捷方式）。
+
+## 数据目录与环境变量
+
+- 默认数据目录：`wisland-rs/data/`（`config.json`、`stash.json`）
+- `WISLAND_RS_DATA`：自定义数据目录
+- `WISLAND_RS_DEMO=1`：演示模式（模拟两个下载任务，便于查看下载胶囊与下载页）
+- `WISLAND_RS_PERF=1`：在 stderr 输出渲染/呈现耗时日志
+
+默认数据目录首次启动时的继承逻辑：若数据目录位于 `wisland-rs/data`，会读取上一级 Python 版根目录的 `config.json`（`island.pos`、`expand_mode`）并复制 `data/stash.json`，不修改原 Python 版数据。
+
+## 操作
+
+- 鼠标移到收起胶囊上自动展开，移开自动收起；首页可切换「常驻展开」
+- 把文件拖到收起胶囊上：胶囊像箱子一样纵向打开，松手后显示暂存小箱子（最近 2 条）
+- 在小箱子或暂存页中按住条目向外拖：拖到桌面 / 资源管理器 / 支持文本拖放的窗口即可拖出，成功后自动收起
+- 点击暂存条目：文件在资源管理器中定位，文本复制到剪贴板
+- 托盘图标左键切换展开/收起，右键菜单可退出
+
+## 技术栈
+
+`winit 0.30` · `wgpu 30` · `glyphon 0.12` · `windows 0.62` · `tray-icon 0.28` · `rusqlite 0.32`（bundled）· `serde` / `serde_json`
+
+## 许可证
+
+MIT License，详见根目录 [LICENSE](../LICENSE)。

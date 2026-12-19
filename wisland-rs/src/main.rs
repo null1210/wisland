@@ -1,0 +1,722 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod anim;
+mod drag;
+mod gfx;
+mod model;
+mod platform;
+mod ui;
+
+use gfx::{Renderer, Scene};
+use model::{Config, DownloadMonitor, Downloads, Stash};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use ui::{Action, Ui, WIN_H, WIN_W};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{Window, WindowId, WindowLevel};
+use windows::Win32::Foundation::HWND;
+
+struct State {
+    _window: Arc<Window>,
+    hwnd: HWND,
+    renderer: Renderer,
+    ui: Ui,
+    stash: Stash,
+    config: Config,
+    data_dir: PathBuf,
+    downloads_shared: Arc<Mutex<Downloads>>,
+    _monitor: DownloadMonitor,
+    downloads: Vec<model::DownloadItem>,
+    capture: platform::BackdropCapture,
+    capture_interval_ms: u64,
+    pending_backdrop: Option<platform::BackdropFrame>,
+    backdrop_seq: u64,
+    lum: f32,
+    cursor_local: Option<(f32, f32)>,
+    last_cursor_local: Option<(f32, f32)>,
+    scale: f32,
+    last_tick: Instant,
+    last_topmost: Instant,
+    click_through: bool,
+    wants_redraw: bool,
+    window_pos: (i32, i32),
+    window_size: (i32, i32),
+    clock_key: String,
+    dl_sig: String,
+    stash_sig: String,
+    drag_paths_count: usize,
+    mouse_down: bool,
+    stash_pending: Option<(u64, f32, f32)>,
+    _tray: Option<TrayIcon>,
+}
+
+struct App {
+    state: Option<State>,
+}
+
+impl App {
+    fn handle_action(&mut self, el: &ActiveEventLoop, act: Action) {
+        let Some(st) = &mut self.state else { return };
+        match act {
+            Action::Nav(page) => {
+                st.ui.set_page(page);
+                st.wants_redraw = true;
+            }
+            Action::TogglePin => {
+                st.ui.pinned = !st.ui.pinned;
+                st.config.pinned = st.ui.pinned;
+                st.config.save(&st.data_dir);
+                if st.ui.pinned && !st.ui.expanded_target {
+                    st.ui.begin_expand(Instant::now());
+                }
+                if !st.ui.pinned && st.ui.expanded_target {
+                    // 让光标离开判定接管；如果光标不在面板内会自然收起
+                }
+                st.wants_redraw = true;
+            }
+            Action::ToggleRefraction => {
+                st.ui.refraction = !st.ui.refraction;
+                st.config.refraction = st.ui.refraction;
+                st.config.save(&st.data_dir);
+                st.wants_redraw = true;
+            }
+            Action::Collapse => {
+                if st.ui.pinned {
+                    st.ui.pinned = false;
+                    st.config.pinned = false;
+                    st.config.save(&st.data_dir);
+                }
+                st.ui.begin_collapse();
+                st.wants_redraw = true;
+            }
+            Action::Quit => {
+                st.config.save(&st.data_dir);
+                st.stash.flush(model::now_unix());
+                el.exit();
+            }
+            Action::OpenDataDir => {
+                let _ = std::process::Command::new("explorer")
+                    .arg(&st.data_dir)
+                    .spawn();
+            }
+            Action::RemoveStash(id) => {
+                if st.stash.remove(id) {
+                    st.wants_redraw = true;
+                }
+            }
+            Action::ActivateStash(id) => {
+                activate_stash(st, id);
+            }
+        }
+    }
+
+    fn update(&mut self, el: &ActiveEventLoop) {
+        let Some(st) = &mut self.state else { return };
+        let now_inst = Instant::now();
+        let dt = (now_inst - st.last_tick).as_secs_f32().clamp(0.0, 0.05);
+        let now_unix = model::now_unix();
+        st.last_tick = now_inst;
+
+        // 窗口位置/尺寸同步（外部移动或 DPI 变化）
+        if let Some((x, y, w, h)) = platform::window_rect(st.hwnd) {
+            if (x, y) != st.window_pos || (w, h) != st.window_size {
+                if w > 8 && h > 8 {
+                    st.window_pos = (x, y);
+                    st.window_size = (w, h);
+                    st.scale = w as f32 / WIN_W;
+                    st.capture.region.set(x, y, w, h);
+                }
+            }
+        }
+
+        // 光标位置 → 窗口本地逻辑坐标
+        let (gx, gy) = platform::cursor_pos();
+        let lx = (gx - st.window_pos.0) as f32 / st.scale.max(0.25);
+        let ly = (gy - st.window_pos.1) as f32 / st.scale.max(0.25);
+        let cursor = Some((lx, ly));
+        st.cursor_local = cursor;
+
+        // 暂存项：按住并拖动超过阈值 → 发起 OLE 拖出
+        if let Some((id, sx, sy)) = st.stash_pending {
+            if !st.mouse_down {
+                st.stash_pending = None;
+            } else if ((lx - sx).powi(2) + (ly - sy).powi(2)).sqrt() > 9.0 {
+                st.stash_pending = None;
+                st.mouse_down = false;
+                if let Some(item) = st.stash.items.iter().find(|i| i.id == id).cloned() {
+                    let accepted = drag::start_stash_drag(&item);
+                    st.last_tick = Instant::now();
+                    if accepted && !st.ui.pinned {
+                        // 拖出成功后主动收起，回到简洁的胶囊态
+                        st.ui.dismiss_stash_box();
+                        st.ui.begin_collapse();
+                    }
+                    st.wants_redraw = true;
+                    return;
+                }
+            }
+        }
+
+        // 下载快照
+        if let Ok(guard) = st.downloads_shared.lock() {
+            let sig: String = guard
+                .items
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        d.name,
+                        d.received / 1024,
+                        d.total,
+                        d.active,
+                        (d.speed / 1024.0) as u64
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            if sig != st.dl_sig {
+                st.dl_sig = sig;
+                st.downloads = guard.items.clone();
+                st.wants_redraw = true;
+            }
+        }
+
+        // 暂存持久化 + 变更检测
+        st.stash.tick();
+        let stash_sig = st
+            .stash
+            .items
+            .iter()
+            .map(|i| format!("{}:{}:{}", i.id, i.kind, i.name))
+            .collect::<Vec<_>>()
+            .join("|");
+        if stash_sig != st.stash_sig {
+            st.stash_sig = stash_sig;
+            st.wants_redraw = true;
+        }
+
+        // 托盘事件
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            let id = ev.id.0.as_str();
+            if id == "quit" {
+                st.config.save(&st.data_dir);
+                st.stash.flush(now_unix);
+                el.exit();
+                return;
+            } else if id == "toggle" {
+                if st.ui.expanded_target {
+                    st.ui.pinned = false;
+                    st.config.pinned = false;
+                    st.config.save(&st.data_dir);
+                    st.ui.begin_collapse();
+                } else {
+                    st.ui.begin_expand(now_inst);
+                }
+                st.wants_redraw = true;
+            }
+        }
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                if st.ui.expanded_target {
+                    st.ui.pinned = false;
+                    st.config.pinned = false;
+                    st.config.save(&st.data_dir);
+                    st.ui.begin_collapse();
+                } else {
+                    st.ui.begin_expand(now_inst);
+                }
+                st.wants_redraw = true;
+            }
+        }
+
+        // UI 逻辑步进
+        let was_animating = st.ui.animating();
+        st.ui.tick(
+            dt,
+            now_inst,
+            cursor,
+            &st.downloads,
+            st.stash.items.len(),
+        );
+        if st.ui.animating() || was_animating {
+            st.wants_redraw = true;
+        }
+
+        // 点击穿透：光标在灵动岛交互区外时穿透给桌面
+        let interactive = match cursor {
+            Some((x, y)) => st.ui.interactive_rect().contains(x, y),
+            None => false,
+        };
+        let should_through = !interactive && !st.mouse_down;
+        if should_through != st.click_through {
+            platform::set_click_through(st.hwnd, should_through);
+            st.click_through = should_through;
+        }
+
+        // 置顶看门狗（约 1.5s 一次）
+        if now_inst.duration_since(st.last_topmost) >= Duration::from_millis(1500) {
+            st.last_topmost = now_inst;
+            platform::keep_topmost(st.hwnd);
+        }
+
+        // 背景采样节奏：展开动画/拖拽/光标靠近时提速，其余空闲降到低频
+        let near_island = match cursor {
+            Some((x, y)) => st.ui.interactive_rect().inflate(70.0).contains(x, y),
+            None => false,
+        };
+        let urgent = st.ui.animating() || st.ui.drag_hover || st.ui.box_open.active();
+        let cap_ms = if urgent {
+            110
+        } else if near_island || st.downloads.iter().any(|d| d.active) {
+            320
+        } else {
+            900
+        };
+        if st.capture_interval_ms != cap_ms {
+            st.capture_interval_ms = cap_ms;
+            st.capture.set_interval(cap_ms);
+        }
+
+        // 新的背景捕获帧
+        if let Ok(guard) = st.capture.latest.lock() {
+            if let Some(frame) = guard.as_ref() {
+                if frame.seq != st.backdrop_seq {
+                    st.backdrop_seq = frame.seq;
+                    st.lum = frame.lum;
+                    st.pending_backdrop = Some(frame.clone());
+                    st.wants_redraw = true;
+                }
+            }
+        }
+
+        // 时间分钟变化、光标移动、下载进度、暂存动画提示 → 重绘
+        let (hh, mm, _, _, _) = ui::local_time_parts();
+        let clock_key = format!("{:02}:{:02}", hh, mm);
+        if clock_key != st.clock_key {
+            st.clock_key = clock_key;
+            st.wants_redraw = true;
+        }
+        if cursor != st.last_cursor_local {
+            st.last_cursor_local = cursor;
+            st.wants_redraw = true;
+        }
+        if st.downloads.iter().any(|d| d.active) {
+            st.wants_redraw = true;
+        }
+        if st.ui.drag_hover || st.ui.box_open.active() {
+            st.wants_redraw = true;
+        }
+        if st
+            .ui
+            .stash_tease_until
+            .map(|t| t > now_inst)
+            .unwrap_or(false)
+        {
+            st.wants_redraw = true;
+        }
+
+        // 下一次唤醒间隔：动画 60fps，空闲 30Hz 轮询光标
+        let delay = if st.ui.animating() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(30)
+        };
+        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+
+        if st.wants_redraw {
+            st.wants_redraw = false;
+            st.render();
+        }
+    }
+
+    fn handle_mouse_press(&mut self, el: &ActiveEventLoop) {
+        let Some(st) = &mut self.state else { return };
+        let now = Instant::now();
+        // 刷新一次光标本地坐标
+        let (gx, gy) = platform::cursor_pos();
+        let lx = (gx - st.window_pos.0) as f32 / st.scale.max(0.25);
+        let ly = (gy - st.window_pos.1) as f32 / st.scale.max(0.25);
+        st.cursor_local = Some((lx, ly));
+        st.mouse_down = true;
+        if st.ui.expanded_target {
+            if let Some(act) = st.ui.hit_test(lx, ly) {
+                match act {
+                    Action::ActivateStash(id) => {
+                        // 先记录按下，移动超过阈值则拖出，松手未移动则点击打开 / 复制
+                        st.stash_pending = Some((id, lx, ly));
+                        st.wants_redraw = true;
+                    }
+                    other => self.handle_action(el, other),
+                }
+            }
+        } else if let Some(act) = st.ui.hit_test(lx, ly) {
+            // 收起态暂存小箱子中的条目：同样支持按住拖出 / 点击打开
+            if let Action::ActivateStash(id) = act {
+                st.stash_pending = Some((id, lx, ly));
+                st.wants_redraw = true;
+            }
+        } else if st.ui.body_rect().inflate(10.0).contains(lx, ly) {
+            st.ui.dismiss_stash_box();
+            st.ui.begin_expand(now);
+            st.wants_redraw = true;
+        }
+    }
+}
+
+fn activate_stash(st: &mut State, id: u64) {
+    if let Some(item) = st.stash.items.iter().find(|i| i.id == id).cloned() {
+        if item.kind == "file" {
+            let p = PathBuf::from(&item.path);
+            if p.exists() {
+                if item.is_dir {
+                    let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", p.display()))
+                        .spawn();
+                }
+            }
+        } else if !item.text.is_empty() {
+            copy_to_clipboard(&item.text);
+        }
+    }
+    st.stash_pending = None;
+    st.wants_redraw = true;
+}
+
+impl State {
+    fn render(&mut self) {
+        let t0 = Instant::now();
+        let now_unix = model::now_unix();
+        let scene: Scene = self.ui.build_scene(
+            now_unix,
+            &self.downloads,
+            &self.stash.items,
+            self.lum,
+            self.scale,
+        );
+        let bg = self.pending_backdrop.take();
+        let mut render_ms = 0.0f32;
+        let t1 = Instant::now();
+        match self.renderer.render(&scene, bg.as_ref()) {
+            Ok(out) => {
+                render_ms = t1.elapsed().as_secs_f32() * 1000.0;
+                platform::present_layered(self.hwnd, out.width, out.height, &out.pixels);
+            }
+            Err(e) => eprintln!("[render] {e}"),
+        }
+        if perf_enabled() {
+            static PERF_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let since = PERF_START.get_or_init(Instant::now).elapsed().as_millis();
+            eprintln!(
+                "[perf] ts={since}ms gpu_readback={:.2}ms present_total={:.2}ms anim={}",
+                render_ms,
+                t0.elapsed().as_secs_f32() * 1000.0,
+                self.ui.animating()
+            );
+        }
+    }
+}
+
+fn perf_enabled() -> bool {
+    static PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PERF.get_or_init(|| std::env::var_os("WISLAND_RS_PERF").is_some())
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        // 初始化 OLE（拖出与接收文件拖放都依赖 STA）
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let dir = model::data_dir();
+        let config = Config::load(&dir);
+        let stash = Stash::load(&dir);
+
+        // 屏幕尺寸（物理像素）
+        let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
+        let (sw, sh, scale) = match monitor {
+            Some(m) => {
+                let size = m.size();
+                let sc = m.scale_factor() as f32;
+                (size.width as i32, size.height as i32, sc)
+            }
+            None => (1920, 1080, 1.0),
+        };
+        let win_w = (WIN_W * scale).round() as i32;
+        let win_h = (WIN_H * scale).round() as i32;
+        let cx = (sw as f64 * config.pos.clamp(0.0, 1.0)) as i32;
+        let wx = cx - win_w / 2;
+        let wy = sh - win_h;
+
+        let attrs = Window::default_attributes()
+            .with_title("Wisland")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_skip_taskbar(true)
+            .with_inner_size(PhysicalSize::new(win_w.max(1) as u32, win_h.max(1) as u32))
+            .with_position(PhysicalPosition::new(wx, wy));
+
+        let window = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("[wisland] 创建窗口失败: {e}");
+                el.exit();
+                return;
+            }
+        };
+
+        // 取 HWND
+        let hwnd = {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match window.window_handle() {
+                Ok(h) => match h.as_raw() {
+                    RawWindowHandle::Win32(w) => platform::raw_hwnd(w.hwnd.get() as isize),
+                    _ => {
+                        eprintln!("[wisland] 非 Win32 窗口句柄");
+                        el.exit();
+                        return;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[wisland] 获取窗口句柄失败: {e}");
+                    el.exit();
+                    return;
+                }
+            }
+        };
+
+        platform::enable_layered(hwnd);
+        eprintln!(
+            "[wisland] hwnd={:x} pos=({wx},{wy}) size=({win_w},{win_h})",
+            hwnd.0 as usize
+        );
+
+        let renderer = match pollster::block_on(Renderer::new(window.clone(), el)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[wisland] 渲染器初始化失败: {e}");
+                el.exit();
+                return;
+            }
+        };
+
+        let downloads_shared = Arc::new(Mutex::new(Downloads::default()));
+        let monitor = DownloadMonitor::start(downloads_shared.clone());
+        let capture = platform::BackdropCapture::start(hwnd, wx, wy, win_w, win_h);
+
+        // 系统托盘
+        let tray = build_tray();
+
+        // 初始隐藏外部置顶干扰 & 应用点击穿透
+        platform::keep_topmost(hwnd);
+
+        let ui = Ui::new(config.pinned, config.refraction);
+        let (hh, mm, _, _, _) = ui::local_time_parts();
+
+        self.state = Some(State {
+            _window: window,
+            hwnd,
+            renderer,
+            ui,
+            stash,
+            config,
+            data_dir: dir,
+            downloads_shared,
+            _monitor: monitor,
+            downloads: Vec::new(),
+            capture,
+            capture_interval_ms: 700,
+            pending_backdrop: None,
+            backdrop_seq: 0,
+            lum: 0.25,
+            cursor_local: None,
+            last_cursor_local: None,
+            scale,
+            last_tick: Instant::now(),
+            last_topmost: Instant::now(),
+            click_through: false,
+            wants_redraw: true,
+            window_pos: (wx, wy),
+            window_size: (win_w, win_h),
+            clock_key: format!("{:02}:{:02}", hh, mm),
+            dl_sig: String::new(),
+            stash_sig: String::new(),
+            drag_paths_count: 0,
+            mouse_down: false,
+            stash_pending: None,
+            _tray: tray,
+        });
+
+        // 启动首帧
+        self.update(el);
+    }
+
+    fn window_event(
+        &mut self,
+        el: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(st) = &mut self.state else { return };
+        match event {
+            WindowEvent::CloseRequested => {
+                st.config.save(&st.data_dir);
+                st.stash.flush(model::now_unix());
+                el.exit();
+            }
+            WindowEvent::Resized(size) => {
+                st.renderer.resize(size.width, size.height);
+                st.scale = size.width as f32 / WIN_W;
+                st.capture
+                    .region
+                    .set(st.window_pos.0, st.window_pos.1, size.width as i32, size.height as i32);
+                st.wants_redraw = true;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                st.scale = scale_factor as f32;
+                st.wants_redraw = true;
+            }
+            WindowEvent::RedrawRequested => {
+                st.render();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                self.handle_mouse_press(el);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                st.mouse_down = false;
+                if let Some((id, _, _)) = st.stash_pending.take() {
+                    activate_stash(st, id);
+                }
+            }
+            WindowEvent::HoveredFile(_) => {
+                st.drag_paths_count += 1;
+                let n = st.drag_paths_count;
+                st.ui.on_files_hovered(n, Instant::now());
+                st.wants_redraw = true;
+            }
+            WindowEvent::HoveredFileCancelled => {
+                st.drag_paths_count = 0;
+                st.ui.on_files_left();
+                st.wants_redraw = true;
+            }
+            WindowEvent::DroppedFile(path) => {
+                let added = st.stash.add_paths([path]);
+                if added > 0 {
+                    st.ui.on_files_dropped();
+                    st.drag_paths_count = 0;
+                    st.wants_redraw = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.update(el);
+    }
+}
+
+fn build_tray() -> Option<TrayIcon> {
+    let toggle = MenuItem::with_id("toggle", "展开 / 收起 Wisland", true, None);
+    let quit = MenuItem::with_id("quit", "退出 Wisland", true, None);
+    let menu = Menu::with_items(&[&toggle, &quit]).ok()?;
+    let icon = make_tray_icon()?;
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Wisland · 液态玻璃灵动岛")
+        .with_icon(icon)
+        .build()
+        .ok()
+}
+
+fn make_tray_icon() -> Option<tray_icon::Icon> {
+    let n = 32usize;
+    let mut rgba = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let fx = (x as f32 + 0.5) / n as f32;
+            let fy = (y as f32 + 0.5) / n as f32;
+            // 圆角矩形 SDF
+            let px = (fx - 0.5) * 2.0;
+            let py = (fy - 0.5) * 2.0;
+            let half = 0.82f32;
+            let r = 0.42f32;
+            let qx = (px.abs() - half + r).max(0.0);
+            let qy = (py.abs() - half + r).max(0.0);
+            let sd = (qx * qx + qy * qy).sqrt() + (px.abs() - half + r).max(py.abs() - half + r).min(0.0) - r;
+            let a = (0.5 - sd * 10.0).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            // 蓝青渐变 + 顶部高光
+            let t = (fy * 0.75 + fx * 0.25).clamp(0.0, 1.0);
+            let rr = (118.0 * (1.0 - t) + 54.0 * t) as u8;
+            let gg = (218.0 * (1.0 - t) + 124.0 * t) as u8;
+            let bb = 255u8;
+            let i = (y * n + x) * 4;
+            rgba[i] = rr;
+            rgba[i + 1] = gg;
+            rgba[i + 2] = bb;
+            rgba[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, n as u32, n as u32).ok()
+}
+
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    if let Ok(mut child) = std::process::Command::new("cmd")
+        .args(["/C", "clip"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn main() {
+    let event_loop = match EventLoop::new() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[wisland] 创建事件循环失败: {e}");
+            return;
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App { state: None };
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("[wisland] 事件循环异常退出: {e}");
+    }
+}
