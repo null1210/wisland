@@ -3,6 +3,8 @@
 mod anim;
 mod drag;
 mod gfx;
+mod lyrics;
+mod media;
 mod model;
 mod platform;
 mod ui;
@@ -54,6 +56,12 @@ struct State {
     drag_paths_count: usize,
     mouse_down: bool,
     stash_pending: Option<(u64, f32, f32)>,
+    media: media::MediaHandle,
+    lyrics_service: lyrics::LyricsService,
+    media_snapshot: media::MediaSnapshot,
+    cover: Option<gfx::CoverData>,
+    lyrics: Option<lyrics::Lyrics>,
+    media_sig: String,
     _tray: Option<TrayIcon>,
 }
 
@@ -113,6 +121,28 @@ impl App {
             }
             Action::ActivateStash(id) => {
                 activate_stash(st, id);
+            }
+            Action::MediaPlayPause => {
+                st.media.send(media::MediaCommand::PlayPause);
+                st.wants_redraw = true;
+            }
+            Action::MediaNext => {
+                st.media.send(media::MediaCommand::Next);
+                st.wants_redraw = true;
+            }
+            Action::MediaPrev => {
+                st.media.send(media::MediaCommand::Prev);
+                st.wants_redraw = true;
+            }
+            Action::SeekZone => {
+                // 主页播放卡进度条：x 范围 180..370（宽 190）
+                let lx = st.cursor_local.map(|c| c.0).unwrap_or(180.0);
+                let pct = ((lx - 180.0) / 190.0).clamp(0.0, 1.0) as f64;
+                let dur = st.media_snapshot.duration;
+                if st.media_snapshot.has_session && dur > 0.05 {
+                    st.media.send(media::MediaCommand::Seek(pct * dur));
+                    st.wants_redraw = true;
+                }
             }
         }
     }
@@ -241,6 +271,81 @@ impl App {
             }
         }
 
+        // 媒体 / 封面 / 歌词快照同步
+        let mut new_snapshot: Option<(media::MediaSnapshot, Option<gfx::CoverData>)> = None;
+        if let Ok(g) = st.media.shared.lock() {
+            let s = &g.snapshot;
+            let sig = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                s.has_session,
+                s.title,
+                s.artist,
+                s.album,
+                s.app_name,
+                s.playing,
+                s.position.to_bits(),
+                s.duration.to_bits(),
+                g.cover.as_ref().map(|c| c.id).unwrap_or(0)
+            );
+            if sig != st.media_sig {
+                st.media_sig = sig;
+                new_snapshot = Some((g.snapshot.clone(), g.cover.clone()));
+            }
+        }
+        if let Some((snap, cov)) = new_snapshot {
+            st.media_snapshot = snap;
+            st.cover = cov;
+            st.wants_redraw = true;
+        }
+        let lyr_key = if st.media_snapshot.has_session && !st.media_snapshot.title.is_empty() {
+            st.media_snapshot.track_key()
+        } else {
+            String::new()
+        };
+        let lyr = if lyr_key.is_empty() {
+            None
+        } else {
+            st.lyrics_service.current(&lyr_key)
+        };
+        let lyrics_changed = match (&lyr, &st.lyrics) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.lines != b.lines || a.times != b.times,
+            _ => true,
+        };
+        if lyrics_changed {
+            st.lyrics = lyr;
+            st.wants_redraw = true;
+        }
+
+        // 开发/验收用媒体演示模式：WISLAND_RS_DEMO_MEDIA=1 时注入虚拟歌曲与原创示例歌词
+        if demo_media() {
+            let start = *DEMO_MEDIA_START.get_or_init(|| now_unix);
+            let elapsed = ((now_unix - start) % 150.0).max(0.0);
+            st.media_snapshot = media::MediaSnapshot {
+                has_session: true,
+                app_id: "demo".into(),
+                app_name: "网易云音乐".into(),
+                title: "晚风信".into(),
+                artist: "Wisland Demo".into(),
+                album: "Demo".into(),
+                playing: true,
+                position: 48.0 + elapsed,
+                duration: 240.0,
+                stamp: now_unix,
+                song_id: "wisland-demo-song".into(),
+                source: "demo".into(),
+                ..Default::default()
+            };
+            st.cover = Some(demo_cover());
+            st.lyrics = Some(demo_lyrics());
+        }
+        let music_anim = st
+            .ui
+            .music_animating(now_unix, st.media_snapshot.playing);
+        if music_anim {
+            st.wants_redraw = true;
+        }
+
         // UI 逻辑步进
         let was_animating = st.ui.animating();
         st.ui.tick(
@@ -249,6 +354,9 @@ impl App {
             cursor,
             &st.downloads,
             st.stash.items.len(),
+            &st.media_snapshot,
+            st.lyrics.as_ref(),
+            now_unix,
         );
         if st.ui.animating() || was_animating {
             st.wants_redraw = true;
@@ -328,7 +436,11 @@ impl App {
         }
 
         // 下一次唤醒间隔：动画 60fps，空闲 30Hz 轮询光标
-        let delay = if st.ui.animating() {
+        let delay = if st.ui.animating()
+            || st
+                .ui
+                .music_animating(now_unix, st.media_snapshot.playing)
+        {
             Duration::from_millis(16)
         } else {
             Duration::from_millis(30)
@@ -363,9 +475,16 @@ impl App {
             }
         } else if let Some(act) = st.ui.hit_test(lx, ly) {
             // 收起态暂存小箱子中的条目：同样支持按住拖出 / 点击打开
-            if let Action::ActivateStash(id) = act {
-                st.stash_pending = Some((id, lx, ly));
-                st.wants_redraw = true;
+            match act {
+                Action::ActivateStash(id) => {
+                    st.stash_pending = Some((id, lx, ly));
+                    st.wants_redraw = true;
+                }
+                Action::MediaPlayPause => {
+                    // 收起态音乐胶囊右侧的播放 / 暂停键可直接点击，不触发面板展开
+                    self.handle_action(el, act);
+                }
+                _ => {}
             }
         } else if st.ui.body_rect().inflate(10.0).contains(lx, ly) {
             st.ui.dismiss_stash_box();
@@ -406,6 +525,9 @@ impl State {
             &self.stash.items,
             self.lum,
             self.scale,
+            &self.media_snapshot,
+            self.lyrics.as_ref(),
+            self.cover.as_ref(),
         );
         let bg = self.pending_backdrop.take();
         let mut render_ms = 0.0f32;
@@ -433,6 +555,74 @@ impl State {
 fn perf_enabled() -> bool {
     static PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PERF.get_or_init(|| std::env::var_os("WISLAND_RS_PERF").is_some())
+}
+
+fn demo_media() -> bool {
+    static DEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEMO.get_or_init(|| std::env::var_os("WISLAND_RS_DEMO_MEDIA").is_some())
+}
+
+static DEMO_MEDIA_START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+fn demo_cover() -> gfx::CoverData {
+    static COVER: std::sync::OnceLock<gfx::CoverData> = std::sync::OnceLock::new();
+    COVER
+        .get_or_init(|| {
+            let n = 160u32;
+            let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+            for y in 0..n {
+                for x in 0..n {
+                    let fx = x as f32 / n as f32;
+                    let fy = y as f32 / n as f32;
+                    let r = 58.0 + 74.0 * fy + 38.0 * (fx * 5.2).sin();
+                    let g = 96.0 + 60.0 * (1.0 - fy) + 26.0 * (fx * 4.1 + 0.8).sin();
+                    let b = 186.0 + 42.0 * fx - 34.0 * fy;
+                    // 中央圆形柔光
+                    let dx = fx - 0.5;
+                    let dy = fy - 0.46;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let halo = ((0.30 - d) * 3.8).clamp(0.0, 1.0);
+                    rgba.push((r + halo * 60.0).clamp(0.0, 255.0) as u8);
+                    rgba.push((g + halo * 48.0).clamp(0.0, 255.0) as u8);
+                    rgba.push((b + halo * 34.0).clamp(0.0, 255.0) as u8);
+                    rgba.push(255);
+                }
+            }
+            gfx::CoverData {
+                id: 990001,
+                w: n,
+                h: n,
+                rgba: Arc::new(rgba),
+                glow: [132, 158, 255],
+            }
+        })
+        .clone()
+}
+
+fn demo_lyrics() -> lyrics::Lyrics {
+    static LYR: std::sync::OnceLock<lyrics::Lyrics> = std::sync::OnceLock::new();
+    LYR.get_or_init(|| {
+        let lines = vec![
+            (0.0, "晚风把云吹成了海".to_string()),
+            (10.0, "路灯把影子拉得很长".to_string()),
+            (20.0, "我把没说完的话折成纸船".to_string()),
+            (30.0, "顺着夜色慢慢漂向远方".to_string()),
+            (40.0, "窗台的月光轻轻落在指尖".to_string()),
+            (50.0, "沿着没有尽头的街道慢慢走过整个夏天直到星光落下来把沿途的风声和霓虹都写进没有寄出的信里".to_string()),
+            (62.0, "沿途的霓虹都在为我作伴".to_string()),
+            (72.0, "等风再起时 就把想念寄给你".to_string()),
+            (82.0, "晚风把云吹成了海".to_string()),
+            (92.0, "路灯把影子拉得很长".to_string()),
+            (102.0, "我把没说完的话折成纸船".to_string()),
+            (112.0, "顺着夜色慢慢漂向远方".to_string()),
+        ];
+        let trans = vec![
+            (40.0, "Moonlight rests softly on my fingertips".to_string()),
+            (50.0, "Walking down the endless street through summer until the stars fall".to_string()),
+        ];
+        lyrics::Lyrics::new(lines, trans).expect("demo lyrics")
+    })
+    .clone()
 }
 
 impl ApplicationHandler for App {
@@ -530,8 +720,22 @@ impl ApplicationHandler for App {
 
         let ui = Ui::new(config.pinned, config.refraction);
         let (hh, mm, _, _, _) = ui::local_time_parts();
+        let media = media::MediaHandle::start();
+        let lyrics_service = lyrics::LyricsService::start(media.shared.clone(), true);
+        let media_snapshot = media
+            .shared
+            .lock()
+            .map(|g| g.snapshot.clone())
+            .unwrap_or_default();
+        let cover = media.shared.lock().ok().and_then(|g| g.cover.clone());
 
         self.state = Some(State {
+            media,
+            lyrics_service,
+            media_snapshot,
+            cover,
+            lyrics: None,
+            media_sig: String::new(),
             _window: window,
             hwnd,
             renderer,
@@ -596,6 +800,21 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 st.render();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // 收起态滚轮切换 时钟 / 音乐 两视图
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if dy.abs() > 0.01
+                    && !st.ui.expanded_target
+                    && !st.ui.drag_hover
+                    && !st.ui.box_open.active()
+                {
+                    st.ui.switch_compact_view(dy < 0.0);
+                    st.wants_redraw = true;
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,

@@ -28,10 +28,18 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_WinRT",
+    "Win32_Media_Audio",
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
 ] }
 tray-icon = "0.28"
 windows-core = "0.62"
 rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2.12", features = ["json"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [profile.release]
 opt-level = 3

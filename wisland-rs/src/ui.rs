@@ -1,5 +1,7 @@
 use crate::anim::*;
-use crate::gfx::{GlassParams, Scene, ShapeInstance, TextSpec};
+use crate::gfx::{CoverData, GlassParams, ImageInstance, Scene, ShapeInstance, TextSpec};
+use crate::lyrics::Lyrics;
+use crate::media::MediaSnapshot;
 use crate::model::{format_bytes, truncate_chars, DownloadItem};
 use std::time::Instant;
 
@@ -44,6 +46,99 @@ pub enum Action {
     OpenDataDir,
     RemoveStash(u64),
     ActivateStash(u64),
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    SeekZone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactView {
+    Clock,
+    Music,
+}
+
+fn media_card_rect() -> Rect {
+    Rect::new(166.0, 478.0, 218.0, 176.0)
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn format_time(sec: f32) -> String {
+    let s = sec.max(0.0) as u32;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+// ─────────────── 矢量播放控制图标（避免系统彩色 Emoji 字体） ───────────────
+
+fn draw_pause(p: &mut Painter, cx: f32, cy: f32, w: f32, h: f32, color: [u8; 4]) {
+    let gap = w * 0.85;
+    p.rect(Rect::new(cx - gap * 0.5 - w, cy - h * 0.5, w, h), color, w * 0.35);
+    p.rect(Rect::new(cx + gap * 0.5, cy - h * 0.5, w, h), color, w * 0.35);
+}
+
+fn draw_triangle(
+    p: &mut Painter,
+    x_left: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    dir: i32,
+    color: [u8; 4],
+) {
+    let rows = 12i32;
+    let rh = h / rows as f32;
+    for i in 0..rows {
+        let t = (i as f32 + 0.5) / rows as f32;
+        let ww = (w * (1.0 - (2.0 * t - 1.0).abs())).max(2.0);
+        let y = cy - h * 0.5 + i as f32 * rh;
+        let x = if dir > 0 {
+            x_left
+        } else {
+            x_left + w - ww
+        };
+        p.rect(Rect::new(x, y - 0.15, ww, rh + 0.35), color, 0.5);
+    }
+}
+
+fn draw_note(p: &mut Painter, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    p.rect(
+        Rect::new(cx - s * 0.38, cy + s * 0.12, s * 0.46, s * 0.34),
+        color,
+        s * 0.17,
+    );
+    p.rect(
+        Rect::new(cx + s * 0.02, cy - s * 0.5, s * 0.12, s * 0.72),
+        color,
+        s * 0.06,
+    );
+    p.rect(
+        Rect::new(cx + s * 0.02, cy - s * 0.5, s * 0.40, s * 0.16),
+        color,
+        s * 0.08,
+    );
+}
+
+/// 估算文本宽度（用于歌词最长句宽度与跑马灯判断，无需测量字体）
+fn estimate_text_width(s: &str, size: f32) -> f32 {
+    let mut w = 0.0f32;
+    for c in s.chars() {
+        w += if c.is_ascii() {
+            if c == ' ' {
+                0.32
+            } else if c.is_ascii_uppercase() {
+                0.66
+            } else {
+                0.56
+            }
+        } else {
+            1.0
+        };
+    }
+    w * size
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +173,7 @@ pub enum CompactMode {
     Download,
     DragOpen,
     StashTease,
+    Music,
 }
 
 pub struct Ui {
@@ -90,6 +186,20 @@ pub struct Ui {
     pub poke: Spring,
     pub box_open: Spring,
     pub page_t: Spring,
+    pub view_t: Spring,
+    pub media_hover: Spring,
+
+    // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
+    pub compact_view: CompactView,
+    pub compact_w: f32,
+    lyr_song_key: String,
+    lyr_idx: i32,
+    lyr_prev: String,
+    lyr_t: f64,
+    lyr_cur: String,
+    lyr_is_lyric: bool,
+    lyr_prev_center: bool,
+    pub lyr_marquee: bool,
 
     // 展开状态机
     pub pinned: bool,
@@ -130,6 +240,18 @@ impl Ui {
             poke: Spring::new(0.0, 420.0, 0.77),
             box_open: Spring::new(0.0, 520.0, 0.72),
             page_t: Spring::new(1.0, 520.0, 0.95),
+            view_t: Spring::new(1.0, 680.0, 0.95),
+            media_hover: Spring::new(0.0, 260.0, 0.6),
+            compact_view: CompactView::Clock,
+            compact_w: COMPACT_W,
+            lyr_song_key: String::new(),
+            lyr_idx: -2,
+            lyr_prev: String::new(),
+            lyr_t: 0.0,
+            lyr_cur: String::new(),
+            lyr_is_lyric: false,
+            lyr_prev_center: false,
+            lyr_marquee: false,
             pinned,
             refraction,
             expanded_target: pinned,
@@ -161,7 +283,7 @@ impl Ui {
             Rect::new(PANEL_X, PANEL_Y, PANEL_W, PANEL_H).inflate(6.0)
         } else if self.drag_hover || self.box_open.x > 0.02 {
             let h = 36.0 + 80.0;
-            let w = COMPACT_W + 48.0;
+            let w = self.compact_w.max(COMPACT_W) + 48.0;
             Rect::new((WIN_W - w) * 0.5, WIN_H - h, w, h).inflate(8.0)
         } else {
             self.body_rect().inflate(10.0)
@@ -212,7 +334,7 @@ impl Ui {
         self.expand_started = None;
         self.leave_since = None;
         self.hover_since = None;
-        self.sw.to(COMPACT_W, 900.0, 0.95);
+        self.sw.to(self.compact_w, 900.0, 0.95);
         self.sh.to(COMPACT_H, 900.0, 0.95);
         self.compact_a.to(1.0, 720.0, 1.0);
         self.content_a.to(0.0, 1500.0, 1.0);
@@ -269,11 +391,25 @@ impl Ui {
         cursor_local: Option<(f32, f32)>,
         downloads: &[DownloadItem],
         stash_count: usize,
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+        now_unix: f64,
     ) {
         let dt = dt.clamp(0.0, 0.05);
         self.cursor = cursor_local;
         self.stash_count = stash_count;
         let active_downloads = downloads.iter().any(|d| d.active);
+
+        // 音乐视图宽度 & 歌词换行动画状态
+        self.compact_w = self.compact_music_width(media, lyrics);
+        self.update_lyric_state(now_unix, media, lyrics);
+        // 主页播放卡片悬停弹簧（封面放大上浮、进度条加粗）
+        let over_media = self.expanded_target
+            && self.page == Page::Home
+            && cursor_local
+                .map(|(x, y)| media_card_rect().inflate(4.0).contains(x, y))
+                .unwrap_or(false);
+        self.media_hover.to(if over_media { 1.0 } else { 0.0 }, 260.0, 0.6);
 
         // 小箱子保持打开期间的计时：鼠标停在小箱子上时续期，超时后收起
         if self.stash_box_show && self.stash_count == 0 && !self.drag_hover {
@@ -282,9 +418,9 @@ impl Ui {
         if let Some(t) = self.stash_tease_until {
             if now >= t {
                 let box_zone = Rect::new(
-                    (WIN_W - (COMPACT_W + 46.0)) * 0.5,
+                    (WIN_W - (self.compact_w.max(COMPACT_W) + 46.0)) * 0.5,
                     WIN_H - (COMPACT_H + 80.0) - 8.0,
-                    COMPACT_W + 46.0,
+                    self.compact_w.max(COMPACT_W) + 46.0,
                     COMPACT_H + 80.0 + 10.0,
                 );
                 let hovering = cursor_local.map(|(x, y)| box_zone.contains(x, y)).unwrap_or(false);
@@ -338,7 +474,8 @@ impl Ui {
                 match self.hover_since {
                     None => self.hover_since = Some(now),
                     Some(t) => {
-                        if now.duration_since(t).as_secs_f32() >= 0.11 {
+                        // 短暂停留再展开：既防误触，也给收起态滚轮切换视图留出操作窗口
+                        if now.duration_since(t).as_secs_f32() >= 0.22 {
                             self.begin_expand(now);
                         }
                     }
@@ -353,12 +490,15 @@ impl Ui {
         self.tick_drag_box();
         if !self.expanded_target {
             if self.box_open.x > 0.01 || self.drag_hover {
-                self.sw.to(COMPACT_W + 46.0 * self.box_open.x, 760.0, 0.80);
+                let base_w = self.compact_w.max(COMPACT_W);
+                self.sw.to(base_w + 46.0 * self.box_open.x, 760.0, 0.80);
                 self.sh.to(COMPACT_H + 80.0 * self.box_open.x, 540.0, 0.72);
             } else if !self.perp_started {
-                // 保持普通胶囊尺寸（收起弹簧已在 begin_collapse 中设置目标）
-                if (self.sw.target - COMPACT_W).abs() > 0.1 || (self.sh.target - COMPACT_H).abs() > 0.1 {
-                    self.sw.to(COMPACT_W, 900.0, 0.95);
+                // 保持收起胶囊尺寸（歌词视图会按最长一句平滑改变宽度）
+                if (self.sw.target - self.compact_w).abs() > 0.1
+                    || (self.sh.target - COMPACT_H).abs() > 0.1
+                {
+                    self.sw.to(self.compact_w, 520.0, 0.90);
                     self.sh.to(COMPACT_H, 900.0, 0.95);
                 }
             }
@@ -366,7 +506,8 @@ impl Ui {
 
         // 两段式展开：先沿吸附边铺宽，再纵向长高
         if self.expanded_target && !self.perp_started {
-            let along = ((self.sw.x - COMPACT_W) / (PANEL_W - COMPACT_W)).clamp(0.0, 1.0);
+            let start_w = self.compact_w.min(PANEL_W - 60.0);
+            let along = ((self.sw.x - start_w) / (PANEL_W - start_w)).clamp(0.0, 1.0);
             let elapsed = self
                 .expand_started
                 .map(|t| now.duration_since(t).as_secs_f32())
@@ -387,6 +528,8 @@ impl Ui {
         self.content_a.step(dt);
         self.poke.step(dt);
         self.page_t.step(dt);
+        self.view_t.step(dt);
+        self.media_hover.step(dt);
 
         // 小箱子完全收起后复位状态
         if !self.stash_box_show && self.stash_box_active && !self.drag_hover && self.box_open.x <= 0.03 {
@@ -404,7 +547,118 @@ impl Ui {
             || self.poke.active()
             || self.box_open.active()
             || self.page_t.active()
+            || self.view_t.active()
+            || self.media_hover.active()
             || self.expanded_target && !self.perp_started
+    }
+
+    /// 滚轮切换收起态视图：clock <-> music（带淡入位移过渡）
+    pub fn switch_compact_view(&mut self, forward: bool) {
+        if self.expanded_target {
+            return;
+        }
+        self.compact_view = match (self.compact_view, forward) {
+            (CompactView::Clock, true) => CompactView::Music,
+            (CompactView::Music, false) => CompactView::Clock,
+            (CompactView::Clock, false) => CompactView::Music,
+            (CompactView::Music, true) => CompactView::Clock,
+        };
+        self.view_t.x = 0.0;
+        self.view_t.v = 0.0;
+        self.view_t.to(1.0, 680.0, 0.95);
+    }
+
+    /// 是否处于需要连续刷新（封面律动条 / 歌词滚动 / 进度条 / 封面悬停）的音乐界面
+    pub fn music_animating(&self, now: f64, playing: bool) -> bool {
+        let transition = (now - self.lyr_t).abs() < 0.36;
+        let music_box_hidden = self.box_open.x < 0.05;
+        let compact_music = !self.expanded_target
+            && self.compact_view == CompactView::Music
+            && music_box_hidden
+            && !self.drag_hover
+            && !self.stash_box_show;
+        let home_music = self.expanded_target && self.page == Page::Home;
+        if compact_music {
+            return playing || transition || self.lyr_marquee;
+        }
+        if home_music {
+            return playing || transition || self.media_hover.active();
+        }
+        false
+    }
+
+    fn compact_music_width(&self, media: &MediaSnapshot, lyrics: Option<&Lyrics>) -> f32 {
+        if self.compact_view != CompactView::Music {
+            return COMPACT_W;
+        }
+        let has_media = media.has_session && !media.title.is_empty();
+        if !has_media {
+            return COMPACT_W;
+        }
+        let widest = lyrics
+            .map(|l| estimate_text_width(l.widest(), 13.0))
+            .unwrap_or(0.0);
+        let lyr_w = (widest + 160.0).clamp(190.0, 760.0);
+        let w = lyr_w.max(300.0) + 34.0;
+        w.clamp(COMPACT_W, 600.0)
+    }
+
+    fn update_lyric_state(&mut self, now: f64, media: &MediaSnapshot, lyrics: Option<&Lyrics>) {
+        let song_key = if media.has_session && !media.title.is_empty() {
+            media.track_key()
+        } else {
+            String::new()
+        };
+        if song_key != self.lyr_song_key {
+            self.lyr_song_key = song_key;
+            self.lyr_idx = -2;
+            self.lyr_prev.clear();
+            self.lyr_cur.clear();
+            self.lyr_is_lyric = false;
+            self.lyr_prev_center = false;
+            self.lyr_t = now;
+        }
+        let mut idx = -1i32;
+        let mut line = String::new();
+        if media.has_session && !media.title.is_empty() {
+            if let Some(l) = lyrics {
+                let pos = media.position_at(now);
+                let (i, text, _tr) = l.at(pos);
+                idx = i;
+                line = text.to_string();
+            }
+        }
+        let is_lyric = !line.is_empty();
+        let text = if is_lyric {
+            line
+        } else if !media.title.is_empty() {
+            if media.artist.is_empty() {
+                media.title.clone()
+            } else {
+                format!("{} · {}", media.title, media.artist)
+            }
+        } else {
+            String::new()
+        };
+        if idx != self.lyr_idx {
+            self.lyr_prev = if self.lyr_idx != -2 {
+                self.lyr_cur.clone()
+            } else {
+                String::new()
+            };
+            self.lyr_prev_center = if self.lyr_idx != -2 {
+                self.lyr_is_lyric
+            } else {
+                false
+            };
+            self.lyr_idx = idx;
+            self.lyr_t = now;
+        }
+        self.lyr_is_lyric = is_lyric;
+        let full = estimate_text_width(&text, 13.0);
+        let tw = (self.compact_w - 122.0).max(20.0);
+        self.lyr_marquee = full > tw;
+        self.lyr_cur = text;
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Action> {
@@ -424,15 +678,21 @@ impl Ui {
         stash: &[crate::model::StashItem],
         lum: f32,
         scale: f32,
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+        cover: Option<&CoverData>,
     ) -> Scene {
         // 更新 hover 状态（基于上一帧命中区）
         self.hover_action = self
             .cursor
             .and_then(|(x, y)| self.hit_test(x, y));
         self.hits.clear();
+        self.compact_w = self.compact_music_width(media, lyrics);
+        self.update_lyric_state(now, media, lyrics);
 
         let mut shapes: Vec<ShapeInstance> = Vec::with_capacity(96);
-        let mut texts: Vec<TextSpec> = Vec::with_capacity(48);
+        let mut images: Vec<ImageInstance> = Vec::with_capacity(8);
+        let mut texts: Vec<TextSpec> = Vec::with_capacity(56);
 
         // ── 几何 ──
         let squash = if self.sw.x < 280.0 { self.poke.x } else { 0.0 };
@@ -479,11 +739,14 @@ impl Ui {
                 }
             } else if downloads.iter().any(|d| d.active) {
                 CompactMode::Download
+            } else if self.compact_view == CompactView::Music {
+                CompactMode::Music
             } else {
                 CompactMode::Clock
             };
             self.paint_compact(
                 &mut shapes,
+                &mut images,
                 &mut texts,
                 &mut compact_hits,
                 &body,
@@ -493,6 +756,9 @@ impl Ui {
                 downloads,
                 stash,
                 scale,
+                media,
+                lyrics,
+                cover,
             );
         }
 
@@ -508,6 +774,7 @@ impl Ui {
             {
                 let mut p = Painter {
                     shapes: &mut shapes,
+                    images: &mut images,
                     texts: &mut texts,
                     hits: &mut hits,
                     scale,
@@ -515,7 +782,7 @@ impl Ui {
                     oy: (1.0 - reveal) * 4.0,
                     hover: self.hover_action,
                 };
-                self.paint_expanded(&mut p, panel, now, downloads, stash, scale);
+                self.paint_expanded(&mut p, panel, now, downloads, stash, scale, media, lyrics, cover);
             }
             self.hits = hits;
         }
@@ -523,6 +790,8 @@ impl Ui {
         Scene {
             glass,
             shapes,
+            images,
+            cover: cover.cloned(),
             texts,
         }
     }
@@ -532,6 +801,7 @@ impl Ui {
     fn paint_compact(
         &self,
         shapes: &mut Vec<ShapeInstance>,
+        images: &mut Vec<ImageInstance>,
         texts: &mut Vec<TextSpec>,
         hits: &mut Vec<(Rect, Action)>,
         body: &Rect,
@@ -541,14 +811,26 @@ impl Ui {
         downloads: &[DownloadItem],
         stash: &[crate::model::StashItem],
         scale: f32,
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+        cover: Option<&CoverData>,
     ) {
+        // 滚轮切换视图时的淡入 + 轻微上移
+        let vt = self.view_t.x.clamp(0.0, 1.0);
+        let view_alpha = smoothstep(0.0, 1.0, vt);
+        let view_dy = if self.compact_view == CompactView::Music || mode == CompactMode::Clock {
+            (1.0 - vt) * 5.0
+        } else {
+            0.0
+        };
         let mut p = Painter {
             shapes,
+            images,
             texts,
             hits,
             scale,
-            alpha,
-            oy: 0.0,
+            alpha: alpha * (0.25 + 0.75 * view_alpha),
+            oy: view_dy,
             hover: self.hover_action,
         };
         let cx = WIN_W * 0.5;
@@ -626,6 +908,9 @@ impl Ui {
                         );
                     }
                 }
+            }
+            CompactMode::Music => {
+                self.paint_compact_music(&mut p, body, now, media, lyrics, cover);
             }
             CompactMode::DragOpen => {
                 let op = self.box_open.x.clamp(0.0, 1.0);
@@ -819,6 +1104,142 @@ impl Ui {
         }
     }
 
+    // ─────────────── 收起态音乐视图 ───────────────
+
+    fn paint_compact_music(
+        &self,
+        p: &mut Painter,
+        body: &Rect,
+        now: f64,
+        media: &MediaSnapshot,
+        _lyrics: Option<&Lyrics>,
+        cover: Option<&CoverData>,
+    ) {
+        let has_media = media.has_session && !media.title.is_empty();
+        let cy = body.cy();
+        // 左侧专辑封面
+        let cr = Rect::new(body.x + 8.0, cy - 13.0, 26.0, 26.0);
+        let mut drew_cover = false;
+        if has_media && cover.is_some() {
+            p.cover(cr, 7.0, 1.0);
+            drew_cover = true;
+        }
+        if !drew_cover {
+            p.rect(cr, [255, 255, 255, 30], 7.0);
+            draw_note(p, cr.cx(), cr.cy(), 14.0, [246, 250, 255, 205]);
+        }
+
+        // 右侧播放 / 暂停键
+        let pr = Rect::new(body.x + body.w - 36.0, cy - 14.0, 28.0, 28.0);
+        if p.hover == Some(Action::MediaPlayPause) {
+            p.rect(Rect::new(pr.x, pr.y, pr.w, pr.h), [255, 255, 255, 56], 14.0);
+        }
+        if media.playing {
+            draw_pause(p, pr.cx(), cy, 4.2, 13.0, [246, 250, 255, 245]);
+        } else {
+            draw_triangle(p, pr.cx() - 4.5, cy, 10.0, 13.0, 1, [246, 250, 255, 245]);
+        }
+        p.hit(pr, Action::MediaPlayPause);
+
+        // 音频律动条（4 根）
+        let bars_w = 26.0f32;
+        let bx = pr.x - 6.0 - bars_w;
+        for i in 0..4 {
+            let idx = i as f32;
+            let amp = if media.playing { 1.0 } else { 0.22 };
+            let ph = (now as f32) * (7.3 + idx * 2.1) + idx * 1.7;
+            let target = 0.18 + amp * (0.55 + 0.45 * ph.sin().powi(2));
+            let h = 4.0 + 14.0 * target;
+            let br = Rect::new(bx + idx * 7.0, cy - h * 0.5, 3.6, h);
+            p.rect(br, [246, 250, 255, 216], 1.8);
+        }
+
+        // 中间文本：当前歌词（居中）或 标题 · 歌手（靠左），过长时跑马灯滚动
+        let tx = cr.x + cr.w + 10.0;
+        let tw = (bx - 10.0 - tx).max(0.0);
+        if tw < 8.0 {
+            return;
+        }
+        let text = if self.lyr_cur.is_empty() {
+            "未在播放"
+        } else {
+            self.lyr_cur.as_str()
+        };
+        let clip = [tx, body.y, tw, body.h];
+        let k = ease_out_cubic(((now - self.lyr_t) / 0.32) as f32);
+        let animating = k < 1.0 && !self.lyr_prev.is_empty();
+        if animating {
+            // 旧行上移 9px 并淡出
+            let a = ((1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
+            let (ox, oa) = if self.lyr_prev_center {
+                (tx + tw * 0.5, 1)
+            } else {
+                (tx, 0)
+            };
+            p.text_clipped(
+                &self.lyr_prev,
+                ox,
+                body.y + 8.0 - 9.0 * k,
+                13.0,
+                20.0,
+                false,
+                [246, 250, 255, a],
+                tw,
+                oa,
+                clip,
+            );
+        }
+        let y_new = body.y + 8.0 + if animating { 9.0 * (1.0 - k) } else { 0.0 };
+        let alpha_new = if animating {
+            (k * 255.0).clamp(0.0, 255.0) as u8
+        } else {
+            255
+        };
+        let full = estimate_text_width(text, 13.0);
+        if full <= tw {
+            let (x, align) = if self.lyr_is_lyric && text != "未在播放" {
+                (tx + tw * 0.5, 1)
+            } else {
+                (tx, 0)
+            };
+            p.text_clipped(
+                text,
+                x,
+                y_new,
+                13.0,
+                20.0,
+                false,
+                [246, 250, 255, alpha_new],
+                tw,
+                align,
+                clip,
+            );
+        } else {
+            // 跑马灯：先停留 2 秒，再以 34px/s 滚动，间隔 40px 循环
+            let gap = 40.0f32;
+            let speed = 34.0f32;
+            let period = (full + gap) / speed;
+            let t = (now - self.lyr_t).max(0.0) as f32;
+            let ph = t % (period + 2.0);
+            let off = if ph < 2.0 { 0.0 } else { (ph - 2.0) * speed };
+            for kk in 0..2 {
+                let x = tx - off + kk as f32 * (full + gap);
+                p.text_clipped(
+                    text,
+                    x,
+                    y_new,
+                    13.0,
+                    20.0,
+                    false,
+                    [246, 250, 255, alpha_new],
+                    full + 4.0,
+                    0,
+                    clip,
+                );
+            }
+        }
+    }
+
     // ─────────────── 展开态绘制 ───────────────
 
     fn paint_expanded(
@@ -829,6 +1250,9 @@ impl Ui {
         downloads: &[DownloadItem],
         stash: &[crate::model::StashItem],
         scale: f32,
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+        cover: Option<&CoverData>,
     ) {
         let oy = p.oy;
         // 顶部导航栏
@@ -889,6 +1313,7 @@ impl Ui {
         let page_alpha = (0.25 + 0.75 * pt) * p.alpha;
         let mut pp = Painter {
             shapes: &mut *p.shapes,
+            images: &mut *p.images,
             texts: &mut *p.texts,
             hits: &mut *p.hits,
             scale,
@@ -898,7 +1323,7 @@ impl Ui {
         };
 
         match self.page {
-            Page::Home => self.paint_home(&mut pp, now, downloads, stash),
+            Page::Home => self.paint_home(&mut pp, now, downloads, stash, media, lyrics, cover),
             Page::Downloads => self.paint_downloads(&mut pp, downloads, now),
             Page::Stash => self.paint_stash(&mut pp, stash),
             Page::Settings => self.paint_settings(&mut pp),
@@ -909,21 +1334,266 @@ impl Ui {
     fn paint_home(
         &self,
         p: &mut Painter,
-        _now: f64,
+        now: f64,
         downloads: &[DownloadItem],
         stash: &[crate::model::StashItem],
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+        cover: Option<&CoverData>,
     ) {
-        let oy = p.oy;
+        // ── 左侧：媒体播放卡片（封面悬停放大上浮 + 主色柔光 + 进度条 + 控制键） ──
+        let card = media_card_rect();
+        let hov = self.media_hover.x.clamp(0.0, 1.0);
+        p.card(card, 20.0, false);
+        if hov > 0.01 {
+            p.rect_border(
+                card,
+                [255, 255, 255, (16.0 + 10.0 * hov) as u8],
+                20.0,
+                [255, 255, 255, (42.0 + 34.0 * hov) as u8],
+                1.0,
+            );
+        }
+        let has_media = media.has_session && !media.title.is_empty();
+        let ccx = card.cx();
+        let base_cs = 58.0f32;
+        let cs = base_cs * (1.0 + 0.07 * hov);
+        let ccy = card.y + 42.0 - 2.5 * hov;
+        let cr = Rect::new(ccx - cs * 0.5, ccy - cs * 0.5, cs, cs);
+
+        // 封面主色柔光（多层叠加模拟径向光晕）
+        if hov > 0.01 && has_media {
+            if let Some(c) = cover {
+                // 由外向内叠加低透明度圆角层，近似径向主色柔光
+                for i in 0..10 {
+                    let grow = 17.0 - i as f32 * 1.75;
+                    let gr = Rect::new(
+                        cr.x - grow,
+                        cr.y - grow * 0.7 + 2.0,
+                        cr.w + grow * 2.0,
+                        cr.h + grow * 1.9 + 2.0,
+                    );
+                    let ga = (18.0 * hov).clamp(1.0, 48.0) as u8;
+                    p.rect(
+                        gr,
+                        [c.glow[0], c.glow[1], c.glow[2], ga],
+                        20.0 + grow * 0.72,
+                    );
+                }
+            }
+        }
+
+        let mut drew_cover = false;
+        if has_media && cover.is_some() {
+            p.cover(cr, 14.0 * (1.0 + 0.04 * hov), 1.0);
+            drew_cover = true;
+        }
+        if !drew_cover {
+            p.rect(cr, [255, 255, 255, 34], 14.0);
+            draw_note(p, cr.cx(), cr.cy(), cr.w * 0.45, [246, 250, 255, 170]);
+        }
+
+        // 标题 · 歌手 / 来源
+        let title = if has_media {
+            if media.artist.is_empty() {
+                media.title.clone()
+            } else {
+                format!("{} · {}", media.title, media.artist)
+            }
+        } else {
+            "未在播放".to_string()
+        };
+        p.text(
+            title,
+            ccx,
+            card.y + 72.0,
+            13.0,
+            18.0,
+            true,
+            TEXT,
+            198.0,
+            1,
+        );
+        let sub = if has_media {
+            let app = if media.app_name.is_empty() {
+                "系统媒体"
+            } else {
+                media.app_name.as_str()
+            };
+            let has_lyrics = lyrics.map(|l| !l.lines.is_empty()).unwrap_or(false);
+            if has_lyrics {
+                format!("歌词同步中 · {}", app)
+            } else {
+                app.to_string()
+            }
+        } else {
+            "在网易云 / QQ音乐 播放后同步歌词".to_string()
+        };
+        p.text(
+            sub,
+            ccx,
+            card.y + 90.0,
+            10.0,
+            13.0,
+            false,
+            TEXT3,
+            198.0,
+            1,
+        );
+
+        // 进度条：悬停加粗，点击/释放跳转进度
+        let track_x = card.x + 14.0;
+        let track_w = card.w - 28.0;
+        let bar_h = 4.0 + 3.0 * hov;
+        let bar_y = card.y + 108.0;
+        let dur = media.duration.max(0.0);
+        let pos = if has_media && dur > 0.05 {
+            media.position_at(now).clamp(0.0, dur)
+        } else {
+            0.0
+        };
+        let frac = if dur > 0.05 {
+            (pos / dur).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_hover = p.hover == Some(Action::SeekZone);
+        let draw_bh = bar_h + if bar_hover { 1.0 } else { 0.0 };
+        let bar_rect = Rect::new(track_x, bar_y - (draw_bh - 4.0) * 0.5, track_w, draw_bh);
+        p.rect(bar_rect, [255, 255, 255, 46], draw_bh * 0.5);
+        if frac > 0.0 {
+            let fw = (track_w as f64 * frac) as f32;
+            let fw = fw.max(draw_bh);
+            p.rect(
+                Rect::new(bar_rect.x, bar_rect.y, fw, draw_bh),
+                [244, 249, 255, 240],
+                draw_bh * 0.5,
+            );
+        }
+        let seek_hit = Rect::new(track_x - 4.0, bar_y - 10.0, track_w + 8.0, 24.0);
+        p.hit(seek_hit, Action::SeekZone);
+        p.text(
+            format_time(pos as f32),
+            track_x,
+            bar_y + 10.0,
+            9.5,
+            12.0,
+            false,
+            TEXT3,
+            60.0,
+            0,
+        );
+        p.text(
+            format_time(dur as f32),
+            track_x + track_w,
+            bar_y + 10.0,
+            9.5,
+            12.0,
+            false,
+            TEXT3,
+            60.0,
+            2,
+        );
+
+        // 播放控制：上一首 / 播放暂停 / 下一首
+        let ctrl_cy = card.y + 149.0;
+        let prev_r = Rect::new(ccx - 58.0 - 17.0, ctrl_cy - 17.0, 34.0, 34.0);
+        let play_r = Rect::new(ccx - 19.0, ctrl_cy - 19.0, 38.0, 38.0);
+        let next_r = Rect::new(ccx + 58.0 - 17.0, ctrl_cy - 17.0, 34.0, 34.0);
+
+        let prev_hov = p.hover == Some(Action::MediaPrev);
+        if prev_hov {
+            p.rect(prev_r, [255, 255, 255, 60], 17.0);
+        } else {
+            p.rect(prev_r, [255, 255, 255, 26], 17.0);
+        }
+        p.rect(
+            Rect::new(prev_r.cx() - 8.6, ctrl_cy - 6.0, 2.2, 12.0),
+            [246, 250, 255, 240],
+            1.1,
+        );
+        draw_triangle(
+            p,
+            prev_r.cx() - 5.6,
+            ctrl_cy,
+            9.6,
+            12.4,
+            -1,
+            [246, 250, 255, 240],
+        );
+        p.hit(prev_r, Action::MediaPrev);
+
+        let play_hov = p.hover == Some(Action::MediaPlayPause);
+        if has_media {
+            p.rect(
+                play_r,
+                if play_hov {
+                    [255, 255, 255, 255]
+                } else {
+                    [242, 248, 255, 238]
+                },
+                19.0,
+            );
+            if media.playing {
+                draw_pause(p, play_r.cx(), ctrl_cy, 4.4, 14.0, [16, 18, 26, 245]);
+            } else {
+                draw_triangle(
+                    p,
+                    play_r.cx() - 4.6,
+                    ctrl_cy,
+                    10.4,
+                    14.0,
+                    1,
+                    [16, 18, 26, 245],
+                );
+            }
+        } else {
+            p.rect(play_r, [255, 255, 255, 32], 19.0);
+            draw_triangle(
+                p,
+                play_r.cx() - 4.6,
+                ctrl_cy,
+                10.4,
+                14.0,
+                1,
+                [246, 250, 255, 120],
+            );
+        }
+        p.hit(play_r, Action::MediaPlayPause);
+
+        let next_hov = p.hover == Some(Action::MediaNext);
+        if next_hov {
+            p.rect(next_r, [255, 255, 255, 60], 17.0);
+        } else {
+            p.rect(next_r, [255, 255, 255, 26], 17.0);
+        }
+        draw_triangle(
+            p,
+            next_r.cx() - 4.0,
+            ctrl_cy,
+            9.6,
+            12.4,
+            1,
+            [246, 250, 255, 240],
+        );
+        p.rect(
+            Rect::new(next_r.cx() + 6.4, ctrl_cy - 6.0, 2.2, 12.0),
+            [246, 250, 255, 240],
+            1.1,
+        );
+        p.hit(next_r, Action::MediaNext);
+
+        // ── 右侧：时钟 / 日期 + 状态卡 + 快捷按钮 ──
         let (hh, mm, mo, day, wd) = local_time_parts();
         p.text(
             format!("{:02}:{:02}", hh, mm),
-            166.0,
-            478.0 + oy,
-            46.0,
-            58.0,
+            400.0,
+            478.0,
+            34.0,
+            44.0,
             true,
             TEXT,
-            240.0,
+            130.0,
             0,
         );
         let wd_name = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
@@ -931,32 +1601,31 @@ impl Ui {
             .unwrap_or(&"周六");
         p.text(
             format!("{}月{}日 {}", mo, day, wd_name),
-            168.0,
-            537.0 + oy,
-            14.0,
-            20.0,
+            402.0,
+            523.0,
+            12.5,
+            18.0,
             false,
             TEXT2,
-            220.0,
+            160.0,
             0,
         );
         p.text(
-            "Rust 原生 · wgpu 液态玻璃 · 60fps",
-            168.0,
-            562.0 + oy,
-            11.5,
-            16.0,
+            "Rust 原生 · wgpu 液态玻璃",
+            402.0,
+            543.0,
+            10.5,
+            15.0,
             false,
             TEXT3,
-            280.0,
+            180.0,
             0,
         );
 
-        // 右侧两张状态卡
         let active_n = downloads.iter().filter(|d| d.active).count();
         let cards = [
             (
-                Rect::new(538.0, 484.0 + oy, 188.0, 58.0),
+                Rect::new(538.0, 484.0, 188.0, 58.0),
                 "下载任务",
                 if active_n > 0 {
                     format!("{} 个进行中", active_n)
@@ -967,7 +1636,7 @@ impl Ui {
                 active_n > 0,
             ),
             (
-                Rect::new(538.0, 552.0 + oy, 188.0, 58.0),
+                Rect::new(538.0, 552.0, 188.0, 58.0),
                 "暂存架",
                 if stash.is_empty() {
                     "还没有内容".to_string()
@@ -992,7 +1661,6 @@ impl Ui {
                 158.0,
                 0,
             );
-            // 右侧小箭头/圆点
             p.rect(
                 Rect::new(r.x + r.w - 26.0, r.cy() - 3.0, 6.0, 6.0),
                 if hot { ACCENT } else { [255, 255, 255, 70] },
@@ -1001,26 +1669,14 @@ impl Ui {
             p.hit(r, act);
         }
 
-        // 底部快捷按钮
-        let by = 618.0 + oy;
+        let by = 614.0;
         let pin_label = if self.pinned { "常驻展开中" } else { "常驻展开" };
-        let b1 = Rect::new(166.0, by, 108.0, 30.0);
+        let b1 = Rect::new(400.0, by, 102.0, 30.0);
         p.button(b1, pin_label, Action::TogglePin, self.pinned);
-        let b2 = Rect::new(282.0, by, 86.0, 30.0);
+        let b2 = Rect::new(508.0, by, 82.0, 30.0);
         p.button(b2, "立即收起", Action::Collapse, false);
-        let b3 = Rect::new(376.0, by, 100.0, 30.0);
+        let b3 = Rect::new(596.0, by, 100.0, 30.0);
         p.button(b3, "退出 Wisland", Action::Quit, false);
-        p.text(
-            "悬停胶囊展开 · 移开自动收起",
-            PANEL_X + PANEL_W - 24.0,
-            by + 7.5,
-            11.0,
-            15.0,
-            false,
-            TEXT3,
-            210.0,
-            2,
-        );
     }
 
     fn paint_downloads(&self, p: &mut Painter, downloads: &[DownloadItem], now: f64) {
@@ -1397,6 +2053,7 @@ impl Ui {
 
 pub struct Painter<'a> {
     pub shapes: &'a mut Vec<ShapeInstance>,
+    pub images: &'a mut Vec<ImageInstance>,
     pub texts: &'a mut Vec<TextSpec>,
     pub hits: &'a mut Vec<(Rect, Action)>,
     pub scale: f32,
@@ -1476,6 +2133,60 @@ impl<'a> Painter<'a> {
             color: [color[0], color[1], color[2], a],
             max_w,
             align,
+            clip: None,
+        });
+    }
+
+    /// 带裁剪区域的文本（歌词跑马灯与换行动画共用）
+    pub fn text_clipped(
+        &mut self,
+        text: impl Into<String>,
+        x: f32,
+        y: f32,
+        size: f32,
+        line_h: f32,
+        bold: bool,
+        color: [u8; 4],
+        max_w: f32,
+        align: u8,
+        clip: [f32; 4],
+    ) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        let a = ((color[3] as f32) * self.alpha).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            return;
+        }
+        self.texts.push(TextSpec {
+            text,
+            x,
+            y: y + self.oy,
+            size,
+            line_h,
+            bold,
+            color: [color[0], color[1], color[2], a],
+            max_w,
+            align,
+            clip: Some([clip[0], clip[1] + self.oy, clip[2], clip[3]]),
+        });
+    }
+
+    /// 绘制当前封面纹理（圆角矩形，纹理坐标自动适配）
+    pub fn cover(&mut self, r: Rect, radius: f32, alpha: f32) {
+        let a = (self.alpha * alpha).clamp(0.0, 1.0);
+        if a <= 0.001 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        self.images.push(ImageInstance {
+            rect: [
+                r.x * self.scale,
+                (r.y + self.oy) * self.scale,
+                r.w * self.scale,
+                r.h * self.scale,
+            ],
+            params: [radius * self.scale, a, 0.0, 0.0],
         });
     }
 

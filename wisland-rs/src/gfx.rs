@@ -44,6 +44,23 @@ pub struct GlassParams {
     pub refraction: bool,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ImageInstance {
+    pub rect: [f32; 4],   // 物理像素 x,y,w,h
+    pub params: [f32; 4], // x=圆角半径, y=透明度, z,w 预留
+}
+
+/// 当前歌曲封面（RGBA8，已裁剪缩放到方形纹理）
+#[derive(Clone, Debug)]
+pub struct CoverData {
+    pub id: u64,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Arc<Vec<u8>>,
+    pub glow: [u8; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct TextSpec {
     pub text: String,
@@ -55,11 +72,15 @@ pub struct TextSpec {
     pub color: [u8; 4],
     pub max_w: f32,
     pub align: u8, // 0=left 1=center 2=right
+    /// 可选裁剪区域（逻辑像素 x,y,w,h），用于歌词跑马灯/换行上移淡出
+    pub clip: Option<[f32; 4]>,
 }
 
 pub struct Scene {
     pub glass: GlassParams,
     pub shapes: Vec<ShapeInstance>,
+    pub images: Vec<ImageInstance>,
+    pub cover: Option<CoverData>,
     pub texts: Vec<TextSpec>,
 }
 
@@ -321,6 +342,60 @@ struct ShapeUniform {
     _win: [f32; 4],
 }
 
+const IMAGE_WGSL: &str = r#"
+struct ImageU {
+    win: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> iu: ImageU;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VSOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) params: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(
+    @builtin(vertex_index) vi: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) params: vec4<f32>,
+) -> VSOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
+    );
+    let c = corners[vi];
+    let half = rect.zw * 0.5 + vec2<f32>(1.5, 1.5);
+    let center = rect.xy + rect.zw * 0.5;
+    let p = center + c * half;
+    var o: VSOut;
+    o.pos = vec4<f32>(p.x / iu.win.x * 2.0 - 1.0, 1.0 - p.y / iu.win.y * 2.0, 0.0, 1.0);
+    o.local = c * half;
+    o.size = rect.zw;
+    o.params = params;
+    let n = (c + vec2<f32>(1.0, 1.0)) * 0.5;
+    o.uv = n;
+    return o;
+}
+
+@fragment
+fn fs(in: VSOut) -> @location(0) vec4<f32> {
+    let hb = in.size * 0.5;
+    let rr = min(in.params.x, min(hb.x, hb.y));
+    let q = abs(in.local) - hb + vec2<f32>(rr, rr);
+    let sd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+    let mask = clamp(0.5 - sd, 0.0, 1.0);
+    if (mask <= 0.001) { discard; }
+    let c = textureSample(tex, samp, in.uv);
+    let a = c.a * in.params.y * mask;
+    return vec4<f32>(c.rgb * a, a);
+}
+"#;
+
 struct TextEntry {
     buf: Buffer,
     width: f32,
@@ -355,6 +430,18 @@ pub struct Renderer {
     shape_buf: wgpu::Buffer,
     shape_capacity: usize,
     shape_count: usize,
+
+    image_pipeline: wgpu::RenderPipeline,
+    image_bgl: wgpu::BindGroupLayout,
+    image_uniform_buf: wgpu::Buffer,
+    image_buf: wgpu::Buffer,
+    image_capacity: usize,
+    image_count: usize,
+    cover_tex: wgpu::Texture,
+    cover_view: wgpu::TextureView,
+    cover_bind_group: wgpu::BindGroup,
+    cover_sampler: wgpu::Sampler,
+    cover_key: Option<u64>,
 
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -631,6 +718,145 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        // ── 封面图片管线 ──
+        let image_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("image_shader"),
+            source: ShaderSource::Wgsl(IMAGE_WGSL.into()),
+        });
+        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("image_layout"),
+            bind_group_layouts: &[Some(&image_bgl)],
+            immediate_size: 0,
+        });
+        let image_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("image_uniform"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cover_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("cover_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let cover_tex = device.create_texture(&TextureDescriptor {
+            label: Some("cover_tex"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let cover_view = cover_tex.create_view(&TextureViewDescriptor::default());
+        let make_cover_bg = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("image_bg"),
+                layout: &image_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: image_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&cover_sampler),
+                    },
+                ],
+            })
+        };
+        let cover_bind_group = make_cover_bg(&cover_view);
+        let image_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("image_pipeline"),
+            layout: Some(&image_layout),
+            vertex: VertexState {
+                module: &image_shader,
+                entry_point: Some("vs"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[Some(VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ImageInstance>() as u64,
+                    step_mode: VertexStepMode::Instance,
+                    attributes: &[
+                        VertexAttribute {
+                            format: VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        VertexAttribute {
+                            format: VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                    ],
+                })],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(premul_blend),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let image_capacity = 16usize;
+        let image_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("image_instances"),
+            size: (image_capacity * std::mem::size_of::<ImageInstance>()) as BufferAddress,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         // ── 文字 ──
         let mut font_system = FontSystem::new();
         // 预热默认字体，减少首帧卡顿
@@ -661,6 +887,17 @@ impl Renderer {
             shape_buf,
             shape_capacity,
             shape_count: 0,
+            image_pipeline,
+            image_bgl,
+            image_uniform_buf,
+            image_buf,
+            image_capacity,
+            image_count: 0,
+            cover_tex,
+            cover_view,
+            cover_bind_group,
+            cover_sampler,
+            cover_key: None,
             font_system,
             swash_cache,
             viewport,
@@ -798,6 +1035,84 @@ impl Renderer {
         self.queue
             .write_buffer(&self.shape_uniform_buf, 0, bytemuck::cast_slice(&shape_u));
 
+        // 封面纹理：仅在曲目封面变化时上传
+        if let Some(cover) = &scene.cover {
+            if self.cover_key != Some(cover.id) && cover.w > 0 && cover.h > 0 {
+                let tex = self.device.create_texture(&TextureDescriptor {
+                    label: Some("cover_tex"),
+                    size: Extent3d {
+                        width: cover.w,
+                        height: cover.h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    &cover.rgba,
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cover.w * 4),
+                        rows_per_image: Some(cover.h),
+                    },
+                    Extent3d {
+                        width: cover.w,
+                        height: cover.h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = tex.create_view(&TextureViewDescriptor::default());
+                self.cover_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("image_bg"),
+                    layout: &self.image_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.image_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.cover_sampler),
+                        },
+                    ],
+                });
+                self.cover_tex = tex;
+                self.cover_view = view;
+                self.cover_key = Some(cover.id);
+            }
+        }
+        let image_u: [f32; 4] = [win_w, win_h, scale, 0.0];
+        self.queue
+            .write_buffer(&self.image_uniform_buf, 0, bytemuck::cast_slice(&image_u));
+        self.image_count = scene.images.len();
+        if !scene.images.is_empty() {
+            if scene.images.len() > self.image_capacity {
+                self.image_capacity = scene.images.len().next_power_of_two();
+                self.image_buf = self.device.create_buffer(&BufferDescriptor {
+                    label: Some("image_instances"),
+                    size: (self.image_capacity * std::mem::size_of::<ImageInstance>()) as BufferAddress,
+                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            self.queue
+                .write_buffer(&self.image_buf, 0, bytemuck::cast_slice(&scene.images));
+        }
+
         // 图形实例（已是物理像素）
         self.shape_count = scene.shapes.len();
         if !scene.shapes.is_empty() {
@@ -843,11 +1158,19 @@ impl Renderer {
                     left: (spec.x * scale + offset_x).round(),
                     top: (spec.y * scale).round(),
                     scale: 1.0,
-                    bounds: TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: win_w as i32,
-                        bottom: win_h as i32,
+                    bounds: match spec.clip {
+                        Some([cx, cy, cw, ch]) => TextBounds {
+                            left: (cx * scale).floor().max(0.0) as i32,
+                            top: (cy * scale).floor().max(0.0) as i32,
+                            right: ((cx + cw) * scale).ceil().min(win_w) as i32,
+                            bottom: ((cy + ch) * scale).ceil().min(win_h) as i32,
+                        },
+                        None => TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: win_w as i32,
+                            bottom: win_h as i32,
+                        },
                     },
                     default_color: Color::rgba(
                         spec.color[0],
@@ -906,6 +1229,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.shape_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.shape_buf.slice(..));
                 pass.draw(0..6, 0..self.shape_count as u32);
+            }
+            if self.image_count > 0 && scene.cover.is_some() {
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_bind_group(0, &self.cover_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.image_buf.slice(..));
+                pass.draw(0..6, 0..self.image_count as u32);
             }
             if !scene.texts.is_empty() {
                 let _ = self.text_renderer.render(&self.atlas, &self.viewport, &mut pass);
