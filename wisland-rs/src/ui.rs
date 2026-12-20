@@ -1040,7 +1040,7 @@ impl Ui {
         let ew = self.sw.x * (1.0 + 0.05 * squash);
         let eh = self.sh.x * (1.0 - 0.14 * squash);
         let cx = WIN_W * 0.5;
-        let bottom = WIN_H;
+        let bottom = WIN_H + 1.0;
         let body = Rect::new(cx - ew * 0.5, bottom - eh, ew, eh);
         let target_h = panel_h_for(self.page, !stash.is_empty());
         let e = ((eh - COMPACT_H) / (target_h - COMPACT_H)).clamp(0.0, 1.0);

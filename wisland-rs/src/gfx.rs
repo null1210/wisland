@@ -163,13 +163,13 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     // 旧版三层半透明描边阴影：宽 24/14/6、alpha 4/7/12，整体下移 1.5px；逐层 SourceOver 叠加
     let sp = in.frag - (u.center + vec2<f32>(0.0, 1.5));
     let sd_s = sd_rbox(sp, u.half, u.radii);
-    let sc1 = clamp(12.0 - sd_s, 0.0, 1.0) * (4.0 / 255.0);
-    let sc2 = clamp(7.0 - sd_s, 0.0, 1.0) * (7.0 / 255.0);
-    let sc3 = clamp(3.0 - sd_s, 0.0, 1.0) * (12.0 / 255.0);
+    let sc1 = clamp(12.5 - sd_s, 0.0, 1.0) * (4.0 / 255.0);
+    let sc2 = clamp(7.5 - sd_s, 0.0, 1.0) * (7.0 / 255.0);
+    let sc3 = clamp(3.5 - sd_s, 0.0, 1.0) * (12.0 / 255.0);
     let sh_a = 1.0 - (1.0 - sc1) * (1.0 - sc2) * (1.0 - sc3);
 
     // 轮廓 1.6px（10,16,32,90）：骑在边界上，外侧半圈也参与合成
-    let outline_cov = clamp(0.8 - abs(sd), 0.0, 1.0) * (90.0 / 255.0);
+    let outline_cov = clamp(1.3 - abs(sd), 0.0, 1.0) * (90.0 / 255.0);
     let outside_a = clamp(outline_cov + sh_a * (1.0 - outline_cov), 0.0, 1.0);
     let outside = vec4<f32>(vec3<f32>(10.0, 16.0, 32.0) / 255.0 * outline_cov, outside_a);
     if (sd >= 1.0) {
@@ -183,45 +183,48 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     let ty = clamp((p.y + u.half.y) / (2.0 * u.half.y), 0.0, 1.0);
     let tx = clamp((p.x + u.half.x) / (2.0 * u.half.x), 0.0, 1.0);
 
-    // 1) 基础玻璃：原背景 + tint + Plus 提亮 + 过亮压暗 + 纵向光泽（旧版 _paint_glass）
+    // 1) 玻璃底：旧版液态主题在 _paint_liquid_edge 的最内圈会把整块面板重新铺一遍清晰背景，
+    //    前面 _paint_glass 的 tint / Plus / 压暗 / 纵向光泽因此全部被覆盖掉；
+    //    最终面板内部看到的只有「原始背景 + 很薄乳白 + 泛光 + 边缘高光」。
+    //    所以折射开启时直接按旧版透镜规则取样背景：内部倍率 1.0008，边缘 12 环最多放大 1.46。
     var col = vec3<f32>(0.08, 0.09, 0.12);
-    if (valid > 0.5) {
+    let lens_on = refr_on > 0.5 && valid > 0.5 && min(wl, hl) >= 120.0;
+    if (lens_on) {
+        let depth = clamp(min(wl, hl) * 0.09, 10.0, 20.0);
+        var ring = 0.0417;
+        if (d < depth) {
+            let t = clamp(1.0 - d / depth, 0.0, 1.0);
+            // 旧版自外向内递减绘制，最后覆盖该点的是「最靠内且仍覆盖它」的那一环：
+            // i = ceil(t*12 - 0.5)，倍率取 (i+0.5)/12。
+            ring = clamp((ceil(t * 12.0 - 0.5) + 0.5) / 12.0, 0.0417, 0.9583);
+        }
+        let s = 1.0 + 0.46 * ring * ring;
+        let uvs = clamp((u.center + p / s) / u.window, vec2<f32>(0.0), vec2<f32>(1.0));
+        col = textureSample(tex, samp, uvs).rgb;
+    } else if (valid > 0.5) {
         let uv0 = clamp((u.center + p) / u.window, vec2<f32>(0.0), vec2<f32>(1.0));
         col = textureSample(tex, samp, uv0).rgb;
         // 主题 tint (236,242,252,10)
         col = mix(col, vec3<f32>(236.0, 242.0, 252.0) / 255.0, 10.0 / 255.0);
-        // Plus 叠层 (13,15,19) —— 提亮而不是刷白，保留背景层次
+        // Plus 叠层 (13,15,19)
         col += (vec3<f32>(13.0, 15.0, 19.0) / 255.0) * (0.45 + 0.55 * k);
         // 背景过亮时压暗，保证白字可读
         let dimf = clamp((lum - 0.38) / 0.62, 0.0, 1.0) * (72.0 / 255.0) * k;
         col = mix(col, vec3<f32>(8.0, 11.0, 18.0) / 255.0, dimf);
-        // 纵向光泽：顶缘 26 → 中段 0 → 底缘 6（旧版 _paint_glass 的顶部玻璃反光）
+        // 纵向光泽（暗色主题顶缘 8）
         var sheen = 0.0;
-        if (ty < 0.5) { sheen = 26.0 * (1.0 - ty * 2.0) / 255.0; }
+        if (ty < 0.5) { sheen = 8.0 * (1.0 - ty * 2.0) / 255.0; }
         else { sheen = 6.0 * ((ty - 0.5) * 2.0) / 255.0; }
         col = mix(col, vec3<f32>(1.0), sheen);
     }
 
-    // 2) 边缘透镜折射：环带内换成放大后的背景（旧版在玻璃底之后重铺，只折射背景本身）
-    // 折射与色散仅在宽高都 ≥120 的展开面板上绘制（旧版 _paint_liquid_edge 的行为）
-    if (refr_on > 0.5 && valid > 0.5 && min(wl, hl) >= 120.0) {
-        let depth = clamp(min(wl, hl) * 0.09, 10.0, 20.0);
-        if (d < depth) {
-            let t = clamp(1.0 - d / depth, 0.0, 1.0);
-            let ring = clamp((floor(t * 12.0) + 0.5) / 12.0, 0.0417, 0.9583);
-            let s = 1.0 + 0.46 * ring * ring;
-            let uvs = clamp((u.center + p / s) / u.window, vec2<f32>(0.0), vec2<f32>(1.0));
-            col = textureSample(tex, samp, uvs).rgb;
-        }
-    }
-
     // 3) 色散：蓝 9px / 暖橙 4px / 青 1.4px 描边只露内侧一半；收起态（高<120）旧版不画
     if (min(wl, hl) >= 120.0) {
-        let a_blue = clamp(4.5 - d, 0.0, 1.0) * (58.0 / 255.0);
+        let a_blue = clamp(5.0 - d, 0.0, 1.0) * (58.0 / 255.0);
         col = mix(col, vec3<f32>(96.0, 168.0, 255.0) / 255.0, a_blue);
-        let a_orange = clamp(2.0 - d, 0.0, 1.0) * (38.0 / 255.0);
+        let a_orange = clamp(2.5 - d, 0.0, 1.0) * (38.0 / 255.0);
         col = mix(col, vec3<f32>(255.0, 146.0, 96.0) / 255.0, a_orange);
-        let a_cyan = clamp(0.7 - d, 0.0, 1.0) * (44.0 / 255.0);
+        let a_cyan = clamp(1.2 - d, 0.0, 1.0) * (44.0 / 255.0);
         col = mix(col, vec3<f32>(150.0, 235.0, 255.0) / 255.0, a_cyan);
     }
 
@@ -240,7 +243,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     col = mix(col, vec3<f32>(1.0), ga * k);
 
     // 四角径向光斑：线性 alpha 衰减（旧版 QRadialGradient）
-    let glf = smoothstep(0.58, 0.72, k);
+    let glf = select(0.0, 1.0, k > 0.6);
     if (glf > 0.001) {
         let lx = p.x / wl + 0.5;
         let ly = p.y / hl + 0.5;
@@ -256,14 +259,14 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, vec3<f32>(1.0), clamp(ca, 0.0, 1.0));
     }
 
-    // 内侧湿润光晕：12px / 5px 描边只露内侧一半
-    let wet1 = clamp(6.0 - d, 0.0, 1.0) * (16.0 / 255.0) * k;
+    // 内侧湿润光晕：12px / 5px 描边只露内侧一半（实心带 + 1px 抗锯齿边）
+    let wet1 = clamp(6.5 - d, 0.0, 1.0) * (16.0 / 255.0) * k;
     col = mix(col, vec3<f32>(1.0), wet1);
-    let wet2 = clamp(2.5 - d, 0.0, 1.0) * (20.0 / 255.0) * k;
+    let wet2 = clamp(3.0 - d, 0.0, 1.0) * (20.0 / 255.0) * k;
     col = mix(col, vec3<f32>(1.0), wet2);
 
     // 内侧暗线：2.6px 描边露内侧一半，alpha 30
-    let dark_line = clamp(1.3 - d, 0.0, 1.0) * (30.0 / 255.0) * k;
+    let dark_line = clamp(1.8 - d, 0.0, 1.0) * (30.0 / 255.0) * k;
     col = mix(col, vec3<f32>(4.0, 8.0, 16.0) / 255.0, dark_line);
 
     // 亮内线：1.3px 描边，纵向渐变 210→120→60（按 k 打折）
@@ -271,7 +274,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     var rim_base = 0.0;
     if (ty < 0.45) { rim_base = mix(210.0, 120.0, ty / 0.45); }
     else { rim_base = mix(120.0, 60.0, (ty - 0.45) / 0.55); }
-    let rim = clamp(0.65 - d, 0.0, 1.0) * (rim_base / 255.0) * hi;
+    let rim = clamp(1.15 - d, 0.0, 1.0) * (rim_base / 255.0) * hi;
     col = mix(col, vec3<f32>(1.0), clamp(rim, 0.0, 1.0));
 
     // 顶缘 specular：只在上半 42%，左右两端淡出（宽 2.6px，露出内侧一半）
@@ -280,7 +283,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         if (tx < 0.22) { spec_a = mix(0.0, 252.0, tx / 0.22); }
         else if (tx < 0.78) { spec_a = mix(252.0, 218.0, (tx - 0.22) / 0.56); }
         else { spec_a = mix(218.0, 0.0, (tx - 0.78) / 0.22); }
-        let spec = clamp(1.3 - d, 0.0, 1.0) * (spec_a / 255.0);
+        let spec = clamp(1.8 - d, 0.0, 1.0) * (spec_a / 255.0);
         col = mix(col, vec3<f32>(1.0), clamp(spec, 0.0, 1.0));
     }
 
@@ -290,12 +293,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         if (tx < 0.30) { bot_a = mix(0.0, 55.0, tx / 0.30); }
         else if (tx < 0.70) { bot_a = mix(55.0, 40.0, (tx - 0.30) / 0.40); }
         else { bot_a = mix(40.0, 0.0, (tx - 0.70) / 0.30); }
-        let bot = clamp(0.8 - d, 0.0, 1.0) * (bot_a / 255.0);
+        let bot = clamp(1.3 - d, 0.0, 1.0) * (bot_a / 255.0);
         col = mix(col, vec3<f32>(1.0), clamp(bot, 0.0, 1.0));
     }
 
     // 外侧轮廓压在玻璃边上（旧版 paintEvent 最后 strokePath 1.6px）
-    col = mix(col, vec3<f32>(10.0, 16.0, 32.0) / 255.0, clamp(0.8 - d, 0.0, 1.0) * (90.0 / 255.0));
+    col = mix(col, vec3<f32>(10.0, 16.0, 32.0) / 255.0, clamp(1.3 - d, 0.0, 1.0) * (90.0 / 255.0));
 
     let body = vec4<f32>(col, 1.0);
     return mix(outside, body, mask);
