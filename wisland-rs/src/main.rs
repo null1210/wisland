@@ -56,6 +56,8 @@ struct State {
     drag_paths_count: usize,
     mouse_down: bool,
     stash_pending: Option<(u64, f32, f32)>,
+    /// 暂存拖出被目标接受后的收尾时刻（延后 20ms 等系统清掉拖拽图标再收起）
+    drag_out_at: Option<Instant>,
     media: media::MediaHandle,
     lyrics_service: lyrics::LyricsService,
     media_snapshot: media::MediaSnapshot,
@@ -184,13 +186,20 @@ impl App {
                     let accepted = drag::start_stash_drag(&item);
                     st.last_tick = Instant::now();
                     if accepted && !st.ui.pinned {
-                        // 拖出成功后主动收起，回到简洁的胶囊态
-                        st.ui.dismiss_stash_box();
-                        st.ui.begin_collapse();
+                        // 拖出成功后让出约一帧，等系统拖拽图标清掉再收起，避免卡片黏在鼠标上
+                        st.drag_out_at = Some(Instant::now() + Duration::from_millis(20));
                     }
                     st.wants_redraw = true;
                     return;
                 }
+            }
+        }
+        if let Some(t) = st.drag_out_at {
+            if now_inst >= t {
+                st.drag_out_at = None;
+                st.ui.dismiss_stash_box();
+                st.ui.begin_collapse();
+                st.wants_redraw = true;
             }
         }
 
@@ -423,7 +432,7 @@ impl App {
         if st.downloads.iter().any(|d| d.active) {
             st.wants_redraw = true;
         }
-        if st.ui.drag_hover || st.ui.box_open.active() {
+        if st.ui.drag_hover || st.ui.box_open.active() || st.drag_out_at.is_some() {
             st.wants_redraw = true;
         }
         if st
@@ -440,6 +449,7 @@ impl App {
             || st
                 .ui
                 .music_animating(now_unix, st.media_snapshot.playing)
+            || st.drag_out_at.is_some()
         {
             Duration::from_millis(16)
         } else {
@@ -766,6 +776,7 @@ impl ApplicationHandler for App {
             drag_paths_count: 0,
             mouse_down: false,
             stash_pending: None,
+            drag_out_at: None,
             _tray: tray,
         });
 

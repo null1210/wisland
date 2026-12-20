@@ -444,6 +444,7 @@ pub struct Renderer {
     cover_key: Option<u64>,
 
     font_system: FontSystem,
+    ui_font: String,
     swash_cache: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
@@ -861,6 +862,41 @@ impl Renderer {
         let mut font_system = FontSystem::new();
         // 预热默认字体，减少首帧卡顿
         let _ = font_system.db_mut();
+        // 全局界面字体：原神汉字 + Whimscape 桌面字体（找不到时回退微软雅黑 UI）
+        let custom_font_path = std::path::Path::new(
+            r"C:\Users\Plume\AppData\Local\Microsoft\Windows\Fonts\原神汉字+Whimscape桌面字体.ttf",
+        );
+        // 字体内部 Typographic Family 名为 HYWenHei（中文名 汉仪文黑），
+        // 这是该 TTF 在 fontdb 中的首选 family 名。
+        let custom_family = "HYWenHei";
+        let fallback_family = "Microsoft YaHei UI";
+        let load_res = font_system.db_mut().load_font_file(custom_font_path);
+        let has_custom = match &load_res {
+            Ok(()) => font_system
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(name, _)| name == custom_family)),
+            Err(e) => {
+                eprintln!("[gfx] 字体文件读取失败: {e}");
+                false
+            }
+        };
+        if load_res.is_ok() && !has_custom {
+            let found: Vec<String> = font_system
+                .db()
+                .faces()
+                .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+                .filter(|n| n.contains("Whimscape") || n.contains("原神") || n.contains("Genshin") || n.contains("HYWenHei") || n.contains("汉仪"))
+                .collect();
+            eprintln!("[gfx] 字体已读入但未匹配到 family={custom_family:?}，候选: {found:?}");
+        }
+        let ui_font = if has_custom {
+            eprintln!("[gfx] 使用全局字体: {custom_family}");
+            custom_family.to_string()
+        } else {
+            eprintln!("[gfx] 未找到原神桌面字体，回退到 {fallback_family}");
+            fallback_family.to_string()
+        };
         let swash_cache = SwashCache::new();
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
@@ -899,6 +935,7 @@ impl Renderer {
             cover_sampler,
             cover_key: None,
             font_system,
+            ui_font,
             swash_cache,
             viewport,
             atlas,
@@ -981,7 +1018,7 @@ impl Renderer {
         buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
             glyphon::cosmic_text::EllipsizeHeightLimit::Lines(1),
         ));
-        let mut attrs = Attrs::new().family(Family::Name("Microsoft YaHei UI"));
+        let mut attrs = Attrs::new().family(Family::Name(self.ui_font.as_str()));
         if spec.bold {
             attrs = attrs.weight(Weight::BOLD);
         }

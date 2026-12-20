@@ -62,6 +62,50 @@ fn media_card_rect() -> Rect {
     Rect::new(166.0, 478.0, 218.0, 176.0)
 }
 
+// ─────────────── 顶部导航 Tab 几何与动画常量 ───────────────
+const NAV_TABS: [(Page, &str); 4] = [
+    (Page::Home, "主页"),
+    (Page::Downloads, "下载"),
+    (Page::Stash, "暂存"),
+    (Page::Settings, "设置"),
+];
+const NAV_Y: f32 = 430.0;
+const NAV_TAB_W: f32 = 64.0;
+const NAV_TAB_H: f32 = 32.0;
+const NAV_GAP: f32 = 4.0;
+/// 悬停切页使用 0ms 定时器：进入导航图标的当帧排入，到期即执行。
+const NAV_ZERO_DELAY_MS: u64 = 0;
+
+fn page_index(page: Page) -> usize {
+    match page {
+        Page::Home => 0,
+        Page::Downloads => 1,
+        Page::Stash => 2,
+        Page::Settings => 3,
+    }
+}
+
+fn nav_tab_rect(index: usize) -> Rect {
+    let total_w = NAV_TABS.len() as f32 * NAV_TAB_W + (NAV_TABS.len() as f32 - 1.0) * NAV_GAP;
+    let start_x = PANEL_X + PANEL_W - 24.0 - total_w;
+    Rect::new(
+        start_x + index as f32 * (NAV_TAB_W + NAV_GAP),
+        NAV_Y,
+        NAV_TAB_W,
+        NAV_TAB_H,
+    )
+}
+
+fn mix_color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        lerp(a[0] as f32, b[0] as f32, t).round() as u8,
+        lerp(a[1] as f32, b[1] as f32, t).round() as u8,
+        lerp(a[2] as f32, b[2] as f32, t).round() as u8,
+        lerp(a[3] as f32, b[3] as f32, t).round() as u8,
+    ]
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -186,6 +230,12 @@ pub struct Ui {
     pub poke: Spring,
     pub box_open: Spring,
     pub page_t: Spring,
+    pub nav_pill: Spring,
+    nav_bounce: [Spring; 4],
+    nav_hover_amt: [Spring; 4],
+    nav_hover_idx: Option<usize>,
+    /// 0ms 定时切页队列：记录页面与到期时间（now + 0ms），下一次调度立即执行
+    pending_nav: Option<(Page, Instant)>,
     pub view_t: Spring,
     pub media_hover: Spring,
 
@@ -240,6 +290,11 @@ impl Ui {
             poke: Spring::new(0.0, 420.0, 0.77),
             box_open: Spring::new(0.0, 520.0, 0.72),
             page_t: Spring::new(1.0, 520.0, 0.95),
+            nav_pill: Spring::new(0.0, 460.0, 0.56),
+            nav_bounce: std::array::from_fn(|_| Spring::new(0.0, 300.0, 0.23)),
+            nav_hover_amt: std::array::from_fn(|_| Spring::new(0.0, 560.0, 0.72)),
+            nav_hover_idx: None,
+            pending_nav: None,
             view_t: Spring::new(1.0, 680.0, 0.95),
             media_hover: Spring::new(0.0, 260.0, 0.6),
             compact_view: CompactView::Clock,
@@ -319,6 +374,11 @@ impl Ui {
         self.expand_started = Some(now);
         self.hover_since = None;
         self.leave_since = None;
+        self.nav_hover_idx = None;
+        self.pending_nav = None;
+        for i in 0..NAV_TABS.len() {
+            self.nav_hover_amt[i].to(0.0, 560.0, 0.72);
+        }
         self.poke.to(0.0, 520.0, 0.95);
         self.sw.to(PANEL_W, 950.0, 0.80);
         self.compact_a.to(0.0, 900.0, 1.0);
@@ -334,6 +394,12 @@ impl Ui {
         self.expand_started = None;
         self.leave_since = None;
         self.hover_since = None;
+        self.nav_hover_idx = None;
+        self.pending_nav = None;
+        for i in 0..NAV_TABS.len() {
+            self.nav_hover_amt[i].to(0.0, 560.0, 0.72);
+            self.nav_bounce[i].to(0.0, 300.0, 0.23);
+        }
         self.sw.to(self.compact_w, 900.0, 0.95);
         self.sh.to(COMPACT_H, 900.0, 0.95);
         self.compact_a.to(1.0, 720.0, 1.0);
@@ -345,9 +411,30 @@ impl Ui {
     pub fn set_page(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            // Q 弹切页：欠阻尼弹簧让页面淡入 + 上浮回弹一次
             self.page_t.x = 0.0;
             self.page_t.v = 0.0;
-            self.page_t.to(1.0, 560.0, 0.95);
+            self.page_t.to(1.0, 580.0, 0.48);
+            // 导航高亮胶囊丝滑滑动并带轻微回弹
+            self.nav_pill.to(page_index(page) as f32, 520.0, 0.54);
+        }
+    }
+
+    /// 排入一次 0ms 定时切页（进入导航图标时调用）
+    fn queue_nav_zero_delay(&mut self, page: Page, now: Instant) {
+        self.pending_nav = Some((
+            page,
+            now + std::time::Duration::from_millis(NAV_ZERO_DELAY_MS),
+        ));
+    }
+
+    /// 触发到期的切页任务（0ms 定时器：排入后下一次调度立即执行）
+    fn flush_nav_zero_delay(&mut self, now: Instant) {
+        if let Some((page, due)) = self.pending_nav {
+            if now >= due {
+                self.pending_nav = None;
+                self.set_page(page);
+            }
         }
     }
 
@@ -363,6 +450,10 @@ impl Ui {
             self.set_page(Page::Stash);
             self.page_t.snap();
             self.page_t.x = 1.0;
+            self.nav_pill.snap();
+            self.nav_pill.x = page_index(Page::Stash) as f32;
+            self.nav_hover_idx = None;
+            self.pending_nav = None;
         }
         let _ = now;
     }
@@ -410,6 +501,32 @@ impl Ui {
                 .map(|(x, y)| media_card_rect().inflate(4.0).contains(x, y))
                 .unwrap_or(false);
         self.media_hover.to(if over_media { 1.0 } else { 0.0 }, 260.0, 0.6);
+
+        // 顶部导航：鼠标滑到哪个 Tab 上就立刻排队切页（0ms 定时器），并触发一次灵动弹跳
+        let hovered_tab = if self.expanded_target && !self.drag_hover {
+            cursor_local.and_then(|(x, y)| {
+                (0..NAV_TABS.len()).find(|&i| nav_tab_rect(i).inflate(2.0).contains(x, y))
+            })
+        } else {
+            None
+        };
+        if hovered_tab != self.nav_hover_idx {
+            for i in 0..NAV_TABS.len() {
+                self.nav_hover_amt[i].to(
+                    if hovered_tab == Some(i) { 1.0 } else { 0.0 },
+                    560.0,
+                    0.72,
+                );
+            }
+            if let Some(i) = hovered_tab {
+                // 弹跳：从 1 弹回 0 的欠阻尼弹簧，先向上跳起再落地回弹
+                self.nav_bounce[i].x = 1.0;
+                self.nav_bounce[i].v = 0.0;
+                self.nav_bounce[i].to(0.0, 300.0, 0.23);
+                self.queue_nav_zero_delay(NAV_TABS[i].0, now);
+            }
+            self.nav_hover_idx = hovered_tab;
+        }
 
         // 小箱子保持打开期间的计时：鼠标停在小箱子上时续期，超时后收起
         if self.stash_box_show && self.stash_count == 0 && !self.drag_hover {
@@ -528,8 +645,16 @@ impl Ui {
         self.content_a.step(dt);
         self.poke.step(dt);
         self.page_t.step(dt);
+        self.nav_pill.step(dt);
+        for i in 0..NAV_TABS.len() {
+            self.nav_bounce[i].step(dt);
+            self.nav_hover_amt[i].step(dt);
+        }
         self.view_t.step(dt);
         self.media_hover.step(dt);
+
+        // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
+        self.flush_nav_zero_delay(now);
 
         // 小箱子完全收起后复位状态
         if !self.stash_box_show && self.stash_box_active && !self.drag_hover && self.box_open.x <= 0.03 {
@@ -547,6 +672,9 @@ impl Ui {
             || self.poke.active()
             || self.box_open.active()
             || self.page_t.active()
+            || self.nav_pill.active()
+            || self.nav_bounce.iter().any(|s| s.active())
+            || self.nav_hover_amt.iter().any(|s| s.active())
             || self.view_t.active()
             || self.media_hover.active()
             || self.expanded_target && !self.perp_started
@@ -726,17 +854,10 @@ impl Ui {
             let drag_box_mode =
                 self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
             let mode = if drag_box_mode {
-                if self.box_open.x < 0.25 {
-                    CompactMode::Clock
-                } else {
-                    CompactMode::DragOpen
-                }
+                // 开箱动画本身用 op 做淡入，去掉 0.25 阈值避免开箱中途内容跳变
+                CompactMode::DragOpen
             } else if stash_box_mode {
-                if self.box_open.x < 0.25 {
-                    CompactMode::Clock
-                } else {
-                    CompactMode::StashTease
-                }
+                CompactMode::StashTease
             } else if downloads.iter().any(|d| d.active) {
                 CompactMode::Download
             } else if self.compact_view == CompactView::Music {
@@ -1256,38 +1377,65 @@ impl Ui {
     ) {
         let oy = p.oy;
         // 顶部导航栏
-        let nav_y = 430.0 + oy;
+        let nav_y = NAV_Y + oy;
         // 品牌标识点
         p.rect(Rect::new(156.0, nav_y + 11.0, 10.0, 10.0), ACCENT, 5.0);
         p.text("Wisland", 173.0, nav_y + 7.5, 13.5, 19.0, true, TEXT, 110.0, 0);
 
-        let tabs = [
-            (Page::Home, "主页"),
-            (Page::Downloads, "下载"),
-            (Page::Stash, "暂存"),
-            (Page::Settings, "设置"),
-        ];
-        let tab_w = 64.0;
-        let tab_h = 32.0;
-        let gap = 4.0;
-        let total_w = tabs.len() as f32 * tab_w + (tabs.len() as f32 - 1.0) * gap;
-        let start_x = PANEL_X + PANEL_W - 24.0 - total_w;
-        for (i, (pg, label)) in tabs.iter().enumerate() {
-            let r = Rect::new(start_x + i as f32 * (tab_w + gap), nav_y, tab_w, tab_h);
+        let tab_w = NAV_TAB_W;
+        let tab_h = NAV_TAB_H;
+        let gap = NAV_GAP;
+        // 悬停柔光底层（随 hover 弹簧放大、淡入）
+        for i in 0..NAV_TABS.len() {
+            let hov = self.nav_hover_amt[i].x.clamp(0.0, 1.3);
+            if hov > 0.01 {
+                let grow = 1.6 * hov;
+                let r = nav_tab_rect(i).inflate(grow);
+                p.rect(
+                    Rect::new(r.x, r.y + oy, r.w, r.h),
+                    [255, 255, 255, (36.0 * hov) as u8],
+                    16.0 + grow,
+                );
+            }
+        }
+        // 选中胶囊：在 Tab 之间丝滑滑动并带 Q 弹回弹
+        let pill_x = nav_tab_rect(0).x + self.nav_pill.x * (tab_w + gap);
+        let pill_r = Rect::new(pill_x, nav_y, tab_w, tab_h);
+        p.rect(pill_r, PILL_LIGHT, 16.0);
+        // 胶囊移动时的柔和高光，让滑动更有液态质感
+        let pill_vel = self.nav_pill.v.clamp(-12.0, 12.0);
+        if pill_vel.abs() > 0.15 {
+            let stretch = (pill_vel.abs() * 0.9).min(10.0);
+            let hx = if pill_vel > 0.0 {
+                pill_x + tab_w - 10.0 - stretch * 0.5
+            } else {
+                pill_x + 10.0 - stretch * 0.5
+            };
+            p.rect(
+                Rect::new(hx, nav_y + 3.0, stretch, tab_h - 6.0),
+                [255, 255, 255, 40],
+                16.0,
+            );
+        }
+
+        for (i, (pg, label)) in NAV_TABS.iter().enumerate() {
+            let r = Rect::new(nav_tab_rect(i).x, nav_y, tab_w, tab_h);
             let active = self.page == *pg;
             let act = Action::Nav(*pg);
-            let hovered = p.hover == Some(act);
-            if active {
-                p.rect(r, PILL_LIGHT, 16.0);
-                p.text(*label, r.cx(), r.y + 7.0, 12.5, 18.0, true, DARK, 60.0, 1);
-            } else {
-                if hovered {
-                    p.rect(r, [255, 255, 255, 34], 16.0);
-                }
-                p.text(*label, r.cx(), r.y + 7.0, 12.5, 18.0, false, TEXT2, 60.0, 1);
-            }
+            // 标签与选中胶囊位置联动：胶囊滑过时颜色从浅白平滑过渡到深色
+            let near = (1.0 - (self.nav_pill.x - i as f32).abs()).clamp(0.0, 1.0);
+            let act_k = smoothstep(0.05, 0.72, near);
+            let col = mix_color(TEXT2, DARK, act_k);
+            // 悬停弹跳：先向上弹起，再落地轻微回弹
+            let bounce = self.nav_bounce[i].x.clamp(-0.42, 1.15);
+            let lift = 5.0 * bounce;
+            let grow = 2.1 * bounce.max(0.0);
+            let fs = 12.5 + grow;
+            let lh = 18.0 + grow * 1.3;
+            let ty = r.y + 7.0 - lift * 0.5 - grow * 0.5;
+            p.text(*label, r.cx(), ty, fs, lh, active || act_k > 0.45, col, 60.0, 1);
             p.hit(r, act);
-            // 状态小圆点
+            // 状态小圆点（跟随弹跳轻微联动）
             let dot = match pg {
                 Page::Downloads if downloads.iter().any(|d| d.active) => Some(ACCENT),
                 Page::Stash if !stash.is_empty() => Some([255, 255, 255, 210]),
@@ -1295,7 +1443,12 @@ impl Ui {
             };
             if let Some(col) = dot {
                 p.rect(
-                    Rect::new(r.x + r.w - 15.0, r.y + 6.0, 5.0, 5.0),
+                    Rect::new(
+                        r.x + r.w - 15.0,
+                        r.y + 6.0 - lift * 0.35,
+                        5.0,
+                        5.0,
+                    ),
                     col,
                     2.5,
                 );
@@ -1308,9 +1461,11 @@ impl Ui {
             0.5,
         );
 
-        // 页面内容淡入 & 轻微上移
-        let pt = self.page_t.x.clamp(0.0, 1.0);
-        let page_alpha = (0.25 + 0.75 * pt) * p.alpha;
+        // 页面内容 Q 弹切换：欠阻尼弹簧淡入 + 上浮回弹（过冲时轻微上探）
+        let raw_pt = self.page_t.x;
+        let pt = raw_pt.clamp(0.0, 1.0);
+        let page_alpha = (0.16 + 0.84 * smoothstep(0.0, 0.88, pt)) * p.alpha;
+        let page_dy = (1.0 - raw_pt) * 13.0;
         let mut pp = Painter {
             shapes: &mut *p.shapes,
             images: &mut *p.images,
@@ -1318,7 +1473,7 @@ impl Ui {
             hits: &mut *p.hits,
             scale,
             alpha: page_alpha,
-            oy: p.oy + (1.0 - pt) * 4.0,
+            oy: p.oy + page_dy,
             hover: p.hover,
         };
 
