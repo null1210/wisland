@@ -31,7 +31,7 @@ fn panel_h_for(page: Page, stash_has_items: bool) -> f32 {
                 196.0
             }
         }
-        Page::Controls => 196.0,
+        Page::Controls => 252.0,
         Page::Settings => 252.0,
     };
     PAD + pref + CONTENT_GAP + NAV_H + (PAD - 2.0)
@@ -85,6 +85,7 @@ pub enum Action {
     BrightnessSlider,
     ToggleWifi,
     ToggleBt,
+    ToggleSysProxy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,8 +155,8 @@ const CTRL_COL_GAP: f32 = 12.0;
 const CTRL_TILE_W: f32 = 270.0;
 const CTRL_SLIDER_H: f32 = 42.0;
 const CTRL_TILE_H: f32 = 54.0;
-const CTRL_TILE_GAP: f32 = 10.0;
 const CTRL_BLOCK_TOP: f32 = 44.0;
+const CTRL_ROW_GAP: f32 = 10.0;
 
 fn controls_content_rect() -> Rect {
     let h = panel_h_for(Page::Controls, false);
@@ -166,10 +167,13 @@ fn controls_content_rect() -> Rect {
 pub fn controls_slider_rects() -> (Rect, Rect) {
     let c = controls_content_rect();
     let left_w = c.w - CTRL_TILE_W - CTRL_COL_GAP;
-    let y = c.y + CTRL_BLOCK_TOP;
+    // 右侧三行磁贴总高 182，左侧两条滑块（各 42 高、间距 12）在其中垂直居中
+    let block_h = CTRL_TILE_H * 3.0 + CTRL_ROW_GAP * 2.0;
+    let sliders_h = CTRL_SLIDER_H * 2.0 + 12.0;
+    let y = c.y + CTRL_BLOCK_TOP + (block_h - sliders_h) * 0.5;
     (
-        Rect::new(c.x, y + 6.0, left_w, CTRL_SLIDER_H),
-        Rect::new(c.x, y + 70.0, left_w, CTRL_SLIDER_H),
+        Rect::new(c.x, y, left_w, CTRL_SLIDER_H),
+        Rect::new(c.x, y + CTRL_SLIDER_H + 12.0, left_w, CTRL_SLIDER_H),
     )
 }
 
@@ -313,6 +317,7 @@ pub struct Ui {
     ctrl_bri: Spring,
     ctrl_wifi: Spring,
     ctrl_bt: Spring,
+    ctrl_proxy: Spring,
 
     // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
     pub compact_view: CompactView,
@@ -390,6 +395,7 @@ impl Ui {
             ctrl_bri: Spring::new(0.0, 520.0, 1.0),
             ctrl_wifi: Spring::new(0.0, 380.0, 0.85),
             ctrl_bt: Spring::new(0.0, 380.0, 0.85),
+            ctrl_proxy: Spring::new(0.0, 380.0, 0.85),
             compact_view: CompactView::Clock,
             compact_w: COMPACT_W,
             lyr_song_key: String::new(),
@@ -825,6 +831,7 @@ impl Ui {
         self.ctrl_bri.to(controls.brightness.unwrap_or(0.0).clamp(0.0, 1.0), 520.0, 1.0);
         self.ctrl_wifi.to(if controls.wifi_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_bt.to(if controls.bt_on { 1.0 } else { 0.0 }, 380.0, 0.85);
+        self.ctrl_proxy.to(if controls.sysproxy_on { 1.0 } else { 0.0 }, 380.0, 0.85);
 
         // 步进所有弹簧
         self.box_open.step(dt);
@@ -848,6 +855,7 @@ impl Ui {
         self.ctrl_bri.step(dt);
         self.ctrl_wifi.step(dt);
         self.ctrl_bt.step(dt);
+        self.ctrl_proxy.step(dt);
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -879,6 +887,7 @@ impl Ui {
             || self.ctrl_bri.active()
             || self.ctrl_wifi.active()
             || self.ctrl_bt.active()
+            || self.ctrl_proxy.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -2236,14 +2245,10 @@ fn paint_home(
         } else {
             "未检测到 · 点击打开设置"
         };
+        let tile_row = CTRL_TILE_H + CTRL_ROW_GAP;
         draw_control_tile(
             p,
-            Rect::new(
-                tile_x,
-                tile_y + CTRL_TILE_H + CTRL_TILE_GAP,
-                CTRL_TILE_W,
-                CTRL_TILE_H,
-            ),
+            Rect::new(tile_x, tile_y + tile_row, CTRL_TILE_W, CTRL_TILE_H),
             "\u{E702}",
             "蓝牙",
             bt_sub,
@@ -2251,6 +2256,27 @@ fn paint_home(
             controls.bt_available,
             Action::ToggleBt,
         );
+
+        // 系统代理（对齐旧版：检测到 Clash Verge / mihomo 运行时出现，或系统代理仍开着时保留以便关闭）
+        if controls.clash_running || controls.sysproxy_on {
+            let proxy_sub = if controls.sysproxy_on {
+                "已开启"
+            } else if controls.clash_running {
+                "已关闭"
+            } else {
+                "Clash 未运行"
+            };
+            draw_control_tile(
+                p,
+                Rect::new(tile_x, tile_y + tile_row * 2.0, CTRL_TILE_W, CTRL_TILE_H),
+                "\u{E774}",
+                "系统代理",
+                proxy_sub,
+                self.ctrl_proxy.x,
+                controls.clash_running || controls.sysproxy_on,
+                Action::ToggleSysProxy,
+            );
+        }
     }
 
     fn paint_settings(&self, p: &mut Painter, panel: Rect) {

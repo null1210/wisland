@@ -22,6 +22,10 @@ pub struct ControlsState {
     pub wifi_available: bool,
     pub bt_on: bool,
     pub bt_available: bool,
+    /// Windows 系统代理（Internet Settings ProxyEnable）是否开启
+    pub sysproxy_on: bool,
+    /// 是否检测到 Clash Verge / mihomo 系客户端正在运行
+    pub clash_running: bool,
 }
 
 impl Default for ControlsState {
@@ -36,6 +40,8 @@ impl Default for ControlsState {
             wifi_available: false,
             bt_on: false,
             bt_available: false,
+            sysproxy_on: false,
+            clash_running: false,
         }
     }
 }
@@ -47,6 +53,7 @@ pub struct ControlsHandle {
     audio_tx: mpsc::Sender<AudioCmd>,
     bright_tx: mpsc::Sender<BrightCmd>,
     radio_tx: mpsc::Sender<RadioCmd>,
+    proxy_tx: mpsc::Sender<ProxyCmd>,
 }
 
 enum AudioCmd {
@@ -66,6 +73,11 @@ enum RadioCmd {
     Refresh,
 }
 
+enum ProxyCmd {
+    Set(bool),
+    Refresh,
+}
+
 impl ControlsHandle {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(ControlsState::default()));
@@ -73,6 +85,7 @@ impl ControlsHandle {
         let (audio_tx, audio_rx) = mpsc::channel();
         let (bright_tx, bright_rx) = mpsc::channel();
         let (radio_tx, radio_rx) = mpsc::channel();
+        let (proxy_tx, proxy_rx) = mpsc::channel();
 
         {
             let state = state.clone();
@@ -98,6 +111,14 @@ impl ControlsHandle {
                 .spawn(move || radio_thread(state, version, radio_rx))
                 .ok();
         }
+        {
+            let state = state.clone();
+            let version = version.clone();
+            std::thread::Builder::new()
+                .name("wisland-proxy".into())
+                .spawn(move || proxy_thread(state, version, proxy_rx))
+                .ok();
+        }
 
         Self {
             state,
@@ -105,6 +126,7 @@ impl ControlsHandle {
             audio_tx,
             bright_tx,
             radio_tx,
+            proxy_tx,
         }
     }
 
@@ -162,10 +184,17 @@ impl ControlsHandle {
         let _ = self.radio_tx.send(RadioCmd::SetBt(on));
     }
 
+    pub fn toggle_sysproxy(&self) {
+        let on = self.state.lock().map(|s| !s.sysproxy_on).unwrap_or(false);
+        self.edit(|s| s.sysproxy_on = on);
+        let _ = self.proxy_tx.send(ProxyCmd::Set(on));
+    }
+
     pub fn refresh(&self) {
         let _ = self.audio_tx.send(AudioCmd::Refresh);
         let _ = self.bright_tx.send(BrightCmd::Refresh);
         let _ = self.radio_tx.send(RadioCmd::Refresh);
+        let _ = self.proxy_tx.send(ProxyCmd::Refresh);
     }
 }
 
@@ -608,6 +637,7 @@ fn brightness_thread(
 
     let mut pending: Option<u8> = None;
     let mut due: Option<Instant> = None;
+    let mut last_probe = Instant::now();
     loop {
         let wait = due
             .map(|d| d.saturating_duration_since(Instant::now()))
@@ -631,6 +661,19 @@ fn brightness_thread(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        // 开机刚启动时 WMI/显示器可能还没就绪：读不到亮度就隔几秒再探测一次
+        if initial.is_none() && pending.is_none() && last_probe.elapsed() >= Duration::from_secs(3) {
+            last_probe = Instant::now();
+            let (v, ddc) = read_brightness();
+            if v.is_some() {
+                initial = v;
+                use_ddc = ddc;
+                publish(&state, &version, |s| {
+                    s.brightness = v;
+                    s.brightness_ready = true;
+                });
+            }
         }
         if let (Some(v), Some(t)) = (pending, due) {
             if Instant::now() >= t {
@@ -826,6 +869,239 @@ fn radio_thread(state: Arc<Mutex<ControlsState>>, version: Arc<AtomicU64>, rx: m
     radio::run(state, version, rx);
 }
 
+// ───────────────────────────── 系统代理（Clash Verge） ─────────────────────────────
+
+fn parse_proxy_port(text: &str) -> Option<u16> {
+    let mut mixed: Option<u16> = None;
+    let mut plain: Option<u16> = None;
+    for raw in text.lines() {
+        if raw.starts_with(' ') || raw.starts_with('\t') || raw.trim_start().starts_with('#') {
+            continue;
+        }
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let parse = |prefix: &str| -> Option<u16> {
+            line.strip_prefix(prefix)
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p > 0)
+        };
+        if let Some(p) = parse("mixed-port:") {
+            mixed = Some(p);
+        } else if let Some(p) = parse("port:") {
+            plain = Some(p);
+        }
+    }
+    mixed.or(plain)
+}
+
+fn clash_proxy_port() -> u16 {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("APPDATA") {
+        dirs.push(std::path::PathBuf::from(p).join("io.github.clash-verge-rev.clash-verge-rev"));
+        dirs.push(std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("mihomo-party"));
+    }
+    if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(p).join("io.github.clash-verge-rev.clash-verge-rev"));
+    }
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        dirs.push(std::path::PathBuf::from(p).join(".config").join("clash"));
+    }
+    for dir in dirs {
+        for file in ["config.yaml", "clash-verge.yaml", "config.yml", "verge.yaml"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                if let Some(p) = parse_proxy_port(&text) {
+                    return p;
+                }
+            }
+        }
+    }
+    7897
+}
+
+mod sysproxy {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    #[link(name = "wininet")]
+    unsafe extern "system" {
+        fn InternetSetOptionW(
+            hinternet: *mut c_void,
+            dwoption: u32,
+            lpbuffer: *mut c_void,
+            dwbufferlength: u32,
+        ) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn notify_wininet() {
+        unsafe {
+            // INTERNET_OPTION_SETTINGS_CHANGED = 39, INTERNET_OPTION_REFRESH = 37
+            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+        }
+    }
+
+    pub fn read_enabled() -> bool {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let key = wide(INET_KEY);
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let name = wide("ProxyEnable");
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let res = RegQueryValueExW(
+                hkey,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            res == ERROR_SUCCESS && ty == REG_DWORD && val != 0
+        }
+    }
+
+    pub fn write_enabled(enable: bool, port: u16) -> bool {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let key = wide(INET_KEY);
+            let want = KEY_READ | KEY_SET_VALUE;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, want, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let name_enable = wide("ProxyEnable");
+            let val: u32 = if enable { 1 } else { 0 };
+            let bytes = val.to_ne_bytes();
+            let mut ok = RegSetValueExW(
+                hkey,
+                PCWSTR(name_enable.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&bytes),
+            ) == ERROR_SUCCESS;
+            if enable && ok {
+                let name_server = wide("ProxyServer");
+                let server = wide(&format!("127.0.0.1:{port}"));
+                let server_bytes = std::slice::from_raw_parts(
+                    server.as_ptr() as *const u8,
+                    server.len() * std::mem::size_of::<u16>(),
+                );
+                ok = RegSetValueExW(
+                    hkey,
+                    PCWSTR(name_server.as_ptr()),
+                    None,
+                    REG_SZ,
+                    Some(server_bytes),
+                ) == ERROR_SUCCESS;
+            }
+            let _ = RegCloseKey(hkey);
+            if ok {
+                notify_wininet();
+            }
+            ok
+        }
+    }
+}
+
+fn clash_pipe_present() -> bool {
+    if let Ok(rd) = std::fs::read_dir(r"\\.\pipe") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("verge-mihomo") && !name.starts_with("clash-verge-service") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn local_port_open(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn publish_proxy_state(
+    state: &Arc<Mutex<ControlsState>>,
+    version: &Arc<AtomicU64>,
+    enabled: bool,
+    running: bool,
+) {
+    publish(state, version, |s| {
+        s.sysproxy_on = enabled;
+        s.clash_running = running;
+    });
+}
+
+fn proxy_thread(
+    state: Arc<Mutex<ControlsState>>,
+    version: Arc<AtomicU64>,
+    rx: mpsc::Receiver<ProxyCmd>,
+) {
+    let mut port = clash_proxy_port();
+    let mut port_at = Instant::now();
+    let mut last_poll = Instant::now();
+    let poll = |port: u16| {
+        let enabled = sysproxy::read_enabled();
+        let running = clash_pipe_present() || local_port_open(port);
+        debug_log(format!(
+            "proxy poll enabled={enabled} clash_running={running} port={port}"
+        ));
+        publish_proxy_state(&state, &version, enabled, running);
+    };
+    poll(port);
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(600)) {
+            Ok(ProxyCmd::Set(enable)) => {
+                if port_at.elapsed() >= Duration::from_secs(10) {
+                    port = clash_proxy_port();
+                    port_at = Instant::now();
+                }
+                let ok = sysproxy::write_enabled(enable, port);
+                debug_log(format!("proxy set enable={enable} port={port} -> {ok}"));
+                let real = sysproxy::read_enabled();
+                let running = clash_pipe_present() || local_port_open(port);
+                publish_proxy_state(&state, &version, real, running);
+                last_poll = Instant::now();
+            }
+            Ok(ProxyCmd::Refresh) => {
+                port = clash_proxy_port();
+                port_at = Instant::now();
+                poll(port);
+                last_poll = Instant::now();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if last_poll.elapsed() >= Duration::from_secs(3) {
+            if port_at.elapsed() >= Duration::from_secs(15) {
+                port = clash_proxy_port();
+                port_at = Instant::now();
+            }
+            poll(port);
+            last_poll = Instant::now();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,6 +1112,14 @@ mod tests {
         assert!(!s.audio_ready);
         assert!(s.brightness.is_none());
         assert!(s.volume >= 0.0 && s.volume <= 1.0);
+    }
+
+    #[test]
+    fn proxy_port_parse_prefers_mixed_port() {
+        assert_eq!(parse_proxy_port("mixed-port: 7897\nport: 7899\n"), Some(7897));
+        assert_eq!(parse_proxy_port("port: 7899\n"), Some(7899));
+        assert_eq!(parse_proxy_port("tun:\n  enable: false\n  port: 1\n"), None);
+        assert_eq!(parse_proxy_port("mixed-port: 0\n"), None);
     }
 
     #[test]

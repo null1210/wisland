@@ -169,6 +169,9 @@ impl App {
             Action::ToggleBt => {
                 toggle_bt(st);
             }
+            Action::ToggleSysProxy => {
+                toggle_sysproxy(st);
+            }
         }
     }
 
@@ -631,6 +634,15 @@ fn toggle_bt(st: &mut State) {
             st.config.save(&st.data_dir);
         }
         st.ui.begin_collapse();
+        st.wants_redraw = true;
+    }
+}
+
+fn toggle_sysproxy(st: &mut State) {
+    // 只有 Clash/mihomo 正在运行，或系统代理当前开着（允许关闭）时才响应
+    if st.controls_state.clash_running || st.controls_state.sysproxy_on {
+        st.controls.toggle_sysproxy();
+        sync_controls(st);
         st.wants_redraw = true;
     }
 }
