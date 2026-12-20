@@ -229,6 +229,41 @@ pub struct BackdropFrame {
     pub pixels: Vec<u8>,
     /// 平均亮度 0..1，用于白字压暗
     pub lum: f32,
+    /// 6×4 网格局部亮度（行优先），用于自适应文字墨色（旧版 _bg_lum）
+    pub lums: [f32; LUM_COLS * LUM_ROWS],
+}
+
+pub const LUM_COLS: usize = 6;
+pub const LUM_ROWS: usize = 4;
+
+/// 从半分辨率背景像素计算 6×4 局部平均亮度（感知亮度 0..1）。
+pub fn compute_lum_grid(px: &[u8], w: usize, h: usize) -> [f32; LUM_COLS * LUM_ROWS] {
+    let mut grid = [0.0f32; LUM_COLS * LUM_ROWS];
+    if w == 0 || h == 0 {
+        return grid;
+    }
+    for gy in 0..LUM_ROWS {
+        let y0 = gy * h / LUM_ROWS;
+        let y1 = ((gy + 1) * h / LUM_ROWS).max(y0 + 1).min(h);
+        for gx in 0..LUM_COLS {
+            let x0 = gx * w / LUM_COLS;
+            let x1 = ((gx + 1) * w / LUM_COLS).max(x0 + 1).min(w);
+            let mut sum = 0.0f32;
+            let mut n = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    let b = px[i] as f32 / 255.0;
+                    let g = px[i + 1] as f32 / 255.0;
+                    let r = px[i + 2] as f32 / 255.0;
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    n += 1;
+                }
+            }
+            grid[gy * LUM_COLS + gx] = if n > 0 { sum / n as f32 } else { 0.0 };
+        }
+    }
+    grid
 }
 
 pub struct BackdropCapture {
@@ -253,13 +288,29 @@ impl BackdropCapture {
         let hwnd_val = hwnd.0 as isize;
         std::thread::spawn(move || {
             let mut seq = 0u64;
+            // 类似旧版 0.25s 交叉淡入：按时间间隔把新画面平滑混进上一帧，
+            // 避免背景切换硬跳、也让展开/移动时玻璃里的背景连续顺滑。
+            let mut prev: Option<(std::time::Instant, Vec<u8>)> = None;
             while !paused2.load(Ordering::Relaxed) {
                 let rx = region2.x.load(Ordering::Relaxed);
                 let ry = region2.y.load(Ordering::Relaxed);
                 let rw = region2.w.load(Ordering::Relaxed);
                 let rh = region2.h.load(Ordering::Relaxed);
                 if rw > 8 && rh > 8 {
-                    if let Some(frame) = capture_region(hwnd_val as *mut c_void, rx, ry, rw, rh, seq) {
+                    if let Some(mut frame) = capture_region(hwnd_val as *mut c_void, rx, ry, rw, rh, seq) {
+                        if let Some((t0, old)) = prev.as_ref() {
+                            if old.len() == frame.pixels.len() {
+                                // 间隔越长混合系数越接近 1（空闲 0.9s 后几乎直接换成新画面，不拖影）
+                                let secs = t0.elapsed().as_secs_f32();
+                                let blend = 1.0 - (-secs / 0.09).exp();
+                                for (n, p) in frame.pixels.iter_mut().zip(old.iter()) {
+                                    let v = *p as f32 + (*n as f32 - *p as f32) * blend;
+                                    *n = v.round().clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                        prev = Some((std::time::Instant::now(), frame.pixels.clone()));
+                        frame.lums = compute_lum_grid(&frame.pixels, frame.w, frame.h);
                         seq += 1;
                         if let Ok(mut g) = latest2.lock() {
                             *g = Some(frame);
@@ -306,7 +357,6 @@ fn capture_region(hwnd_raw: *mut c_void, x: i32, y: i32, w: i32, h: i32, seq: u6
         let hwnd = HWND(hwnd_raw);
         // 仅在截取这一瞬间排除自己，截完立刻恢复（窗口本身仍可被其它截图/录屏看到）
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        std::thread::sleep(Duration::from_millis(12));
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -376,12 +426,14 @@ fn capture_region(hwnd_raw: *mut c_void, x: i32, y: i32, w: i32, h: i32, seq: u6
             // 两次 3x3 均值模糊（可分离实现，比逐邻域快）
             box_blur_3x3(&mut rgba, sw, sh);
             box_blur_3x3(&mut rgba, sw, sh);
+            let lums = compute_lum_grid(&rgba, sw, sh);
             return Some(BackdropFrame {
                 seq,
                 w: sw,
                 h: sh,
                 pixels: rgba,
                 lum,
+                lums,
             });
         }
         SelectObject(mem_dc, old);

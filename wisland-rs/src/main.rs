@@ -41,6 +41,7 @@ struct State {
     pending_backdrop: Option<platform::BackdropFrame>,
     backdrop_seq: u64,
     lum: f32,
+    lums: [f32; 24],
     cursor_local: Option<(f32, f32)>,
     last_cursor_local: Option<(f32, f32)>,
     scale: f32,
@@ -137,9 +138,9 @@ impl App {
                 st.wants_redraw = true;
             }
             Action::SeekZone => {
-                // 主页播放卡进度条：x 范围 180..370（宽 190）
-                let lx = st.cursor_local.map(|c| c.0).unwrap_or(180.0);
-                let pct = ((lx - 180.0) / 190.0).clamp(0.0, 1.0) as f64;
+                // 主页播放卡进度条：对齐旧版 MediaCard（x 152..332，宽 180）
+                let lx = st.cursor_local.map(|c| c.0).unwrap_or(152.0);
+                let pct = ui::seek_fraction(lx);
                 let dur = st.media_snapshot.duration;
                 if st.media_snapshot.has_session && dur > 0.05 {
                     st.media.send(media::MediaCommand::Seek(pct * dur));
@@ -395,9 +396,9 @@ impl App {
         };
         let urgent = st.ui.animating() || st.ui.drag_hover || st.ui.box_open.active();
         let cap_ms = if urgent {
-            110
+            52
         } else if near_island || st.downloads.iter().any(|d| d.active) {
-            320
+            240
         } else {
             900
         };
@@ -412,6 +413,7 @@ impl App {
                 if frame.seq != st.backdrop_seq {
                     st.backdrop_seq = frame.seq;
                     st.lum = frame.lum;
+                    st.lums = frame.lums;
                     st.pending_backdrop = Some(frame.clone());
                     st.wants_redraw = true;
                 }
@@ -534,6 +536,7 @@ impl State {
             &self.downloads,
             &self.stash.items,
             self.lum,
+            &self.lums,
             self.scale,
             &self.media_snapshot,
             self.lyrics.as_ref(),
@@ -761,6 +764,7 @@ impl ApplicationHandler for App {
             pending_backdrop: None,
             backdrop_seq: 0,
             lum: 0.25,
+            lums: [0.25; 24],
             cursor_local: None,
             last_cursor_local: None,
             scale,
