@@ -4,12 +4,16 @@ use crate::gfx::{CoverData, GlassParams, ImageInstance, Scene, ShapeInstance, Te
 use crate::lyrics::Lyrics;
 use crate::media::MediaSnapshot;
 use crate::model::{format_bytes, truncate_chars, DownloadItem};
-use std::time::Instant;
+use crate::wechat::WeChatMessage;
+use std::time::{Duration, Instant};
 
 pub const WIN_W: f32 = 900.0;
 pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
 pub const COMPACT_H: f32 = 36.0;
+const MSG_COMPACT_W: f32 = 348.0;
+const MSG_DETAIL_H: f32 = 112.0;
+const WECHAT: [u8; 4] = [7, 193, 96, 255];
 pub const PANEL_W: f32 = 640.0;
 /// 旧版布局常量：左右/上 12、底部 10、内容与导航间距 8、导航高 36。
 const PAD: f32 = 12.0;
@@ -72,7 +76,7 @@ pub enum Action {
     Nav(Page),
     TogglePin,
     ToggleRefraction,
-    Collapse,
+    GoHome,
     Quit,
     OpenDataDir,
     RemoveStash(u64),
@@ -369,23 +373,130 @@ fn draw_note(p: &mut Painter, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
     );
 }
 
+fn char_estimate_width(c: char, size: f32) -> f32 {
+    let f = if c.is_ascii() {
+        if c == ' ' {
+            0.32
+        } else if c.is_ascii_uppercase() {
+            0.66
+        } else {
+            0.56
+        }
+    } else {
+        1.0
+    };
+    f * size
+}
+
+fn truncate_to_width(text: &str, size: f32, max_w: f32) -> String {
+    if estimate_text_width(text, size) <= max_w {
+        return text.to_string();
+    }
+    let ell_w = char_estimate_width('…', size);
+    let mut out = String::new();
+    let mut w = 0.0f32;
+    for c in text.chars() {
+        let cw = char_estimate_width(c, size);
+        if w + cw + ell_w > max_w {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn append_ellipsis_to_fit(text: &str, size: f32, max_w: f32) -> String {
+    let ell_w = char_estimate_width('…', size);
+    let mut out = String::new();
+    let mut w = 0.0f32;
+    for c in text.chars() {
+        let cw = char_estimate_width(c, size);
+        if w + cw + ell_w > max_w {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// 按估算宽度把正文折成最多 max_lines 行；放不下时末行补省略号。
+fn wrap_text_lines(text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let max_w = max_w.max(20.0);
+    let mut cur = String::new();
+    let mut cur_w = 0.0f32;
+    let mut truncated = false;
+    for c in text.chars() {
+        if c == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+        let cw = char_estimate_width(c, size);
+        if cur_w + cw > max_w && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+        }
+        cur.push(c);
+        cur_w += cw;
+    }
+    if lines.len() < max_lines {
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    } else if truncated || !cur.is_empty() {
+        if let Some(last) = lines.last_mut() {
+            *last = append_ellipsis_to_fit(last, size, max_w);
+        }
+    }
+    lines
+}
+
+/// 把 Unix 时间戳转成本地 HH:MM（用当前系统时区偏移换算，足够用于卡片显示）。
+fn hm_of_unix(ts: f64) -> (u16, u16) {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    let now_local = st.wHour as f64 * 3600.0
+        + st.wMinute as f64 * 60.0
+        + st.wSecond as f64
+        + st.wMilliseconds as f64 / 1000.0;
+    let now_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let utc_day = now_utc.rem_euclid(86400.0);
+    let mut offset = now_local - utc_day;
+    while offset > 43200.0 {
+        offset -= 86400.0;
+    }
+    while offset < -43200.0 {
+        offset += 86400.0;
+    }
+    let local = (ts + offset).rem_euclid(86400.0);
+    let h = (local / 3600.0).floor() as u16;
+    let m = ((local % 3600.0) / 60.0).floor() as u16;
+    (h.min(23), m.min(59))
+}
+
 /// 估算文本宽度（用于歌词最长句宽度与跑马灯判断，无需测量字体）
 fn estimate_text_width(s: &str, size: f32) -> f32 {
     let mut w = 0.0f32;
     for c in s.chars() {
-        w += if c.is_ascii() {
-            if c == ' ' {
-                0.32
-            } else if c.is_ascii_uppercase() {
-                0.66
-            } else {
-                0.56
-            }
-        } else {
-            1.0
-        };
+        w += char_estimate_width(c, size);
     }
-    w * size
+    w
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -421,6 +532,7 @@ pub enum CompactMode {
     DragOpen,
     StashTease,
     Music,
+    Message,
 }
 
 pub struct Ui {
@@ -466,6 +578,13 @@ pub struct Ui {
     // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
     pub compact_view: CompactView,
     pub compact_w: f32,
+    // 微信新消息预览（收起态）
+    pub unread_wechat: u32,
+    pub msg: Option<WeChatMessage>,
+    pub msg_hover: bool,
+    msg_prev_view: Option<CompactView>,
+    msg_until: Option<Instant>,
+    msg_queued: Option<(WeChatMessage, Instant)>,
     lyr_song_key: String,
     lyr_idx: i32,
     lyr_prev: String,
@@ -487,6 +606,10 @@ pub struct Ui {
     // 拖拽/暂存提示
     pub drag_hover: bool,
     pub drag_count: usize,
+    /// 主按键按住胶囊准备拖动 / 正在移动窗口：暂停悬停展开
+    pub drag_hold: bool,
+    /// 拖动窗口松手后，光标离开胶囊范围前不再自动悬停展开
+    hover_lock: bool,
     pub stash_tease_until: Option<Instant>,
     pub stash_box_show: bool,
     pub stash_box_active: bool,
@@ -547,6 +670,12 @@ impl Ui {
             menu_grace_until: None,
             compact_view: CompactView::Clock,
             compact_w: COMPACT_W,
+            unread_wechat: 0,
+            msg: None,
+            msg_hover: false,
+            msg_prev_view: None,
+            msg_until: None,
+            msg_queued: None,
             lyr_song_key: String::new(),
             lyr_idx: -2,
             lyr_prev: String::new(),
@@ -564,6 +693,8 @@ impl Ui {
             leave_since: None,
             drag_hover: false,
             drag_count: 0,
+            drag_hold: false,
+            hover_lock: false,
             stash_tease_until: None,
             stash_box_show: false,
             stash_box_active: false,
@@ -639,6 +770,8 @@ impl Ui {
                 return Rect::new(x0, y0, x1 - x0, y1 - y0);
             }
             panel
+        } else if self.msg.is_some() {
+            self.msg_zone().inflate(6.0)
         } else if self.drag_hover || self.box_open.x > 0.02 {
             let h = 36.0 + 80.0;
             let w = self.compact_w.max(COMPACT_W) + 48.0;
@@ -668,6 +801,7 @@ impl Ui {
         if self.expanded_target {
             return;
         }
+        self.dismiss_msg_preview();
         self.expanded_target = true;
         self.stash_box_show = false;
         self.stash_box_active = false;
@@ -790,6 +924,7 @@ impl Ui {
 
     pub fn on_files_hovered(&mut self, count: usize, now: Instant) {
         let was = self.drag_hover;
+        self.dismiss_msg_preview();
         self.drag_hover = true;
         self.drag_count = count;
         self.stash_box_show = false;
@@ -814,6 +949,7 @@ impl Ui {
     }
 
     pub fn on_files_dropped(&mut self) {
+        self.dismiss_msg_preview();
         self.drag_hover = false;
         self.drag_count = 0;
         // 收起态：拖入后保持小箱子打开，展示最近暂存条目供继续拖拽
@@ -821,6 +957,69 @@ impl Ui {
         self.stash_box_active = true;
         self.stash_tease_until = Some(Instant::now() + std::time::Duration::from_millis(8000));
         self.tick_drag_box();
+    }
+
+    // ─────────────── 微信新消息预览 ───────────────
+
+    pub fn msg_preview_active(&self) -> bool {
+        self.msg.is_some()
+    }
+
+    pub fn lock_hover_until_leave(&mut self) {
+        self.hover_lock = true;
+        self.hover_since = None;
+        self.poke.to(0.0, 430.0, 0.95);
+    }
+
+    /// 新微信消息到达：收起态切到消息预览；展开态先暂存，等收起后再按 8 秒规则提示。
+    pub fn on_wechat_message(&mut self, msg: WeChatMessage, now: Instant) {
+        if self.expanded_target || self.pinned {
+            self.msg_queued = Some((msg, now));
+            return;
+        }
+        self.start_msg_preview(msg, now);
+    }
+
+    fn start_msg_preview(&mut self, msg: WeChatMessage, now: Instant) {
+        if self.msg.is_none() {
+            self.msg_prev_view = Some(self.compact_view);
+        }
+        self.msg = Some(msg);
+        self.msg_hover = false;
+        self.msg_until = Some(now + Duration::from_secs(8));
+        self.msg_queued = None;
+        self.hover_since = None;
+        self.leave_since = None;
+        self.view_t.x = 0.0;
+        self.view_t.v = 0.0;
+        self.view_t.to(1.0, 680.0, 0.95);
+    }
+
+    pub fn dismiss_msg_preview(&mut self) {
+        if self.msg.take().is_some() {
+            if let Some(prev) = self.msg_prev_view.take() {
+                self.compact_view = prev;
+            }
+            self.msg_hover = false;
+            self.msg_until = None;
+            self.view_t.x = 0.0;
+            self.view_t.v = 0.0;
+            self.view_t.to(1.0, 680.0, 0.95);
+        }
+    }
+
+    pub fn clear_wechat_unread(&mut self) {
+        self.unread_wechat = 0;
+    }
+
+    fn msg_zone(&self) -> Rect {
+        Rect::new(
+            (WIN_W - MSG_COMPACT_W) * 0.5,
+            WIN_H - (COMPACT_H + MSG_DETAIL_H),
+            MSG_COMPACT_W,
+            COMPACT_H + MSG_DETAIL_H,
+        )
+        .inflate(2.0)
     }
 
     /// 每帧逻辑更新：传入光标本地坐标（逻辑像素）
@@ -848,6 +1047,57 @@ impl Ui {
             }
         }
         let active_downloads = downloads.iter().any(|d| d.active);
+
+        // 收起态微信新消息预览：展开中先压入队列，收起后 30 秒内再提示
+        if self.drag_hover && self.msg.is_some() {
+            self.dismiss_msg_preview();
+        }
+        if !self.expanded_target && self.msg.is_none() && self.msg_queued.is_some() {
+            let show = self
+                .msg_queued
+                .as_ref()
+                .map(|(_, t)| now.duration_since(*t).as_secs_f32() <= 30.0)
+                .unwrap_or(false);
+            if !show {
+                self.msg_queued = None;
+            } else if !self.drag_hover
+                && !self.stash_box_show
+                && !self.stash_box_active
+                && self.box_open.x < 0.05
+            {
+                if let Some((msg, _)) = self.msg_queued.take() {
+                    self.start_msg_preview(msg, now);
+                }
+            }
+        }
+
+        // 消息预览悬停：暂停自动收回倒计时并展开正文；移开后最多再停留 3 秒
+        let msg_visible = self.msg.is_some()
+            && !self.expanded_target
+            && !self.drag_hover
+            && !self.stash_box_show
+            && !self.stash_box_active
+            && self.box_open.x < 0.05
+            && self.box_open.target < 0.05;
+        if msg_visible {
+            let hovering = cursor_local
+                .map(|(x, y)| self.msg_zone().contains(x, y))
+                .unwrap_or(false);
+            if hovering {
+                self.msg_hover = true;
+                self.msg_until = None;
+            } else if self.msg_hover {
+                self.msg_hover = false;
+                self.msg_until = Some(now + Duration::from_millis(3000));
+            }
+            if let Some(until) = self.msg_until {
+                if now >= until {
+                    self.dismiss_msg_preview();
+                }
+            }
+        } else if self.msg_hover {
+            self.msg_hover = false;
+        }
 
         // 音乐视图宽度 & 歌词换行动画状态
         self.compact_w = self.compact_music_width(media, lyrics);
@@ -966,15 +1216,21 @@ impl Ui {
                 }
             }
         } else {
-            // 暂存小箱子打开期间不触发悬停展开，避免打断拖出操作
-            let box_blocking =
-                self.stash_box_show || self.stash_box_active || self.box_open.x > 0.02;
+            // 暂存小箱子 / 消息预览打开期间不触发悬停展开，避免打断查看与拖出操作
+            let box_blocking = self.stash_box_show
+                || self.stash_box_active
+                || self.box_open.x > 0.02
+                || self.msg.is_some();
             let zone = if box_blocking {
                 Rect::new(-1.0e6, -1.0e6, 1.0, 1.0)
             } else {
                 self.body_rect().inflate(8.0)
             };
-            let inside = cursor_local.map(|(x, y)| zone.contains(x, y)).unwrap_or(false);
+            let raw_inside = cursor_local.map(|(x, y)| zone.contains(x, y)).unwrap_or(false);
+            if self.hover_lock && !raw_inside {
+                self.hover_lock = false;
+            }
+            let inside = raw_inside && !self.drag_hold && !self.hover_lock;
             if inside {
                 self.poke.to(0.26, 430.0, 0.77);
                 self.leave_since = None;
@@ -1001,12 +1257,23 @@ impl Ui {
                 self.sw.to(base_w + 46.0 * self.box_open.x, 760.0, 0.80);
                 self.sh.to(COMPACT_H + 80.0 * self.box_open.x, 540.0, 0.72);
             } else if !self.perp_started {
-                // 保持收起胶囊尺寸（歌词视图会按最长一句平滑改变宽度）
-                if (self.sw.target - self.compact_w).abs() > 0.1
-                    || (self.sh.target - COMPACT_H).abs() > 0.1
+                // 收起胶囊：消息预览悬停时向下长高露出正文，其余保持紧凑尺寸
+                let msg_active = self.msg.is_some();
+                let target_h = if msg_active && self.msg_hover {
+                    COMPACT_H + MSG_DETAIL_H
+                } else {
+                    COMPACT_H
+                };
+                let target_w = self.compact_w;
+                if (self.sw.target - target_w).abs() > 0.1
+                    || (self.sh.target - target_h).abs() > 0.1
                 {
-                    self.sw.to(self.compact_w, 520.0, 0.90);
-                    self.sh.to(COMPACT_H, 900.0, 0.95);
+                    self.sw.to(target_w, 560.0, 0.90);
+                    if msg_active && self.msg_hover {
+                        self.sh.to(target_h, 620.0, 0.80);
+                    } else {
+                        self.sh.to(target_h, 820.0, 0.92);
+                    }
                 }
             }
         }
@@ -1148,6 +1415,9 @@ impl Ui {
     }
 
     fn compact_music_width(&self, media: &MediaSnapshot, lyrics: Option<&Lyrics>) -> f32 {
+        if self.msg.is_some() {
+            return MSG_COMPACT_W;
+        }
         if self.compact_view != CompactView::Music {
             return COMPACT_W;
         }
@@ -1293,6 +1563,8 @@ impl Ui {
                 CompactMode::DragOpen
             } else if stash_box_mode {
                 CompactMode::StashTease
+            } else if self.msg.is_some() {
+                CompactMode::Message
             } else if downloads.iter().any(|d| d.active) {
                 CompactMode::Download
             } else if self.compact_view == CompactView::Music {
@@ -1430,7 +1702,7 @@ impl Ui {
                     .unwrap_or(&"周六");
                 p.text(
                     format!("{}/{} {}", mo, day, wd_name),
-                    right,
+                    right - 10.0,
                     body.y + 10.5,
                     11.5,
                     16.0,
@@ -1439,6 +1711,10 @@ impl Ui {
                     92.0,
                     2,
                 );
+                if self.unread_wechat > 0 {
+                    // 微信未读：小绿点（颜色与消息预览图标一致）
+                    p.rect(Rect::new(cx + 72.0, cy - 3.0, 6.0, 6.0), WECHAT, 3.0);
+                }
                 if self.stash_count > 0 {
                     // 收起的胶囊右侧小状态点，表示暂存架有内容
                     p.rect(
@@ -1681,6 +1957,140 @@ impl Ui {
                         );
                     }
                 }
+            }
+            CompactMode::Message => {
+                self.paint_compact_message(&mut p, body, now);
+            }
+        }
+    }
+
+    // ─────────────── 收起态微信消息预览 ───────────────
+
+    fn paint_compact_message(&self, p: &mut Painter, body: &Rect, now: f64) {
+        let Some(msg) = self.msg.as_ref() else {
+            return;
+        };
+        let cy = body.y + COMPACT_H * 0.5;
+        let head_right = body.x + body.w - 12.0;
+        let title_x = body.x + 42.0;
+
+        // 左侧微信绿色圆形图标
+        let cr = Rect::new(body.x + 10.0, cy - 12.0, 24.0, 24.0);
+        p.rect(cr, WECHAT, 12.0);
+        p.icon("\u{E8BD}", cr.cx(), cy - 0.5, 13.0, [255, 255, 255, 255]);
+
+        // 右侧：时间 + 未读总数 pill
+        let stamp = if msg.time > 0.0 { msg.time } else { now };
+        let (hh, mm) = hm_of_unix(stamp);
+        p.text(
+            format!("{:02}:{:02}", hh, mm),
+            head_right,
+            body.y + 10.0,
+            11.0,
+            16.0,
+            false,
+            TEXT3,
+            42.0,
+            2,
+        );
+        let mut cursor_right = head_right - 42.0;
+        let unread_total = self.unread_wechat.max(msg.unread);
+        if unread_total > 0 {
+            let txt = if unread_total >= 100 {
+                "99+".to_string()
+            } else {
+                unread_total.to_string()
+            };
+            let pill_w = (estimate_text_width(&txt, 10.0) + 11.0).max(18.0);
+            let pill = Rect::new(cursor_right - pill_w, cy - 8.5, pill_w, 17.0);
+            p.rect(pill, WECHAT, 8.5);
+            p.text(txt, pill.cx(), cy - 6.5, 10.0, 13.0, true, [255, 255, 255, 255], pill_w, 1);
+            cursor_right = pill.x - 7.0;
+        }
+
+        // 标题：群名 / 联系人名，空间足够时附加「· 微信」
+        let title = if msg.chat.is_empty() {
+            "微信".to_string()
+        } else {
+            msg.chat.clone()
+        };
+        let max_title_w = (cursor_right - title_x).max(28.0);
+        let app_w = estimate_text_width(" · 微信", 11.0);
+        let show_app = !title.contains("微信")
+            && max_title_w - estimate_text_width(&title, 12.5) >= app_w + 4.0;
+        let title_limit = if show_app {
+            max_title_w - app_w
+        } else {
+            max_title_w
+        };
+        let shown = truncate_to_width(&title, 12.5, title_limit);
+        let shown_w = estimate_text_width(&shown, 12.5);
+        p.text(&shown, title_x, body.y + 8.0, 12.5, 18.0, true, TEXT, title_limit, 0);
+        if show_app {
+            p.text(
+                " · 微信",
+                title_x + shown_w + 1.0,
+                body.y + 9.5,
+                11.0,
+                16.0,
+                false,
+                TEXT2,
+                app_w + 2.0,
+                0,
+            );
+        }
+
+        // 悬停展开的正文块（高度弹簧长到 36 + MSG_DETAIL_H）
+        let op = ((body.h - COMPACT_H) / MSG_DETAIL_H).clamp(0.0, 1.0);
+        if op > 0.02 {
+            let box_r = Rect::new(
+                body.x + 10.0,
+                body.y + COMPACT_H + 4.0,
+                body.w - 20.0,
+                (body.h - COMPACT_H - 11.0).max(24.0),
+            );
+            p.rect(
+                box_r,
+                [10, 22, 38, (120.0 * op) as u8],
+                12.0,
+            );
+            p.text(
+                "消息内容",
+                box_r.x + 10.0,
+                box_r.y + 6.0,
+                10.5,
+                15.0,
+                false,
+                [246, 250, 255, (190.0 * op) as u8],
+                120.0,
+                0,
+            );
+            p.text(
+                "点击打开微信",
+                box_r.x + box_r.w - 10.0,
+                box_r.y + 6.0,
+                10.0,
+                15.0,
+                false,
+                [121, 216, 255, (225.0 * op) as u8],
+                110.0,
+                2,
+            );
+            let detail = msg.detail_text();
+            let text_w = box_r.w - 20.0;
+            let lines = wrap_text_lines(&detail, 12.0, text_w, 4);
+            for (i, line) in lines.iter().enumerate() {
+                p.text(
+                    line,
+                    box_r.x + 10.0,
+                    box_r.y + 25.0 + i as f32 * 18.0,
+                    12.0,
+                    17.0,
+                    false,
+                    [246, 250, 255, (230.0 * op) as u8],
+                    text_w,
+                    0,
+                );
             }
         }
     }
@@ -2127,7 +2537,7 @@ fn paint_home(
             Action::ToggleRefraction,
             self.refraction,
         );
-        action_tile(p, tile(1, 0), "\u{E74B}", "立即收起", Action::Collapse, false);
+        action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
         action_tile(p, tile(1, 1), "\u{E7E8}", "退出", Action::Quit, false);
     }
 

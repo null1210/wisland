@@ -33,6 +33,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ProcessStatus",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
@@ -42,9 +45,16 @@ windows = { version = "0.62", features = [
 ] }
 tray-icon = "0.28"
 windows-core = "0.62"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
 ureq = { version = "2.12", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+zstd = "0.13"
+memchr = "2"
 
 [profile.release]
 opt-level = 3

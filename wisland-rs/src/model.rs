@@ -40,6 +40,9 @@ pub struct Config {
     pub pinned: bool, // 常驻展开
     #[serde(default = "default_true")]
     pub refraction: bool,
+    /// 原点（“回原点”按钮回到的位置）；对齐旧版 config.json 的 island.home.pos
+    #[serde(default)]
+    pub home_pos: Option<f64>,
 }
 
 fn default_pos() -> f64 {
@@ -59,6 +62,7 @@ impl Default for Config {
             edge: "bottom".into(),
             pinned: false,
             refraction: true,
+            home_pos: None,
         }
     }
 }
@@ -70,6 +74,17 @@ fn legacy_python_root(dir: &Path) -> Option<PathBuf> {
         return p.parent().map(Path::to_path_buf);
     }
     None
+}
+
+fn legacy_home_pos(legacy: &Path) -> Option<f64> {
+    let text = fs::read_to_string(legacy).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let island = v.get("island").unwrap_or(&v);
+    island
+        .get("home")
+        .and_then(|h| h.get("pos"))
+        .and_then(|x| x.as_f64())
+        .map(|p| p.clamp(0.0, 1.0))
 }
 
 impl Config {
@@ -86,22 +101,41 @@ impl Config {
                             if let Some(pos) = island.get("pos").and_then(|x| x.as_f64()) {
                                 cfg.pos = pos;
                             }
+                            cfg.home_pos = island
+                                .get("home")
+                                .and_then(|h| h.get("pos"))
+                                .and_then(|x| x.as_f64())
+                                .map(|p| p.clamp(0.0, 1.0));
                             cfg.pinned = island
                                 .get("expand_mode")
                                 .and_then(|x| x.as_str())
                                 .map(|s| s == "always")
                                 .or_else(|| island.get("pinned").and_then(|x| x.as_bool()))
                                 .unwrap_or(false);
+                            if cfg.home_pos.is_none() {
+                                cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));
+                            }
                             return cfg;
                         }
                     }
                 }
             }
         }
-        fs::read_to_string(&path)
+        let mut cfg = fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+            .unwrap_or_default();
+        if cfg.home_pos.is_none() {
+            if let Some(legacy) = legacy_python_root(dir).map(|r| r.join("config.json")) {
+                if legacy.exists() {
+                    cfg.home_pos = legacy_home_pos(&legacy);
+                }
+            }
+        }
+        if cfg.home_pos.is_none() {
+            cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));
+        }
+        cfg
     }
 
     pub fn save(&self, dir: &Path) {

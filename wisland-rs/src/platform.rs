@@ -186,6 +186,20 @@ pub fn keep_topmost(hwnd: HWND) {
     }
 }
 
+pub fn move_window(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT::default();
     unsafe {

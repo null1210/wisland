@@ -9,6 +9,7 @@ mod media;
 mod model;
 mod platform;
 mod ui;
+mod wechat;
 
 use gfx::{Renderer, Scene};
 use model::{Config, DownloadMonitor, Downloads, Stash};
@@ -30,6 +31,20 @@ use windows::Win32::Foundation::HWND;
 enum SliderDrag {
     Volume,
     Brightness,
+}
+
+#[derive(Clone, Copy)]
+struct WindowPress {
+    gx: i32,
+    gy: i32,
+}
+
+#[derive(Clone, Copy)]
+struct HomeAnim {
+    from_x: i32,
+    to_x: i32,
+    start: Instant,
+    dur: f32,
 }
 
 struct State {
@@ -58,6 +73,10 @@ struct State {
     wants_redraw: bool,
     window_pos: (i32, i32),
     window_size: (i32, i32),
+    screen_w: i32,
+    window_press: Option<WindowPress>,
+    window_drag_off: Option<i32>,
+    home_anim: Option<HomeAnim>,
     clock_key: String,
     dl_sig: String,
     stash_sig: String,
@@ -76,6 +95,10 @@ struct State {
     controls_state: controls::ControlsState,
     controls_ver: u64,
     slider_drag: Option<SliderDrag>,
+    wechat: wechat::WeChatHandle,
+    demo_wechat: bool,
+    demo_wechat_at: Instant,
+    demo_wechat_sent: bool,
     _tray: Option<TrayIcon>,
 }
 
@@ -113,13 +136,28 @@ impl App {
                 st.config.save(&st.data_dir);
                 st.wants_redraw = true;
             }
-            Action::Collapse => {
+            Action::GoHome => {
                 if st.ui.pinned {
                     st.ui.pinned = false;
                     st.config.pinned = false;
-                    st.config.save(&st.data_dir);
                 }
+                st.ui.dismiss_stash_box();
                 st.ui.begin_collapse();
+                st.window_press = None;
+                st.window_drag_off = None;
+                st.ui.drag_hold = false;
+                let home = st.config.home_pos.unwrap_or(st.config.pos).clamp(0.0, 1.0);
+                let target_x = home_window_x(st, home);
+                st.config.pos = home;
+                st.config.save(&st.data_dir);
+                if (st.window_pos.0 - target_x).abs() > 1 {
+                    st.home_anim = Some(HomeAnim {
+                        from_x: st.window_pos.0,
+                        to_x: target_x,
+                        start: Instant::now(),
+                        dur: 0.28,
+                    });
+                }
                 st.wants_redraw = true;
             }
             Action::Quit => {
@@ -236,6 +274,45 @@ impl App {
                     st.window_size = (w, h);
                     st.scale = w as f32 / WIN_W;
                     st.capture.region.set(x, y, w, h);
+                }
+            }
+        }
+
+        // 回原点：把胶囊平滑移回配置的原点位置（底部边缘）
+        if let Some(anim) = st.home_anim {
+            let p = ((now_inst.duration_since(anim.start)).as_secs_f32() / anim.dur).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - p).powi(3);
+            let x = anim.from_x as f32 + (anim.to_x - anim.from_x) as f32 * e;
+            move_window_to(st, x.round() as i32, st.window_pos.1);
+            if p >= 1.0 {
+                st.home_anim = None;
+            }
+            st.wants_redraw = true;
+        }
+        // 收起态胶囊拖动：按住并移动超过 6px 后横向移动窗口，松手保存位置
+        if let Some(off) = st.window_drag_off {
+            if !st.mouse_down {
+                finish_window_drag(st);
+            } else {
+                let (gx, _) = platform::cursor_pos();
+                let max_x = (st.screen_w - st.window_size.0).max(0);
+                let nx = (gx - off).clamp(0, max_x);
+                move_window_to(st, nx, st.window_pos.1);
+                st.ui.drag_hold = true;
+                st.wants_redraw = true;
+            }
+        } else if let Some(p) = st.window_press {
+            if !st.mouse_down {
+                st.window_press = None;
+                st.ui.drag_hold = false;
+            } else {
+                let (gx, gy) = platform::cursor_pos();
+                let d2 = (gx - p.gx) * (gx - p.gx) + (gy - p.gy) * (gy - p.gy);
+                if d2 >= 36 {
+                    st.window_press = None;
+                    st.window_drag_off = Some(gx - st.window_pos.0);
+                    st.ui.drag_hold = true;
+                    st.wants_redraw = true;
                 }
             }
         }
@@ -441,8 +518,50 @@ impl App {
             st.wants_redraw = true;
         }
 
+        // 微信新消息：后台只读库轮询 → 收起态消息预览
+        if st.demo_wechat
+            && !st.demo_wechat_sent
+            && now_inst.duration_since(st.demo_wechat_at).as_secs_f32() >= 0.8
+        {
+            st.demo_wechat_sent = true;
+            let ev = wechat::WeChatMessage {
+                kind: "wechat".into(),
+                name: "微信".into(),
+                source: "wechat_db".into(),
+                time: now_unix,
+                sender: "数字孪生八班通知群".into(),
+                chat: "数字孪生八班通知群".into(),
+                sender_name: "陈老师".into(),
+                text: "下午三点在实训楼四楼集合，带好笔记本和工位卡。".into(),
+                is_group: true,
+                unread: 3,
+                delta: 3,
+            };
+            if let Ok(mut g) = st.wechat.shared.lock() {
+                g.unread = 3;
+                g.seq += 1;
+                g.pending.push(ev);
+            }
+        }
+        let (pending_msgs, unread_now) = {
+            if let Ok(mut g) = st.wechat.shared.lock() {
+                (std::mem::take(&mut g.pending), g.unread)
+            } else {
+                (Vec::new(), st.ui.unread_wechat)
+            }
+        };
+        for ev in pending_msgs {
+            st.ui.on_wechat_message(ev, now_inst);
+            st.wants_redraw = true;
+        }
+        if unread_now != st.ui.unread_wechat {
+            st.ui.unread_wechat = unread_now;
+            st.wants_redraw = true;
+        }
+
         // UI 逻辑步进
         let was_animating = st.ui.animating();
+        let msg_before = st.ui.msg_preview_active();
         st.ui.tick(
             dt,
             now_inst,
@@ -454,7 +573,7 @@ impl App {
             now_unix,
             &st.controls_state,
         );
-        if st.ui.animating() || was_animating {
+        if st.ui.animating() || was_animating || msg_before != st.ui.msg_preview_active() {
             st.wants_redraw = true;
         }
 
@@ -480,7 +599,11 @@ impl App {
             Some((x, y)) => st.ui.interactive_rect().inflate(70.0).contains(x, y),
             None => false,
         };
-        let urgent = st.ui.animating() || st.ui.drag_hover || st.ui.box_open.active();
+        let urgent = st.ui.animating()
+            || st.ui.drag_hover
+            || st.ui.box_open.active()
+            || st.ui.msg_preview_active()
+            || st.home_anim.is_some();
         let cap_ms = if urgent {
             52
         } else if near_island || st.downloads.iter().any(|d| d.active) {
@@ -538,6 +661,9 @@ impl App {
                 .ui
                 .music_animating(now_unix, st.media_snapshot.playing)
             || st.drag_out_at.is_some()
+            || st.home_anim.is_some()
+            || st.window_press.is_some()
+            || st.window_drag_off.is_some()
         {
             Duration::from_millis(16)
         } else {
@@ -553,7 +679,6 @@ impl App {
 
     fn handle_mouse_press(&mut self, el: &ActiveEventLoop) {
         let Some(st) = &mut self.state else { return };
-        let now = Instant::now();
         // 刷新一次光标本地坐标
         let (gx, gy) = platform::cursor_pos();
         let lx = (gx - st.window_pos.0) as f32 / st.scale.max(0.25);
@@ -621,11 +746,42 @@ impl App {
                 _ => {}
             }
         } else if st.ui.body_rect().inflate(10.0).contains(lx, ly) {
-            st.ui.dismiss_stash_box();
-            st.ui.begin_expand(now);
+            // 收起态胶囊：按下先记为待定拖动，松手未移动才算点击（展开或打开微信）
+            st.window_press = Some(WindowPress { gx, gy });
+            st.ui.drag_hold = true;
             st.wants_redraw = true;
         }
     }
+}
+
+fn home_window_x(st: &State, frac: f64) -> i32 {
+    let cx = (st.screen_w as f64 * frac.clamp(0.0, 1.0)) as i32;
+    let max_x = (st.screen_w - st.window_size.0).max(0);
+    (cx - st.window_size.0 / 2).clamp(0, max_x)
+}
+
+fn move_window_to(st: &mut State, x: i32, y: i32) {
+    if (x, y) == st.window_pos {
+        return;
+    }
+    platform::move_window(st.hwnd, x, y);
+    st.window_pos = (x, y);
+    st.capture
+        .region
+        .set(x, y, st.window_size.0, st.window_size.1);
+}
+
+fn finish_window_drag(st: &mut State) {
+    st.window_drag_off = None;
+    st.window_press = None;
+    st.ui.drag_hold = false;
+    st.ui.lock_hover_until_leave();
+    let frac = ((st.window_pos.0 + st.window_size.0 / 2) as f64
+        / st.screen_w.max(1) as f64)
+        .clamp(0.0, 1.0);
+    st.config.pos = frac;
+    st.config.save(&st.data_dir);
+    st.wants_redraw = true;
 }
 
 fn sync_controls(st: &mut State) {
@@ -951,6 +1107,10 @@ impl ApplicationHandler for App {
         let controls = controls::ControlsHandle::start();
         let controls_state = controls.snapshot();
         let controls_ver = controls.version();
+        let demo_wechat = std::env::var("WISLAND_RS_DEMO_WECHAT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let wechat = wechat::WeChatHandle::start(!demo_wechat);
 
         self.state = Some(State {
             media,
@@ -984,6 +1144,10 @@ impl ApplicationHandler for App {
             wants_redraw: true,
             window_pos: (wx, wy),
             window_size: (win_w, win_h),
+            screen_w: sw,
+            window_press: None,
+            window_drag_off: None,
+            home_anim: None,
             clock_key: format!("{:02}:{:02}", hh, mm),
             dl_sig: String::new(),
             stash_sig: String::new(),
@@ -995,6 +1159,10 @@ impl ApplicationHandler for App {
             controls_state,
             controls_ver,
             slider_drag: None,
+            wechat,
+            demo_wechat,
+            demo_wechat_at: Instant::now(),
+            demo_wechat_sent: false,
             _tray: tray,
         });
 
@@ -1045,6 +1213,7 @@ impl ApplicationHandler for App {
                     && !st.ui.expanded_target
                     && !st.ui.drag_hover
                     && !st.ui.box_open.active()
+                    && !st.ui.msg_preview_active()
                 {
                     st.ui.switch_compact_view(dy < 0.0);
                     st.wants_redraw = true;
@@ -1064,6 +1233,22 @@ impl ApplicationHandler for App {
             } => {
                 st.mouse_down = false;
                 st.slider_drag = None;
+                if st.window_drag_off.is_some() {
+                    finish_window_drag(st);
+                } else if st.window_press.take().is_some() {
+                    st.ui.drag_hold = false;
+                    if st.ui.msg_preview_active() {
+                        // 点击微信消息预览：唤起微信并清掉未读提示，再收起预览
+                        wechat::open_wechat();
+                        st.wechat.clear_unread();
+                        st.ui.clear_wechat_unread();
+                        st.ui.dismiss_msg_preview();
+                    } else {
+                        st.ui.dismiss_stash_box();
+                        st.ui.begin_expand(Instant::now());
+                    }
+                    st.wants_redraw = true;
+                }
                 if let Some((id, _, _)) = st.stash_pending.take() {
                     activate_stash(st, id);
                 }
