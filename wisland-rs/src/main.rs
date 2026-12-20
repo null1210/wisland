@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod controls;
 mod drag;
 mod gfx;
 mod lyrics;
@@ -24,6 +25,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId, WindowLevel};
 use windows::Win32::Foundation::HWND;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliderDrag {
+    Volume,
+    Brightness,
+}
 
 struct State {
     _window: Arc<Window>,
@@ -65,6 +72,10 @@ struct State {
     cover: Option<gfx::CoverData>,
     lyrics: Option<lyrics::Lyrics>,
     media_sig: String,
+    controls: controls::ControlsHandle,
+    controls_state: controls::ControlsState,
+    controls_ver: u64,
+    slider_drag: Option<SliderDrag>,
     _tray: Option<TrayIcon>,
 }
 
@@ -77,7 +88,11 @@ impl App {
         let Some(st) = &mut self.state else { return };
         match act {
             Action::Nav(page) => {
+                st.slider_drag = None;
                 st.ui.set_page(page);
+                if page == ui::Page::Controls {
+                    st.controls.refresh();
+                }
                 st.wants_redraw = true;
             }
             Action::TogglePin => {
@@ -147,6 +162,13 @@ impl App {
                     st.wants_redraw = true;
                 }
             }
+            Action::VolumeSlider | Action::BrightnessSlider => {}
+            Action::ToggleWifi => {
+                toggle_wifi(st);
+            }
+            Action::ToggleBt => {
+                toggle_bt(st);
+            }
         }
     }
 
@@ -177,6 +199,13 @@ impl App {
         st.cursor_local = cursor;
 
         // 暂存项：按住并拖动超过阈值 → 发起 OLE 拖出
+        if let Some(kind) = st.slider_drag {
+            if st.mouse_down && st.ui.expanded_target && st.ui.page == ui::Page::Controls {
+                apply_slider_value(st, kind, lx);
+            } else {
+                st.slider_drag = None;
+            }
+        }
         if let Some((id, sx, sy)) = st.stash_pending {
             if !st.mouse_down {
                 st.stash_pending = None;
@@ -356,6 +385,13 @@ impl App {
             st.wants_redraw = true;
         }
 
+        // 系统控制状态（音量 / 亮度 / 无线）版本变化 → 同步快照并重绘
+        let cver = st.controls.version();
+        if cver != st.controls_ver {
+            sync_controls(st);
+            st.wants_redraw = true;
+        }
+
         // UI 逻辑步进
         let was_animating = st.ui.animating();
         st.ui.tick(
@@ -367,6 +403,7 @@ impl App {
             &st.media_snapshot,
             st.lyrics.as_ref(),
             now_unix,
+            &st.controls_state,
         );
         if st.ui.animating() || was_animating {
             st.wants_redraw = true;
@@ -482,6 +519,24 @@ impl App {
                         st.stash_pending = Some((id, lx, ly));
                         st.wants_redraw = true;
                     }
+                    Action::VolumeSlider => {
+                        let (vr, _) = ui::controls_slider_rects();
+                        if lx - vr.x < vr.h * 0.9 {
+                            st.controls.toggle_mute();
+                            sync_controls(st);
+                        } else {
+                            st.slider_drag = Some(SliderDrag::Volume);
+                            apply_slider_value(st, SliderDrag::Volume, lx);
+                        }
+                        st.wants_redraw = true;
+                    }
+                    Action::BrightnessSlider => {
+                        let (_, br) = ui::controls_slider_rects();
+                        if lx - br.x >= br.h * 0.9 && st.controls_state.brightness.is_some() {
+                            st.slider_drag = Some(SliderDrag::Brightness);
+                            apply_slider_value(st, SliderDrag::Brightness, lx);
+                        }
+                    }
                     other => self.handle_action(el, other),
                 }
             }
@@ -503,6 +558,80 @@ impl App {
             st.ui.begin_expand(now);
             st.wants_redraw = true;
         }
+    }
+}
+
+fn sync_controls(st: &mut State) {
+    st.controls_state = st.controls.snapshot();
+    st.controls_ver = st.controls.version();
+}
+
+fn apply_slider_value(st: &mut State, kind: SliderDrag, lx: f32) {
+    let (vol_r, bri_r) = ui::controls_slider_rects();
+    match kind {
+        SliderDrag::Volume => {
+            let v = ((lx - vol_r.x) / vol_r.w.max(1.0)).clamp(0.0, 1.0);
+            let changed = (v - st.controls_state.volume).abs() > 0.002;
+            if !changed && !st.controls_state.muted {
+                return;
+            }
+            let was_muted = st.controls_state.muted;
+            st.controls.set_volume(v);
+            // 调大音量时顺便取消静音，避免滑块动了却没有声音
+            if v > 0.001 && was_muted {
+                st.controls.set_muted(false);
+            }
+            sync_controls(st);
+            st.wants_redraw = true;
+        }
+        SliderDrag::Brightness => {
+            if st.controls_state.brightness.is_none() {
+                return;
+            }
+            let v = ((lx - bri_r.x) / bri_r.w.max(1.0)).clamp(0.0, 1.0);
+            if let Some(cur) = st.controls_state.brightness {
+                if (v - cur).abs() <= 0.002 {
+                    return;
+                }
+            }
+            st.controls.set_brightness(v);
+            sync_controls(st);
+            st.wants_redraw = true;
+        }
+    }
+}
+
+fn toggle_wifi(st: &mut State) {
+    if st.controls_state.wifi_available {
+        st.controls.toggle_wifi();
+        sync_controls(st);
+        st.wants_redraw = true;
+    } else {
+        controls::open_settings("network-wifi");
+        if st.ui.pinned {
+            st.ui.pinned = false;
+            st.config.pinned = false;
+            st.config.save(&st.data_dir);
+        }
+        st.ui.begin_collapse();
+        st.wants_redraw = true;
+    }
+}
+
+fn toggle_bt(st: &mut State) {
+    if st.controls_state.bt_available {
+        st.controls.toggle_bt();
+        sync_controls(st);
+        st.wants_redraw = true;
+    } else {
+        controls::open_settings("bluetooth");
+        if st.ui.pinned {
+            st.ui.pinned = false;
+            st.config.pinned = false;
+            st.config.save(&st.data_dir);
+        }
+        st.ui.begin_collapse();
+        st.wants_redraw = true;
     }
 }
 
@@ -541,6 +670,7 @@ impl State {
             &self.media_snapshot,
             self.lyrics.as_ref(),
             self.cover.as_ref(),
+            &self.controls_state,
         );
         let bg = self.pending_backdrop.take();
         let mut render_ms = 0.0f32;
@@ -742,6 +872,10 @@ impl ApplicationHandler for App {
             .unwrap_or_default();
         let cover = media.shared.lock().ok().and_then(|g| g.cover.clone());
 
+        let controls = controls::ControlsHandle::start();
+        let controls_state = controls.snapshot();
+        let controls_ver = controls.version();
+
         self.state = Some(State {
             media,
             lyrics_service,
@@ -781,6 +915,10 @@ impl ApplicationHandler for App {
             mouse_down: false,
             stash_pending: None,
             drag_out_at: None,
+            controls,
+            controls_state,
+            controls_ver,
+            slider_drag: None,
             _tray: tray,
         });
 
@@ -844,6 +982,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 st.mouse_down = false;
+                st.slider_drag = None;
                 if let Some((id, _, _)) = st.stash_pending.take() {
                     activate_stash(st, id);
                 }

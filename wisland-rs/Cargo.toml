@@ -29,11 +29,16 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_WinRT",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
+    "Devices_Radios",
+    "Devices_Bluetooth",
 ] }
 tray-icon = "0.28"
 windows-core = "0.62"

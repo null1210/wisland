@@ -1,4 +1,5 @@
 use crate::anim::*;
+use crate::controls::ControlsState;
 use crate::gfx::{CoverData, GlassParams, ImageInstance, Scene, ShapeInstance, TextSpec};
 use crate::lyrics::Lyrics;
 use crate::media::MediaSnapshot;
@@ -30,6 +31,7 @@ fn panel_h_for(page: Page, stash_has_items: bool) -> f32 {
                 196.0
             }
         }
+        Page::Controls => 196.0,
         Page::Settings => 252.0,
     };
     PAD + pref + CONTENT_GAP + NAV_H + (PAD - 2.0)
@@ -61,6 +63,7 @@ pub enum Page {
     Home,
     Downloads,
     Stash,
+    Controls,
     Settings,
 }
 
@@ -78,6 +81,10 @@ pub enum Action {
     MediaPlayPause,
     MediaNext,
     SeekZone,
+    VolumeSlider,
+    BrightnessSlider,
+    ToggleWifi,
+    ToggleBt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,10 +111,11 @@ pub fn seek_fraction(lx: f32) -> f64 {
 }
 
 // ─────────────── 底部导航栏：旧版 NavBar 同款图标 + 展开文字 ───────────────
-const NAV_TABS: [(Page, &str, &str); 4] = [
+const NAV_TABS: [(Page, &str, &str); 5] = [
     (Page::Home, "\u{E80F}", "主页"),
     (Page::Downloads, "\u{E896}", "下载"),
     (Page::Stash, "\u{E74E}", "暂存"),
+    (Page::Controls, "\u{E9E9}", "控制"),
     (Page::Settings, "\u{E713}", "设置"),
 ];
 const NAV_Y: f32 = WIN_H - 10.0 - NAV_H; // 634：贴面板底部，与页面高度无关
@@ -121,7 +129,8 @@ fn page_index(page: Page) -> usize {
         Page::Home => 0,
         Page::Downloads => 1,
         Page::Stash => 2,
-        Page::Settings => 3,
+        Page::Controls => 3,
+        Page::Settings => 4,
     }
 }
 
@@ -130,7 +139,7 @@ fn nav_full_w(index: usize) -> f32 {
     NAV_ICON_W + estimate_text_width(NAV_TABS[index].2, 12.5) + 46.0
 }
 
-fn nav_rects_from(widths: &[f32; 4]) -> [Rect; 4] {
+fn nav_rects_from(widths: &[f32; 5]) -> [Rect; 5] {
     let total: f32 = widths.iter().sum::<f32>() + NAV_GAP * (NAV_TABS.len() as f32 - 1.0);
     let mut x = PANEL_X + (PANEL_W - total) * 0.5;
     std::array::from_fn(|i| {
@@ -138,6 +147,30 @@ fn nav_rects_from(widths: &[f32; 4]) -> [Rect; 4] {
         x += r.w + NAV_GAP;
         r
     })
+}
+
+// ─────────────── 控制页几何（点击 / 拖动滑块与绘制共用） ───────────────
+const CTRL_COL_GAP: f32 = 12.0;
+const CTRL_TILE_W: f32 = 270.0;
+const CTRL_SLIDER_H: f32 = 42.0;
+const CTRL_TILE_H: f32 = 54.0;
+const CTRL_TILE_GAP: f32 = 10.0;
+const CTRL_BLOCK_TOP: f32 = 44.0;
+
+fn controls_content_rect() -> Rect {
+    let h = panel_h_for(Page::Controls, false);
+    content_rect(Rect::new(PANEL_X, WIN_H - h, PANEL_W, h))
+}
+
+/// 返回控制页两个滑块（音量、亮度）的静止矩形。
+pub fn controls_slider_rects() -> (Rect, Rect) {
+    let c = controls_content_rect();
+    let left_w = c.w - CTRL_TILE_W - CTRL_COL_GAP;
+    let y = c.y + CTRL_BLOCK_TOP;
+    (
+        Rect::new(c.x, y + 6.0, left_w, CTRL_SLIDER_H),
+        Rect::new(c.x, y + 70.0, left_w, CTRL_SLIDER_H),
+    )
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -260,12 +293,12 @@ pub struct Ui {
     pub box_open: Spring,
     pub page_t: Spring,
     /// 每个导航项的当前宽度（弹簧驱动：选中项展开文字，其余收成图标）
-    nav_w: [Spring; 4],
+    nav_w: [Spring; 5],
     /// 选中底块：跟随当前项位置/宽度带一点过冲滑动
     nav_pill_x: Spring,
     nav_pill_w: Spring,
-    nav_bounce: [Spring; 4],
-    nav_hover_amt: [Spring; 4],
+    nav_bounce: [Spring; 5],
+    nav_hover_amt: [Spring; 5],
     nav_hover_idx: Option<usize>,
     /// 展开后必须等鼠标真正滑动过才启用悬停切页，避免刚悬停展开时停留在底部导航上误切页
     nav_armed: bool,
@@ -274,6 +307,12 @@ pub struct Ui {
     pending_nav: Option<(Page, Instant)>,
     pub view_t: Spring,
     pub media_hover: Spring,
+
+    // 控制页弹簧：滑块填充值 / 磁贴开关状态
+    ctrl_vol: Spring,
+    ctrl_bri: Spring,
+    ctrl_wifi: Spring,
+    ctrl_bt: Spring,
 
     // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
     pub compact_view: CompactView,
@@ -323,9 +362,9 @@ impl Ui {
         };
         let (glass_k, compact_a, content_a) = if pinned { (1.0, 0.0, 1.0) } else { (0.0, 1.0, 0.0) };
         let home_full = nav_full_w(0);
-        let nav_w: [Spring; 4] =
+        let nav_w: [Spring; 5] =
             std::array::from_fn(|i| Spring::new(if i == 0 { home_full } else { NAV_ICON_W }, 700.0, 0.62));
-        let init_widths = [home_full, NAV_ICON_W, NAV_ICON_W, NAV_ICON_W];
+        let init_widths = [home_full, NAV_ICON_W, NAV_ICON_W, NAV_ICON_W, NAV_ICON_W];
         let init_rects = nav_rects_from(&init_widths);
         Self {
             sw: Spring::new(sw, 950.0, 0.80),
@@ -347,6 +386,10 @@ impl Ui {
             nav_last_cursor: None,
             view_t: Spring::new(1.0, 680.0, 0.95),
             media_hover: Spring::new(0.0, 260.0, 0.6),
+            ctrl_vol: Spring::new(0.0, 520.0, 1.0),
+            ctrl_bri: Spring::new(0.0, 520.0, 1.0),
+            ctrl_wifi: Spring::new(0.0, 380.0, 0.85),
+            ctrl_bt: Spring::new(0.0, 380.0, 0.85),
             compact_view: CompactView::Clock,
             compact_w: COMPACT_W,
             lyr_song_key: String::new(),
@@ -394,9 +437,9 @@ impl Ui {
     }
 
     /// 静止状态的导航项矩形（悬停判定 / 点击 / 胶囊目标都用它，避免宽度动画时目标在光标下漂移）
-    fn nav_settled_rects(&self) -> [Rect; 4] {
+    fn nav_settled_rects(&self) -> [Rect; 5] {
         let active = page_index(self.page);
-        let widths: [f32; 4] = std::array::from_fn(|i| {
+        let widths: [f32; 5] = std::array::from_fn(|i| {
             if i == active {
                 nav_full_w(i)
             } else {
@@ -406,8 +449,8 @@ impl Ui {
         nav_rects_from(&widths)
     }
 
-    fn nav_paint_rects(&self) -> [Rect; 4] {
-        let widths: [f32; 4] = std::array::from_fn(|i| self.nav_w[i].x.max(NAV_ICON_W * 0.7));
+    fn nav_paint_rects(&self) -> [Rect; 5] {
+        let widths: [f32; 5] = std::array::from_fn(|i| self.nav_w[i].x.max(NAV_ICON_W * 0.7));
         nav_rects_from(&widths)
     }
 
@@ -591,6 +634,7 @@ impl Ui {
         media: &MediaSnapshot,
         lyrics: Option<&Lyrics>,
         now_unix: f64,
+        controls: &ControlsState,
     ) {
         let dt = dt.clamp(0.0, 0.05);
         self.cursor = cursor_local;
@@ -776,6 +820,12 @@ impl Ui {
         self.nav_pill_x.to(active_rect.x, 1000.0, 0.70);
         self.nav_pill_w.to(active_rect.w, 1000.0, 0.70);
 
+        // 控制页：音量 / 亮度填充值与 WLAN / 蓝牙开关弹簧
+        self.ctrl_vol.to(controls.volume.clamp(0.0, 1.0), 520.0, 1.0);
+        self.ctrl_bri.to(controls.brightness.unwrap_or(0.0).clamp(0.0, 1.0), 520.0, 1.0);
+        self.ctrl_wifi.to(if controls.wifi_on { 1.0 } else { 0.0 }, 380.0, 0.85);
+        self.ctrl_bt.to(if controls.bt_on { 1.0 } else { 0.0 }, 380.0, 0.85);
+
         // 步进所有弹簧
         self.box_open.step(dt);
         self.sw.step(dt);
@@ -794,6 +844,10 @@ impl Ui {
         }
         self.view_t.step(dt);
         self.media_hover.step(dt);
+        self.ctrl_vol.step(dt);
+        self.ctrl_bri.step(dt);
+        self.ctrl_wifi.step(dt);
+        self.ctrl_bt.step(dt);
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -821,6 +875,10 @@ impl Ui {
             || self.nav_hover_amt.iter().any(|s| s.active())
             || self.view_t.active()
             || self.media_hover.active()
+            || self.ctrl_vol.active()
+            || self.ctrl_bri.active()
+            || self.ctrl_wifi.active()
+            || self.ctrl_bt.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -954,6 +1012,7 @@ impl Ui {
         media: &MediaSnapshot,
         lyrics: Option<&Lyrics>,
         cover: Option<&CoverData>,
+        controls: &ControlsState,
     ) -> Scene {
         // 更新 hover 状态（基于上一帧命中区）
         self.hover_action = self
@@ -1069,6 +1128,7 @@ impl Ui {
                     media,
                     lyrics,
                     cover,
+                    controls,
                 );
             }
             self.hits = hits;
@@ -1545,6 +1605,7 @@ impl Ui {
         media: &MediaSnapshot,
         lyrics: Option<&Lyrics>,
         cover: Option<&CoverData>,
+        controls: &ControlsState,
     ) {
         // ── 底部导航栏（旧版 NavBar：非激活只显图标，激活项展开图标+文字；液体模式胶囊极淡）──
         let rects = self.nav_paint_rects();
@@ -1648,6 +1709,7 @@ impl Ui {
             Page::Home => self.paint_home(&mut pp, panel, now, downloads, media, lyrics, cover),
             Page::Downloads => self.paint_downloads(&mut pp, panel, downloads, now),
             Page::Stash => self.paint_stash(&mut pp, panel, stash),
+            Page::Controls => self.paint_controls(&mut pp, panel, controls),
             Page::Settings => self.paint_settings(&mut pp, panel),
         }
     }
@@ -2088,6 +2150,109 @@ fn paint_home(
         }
     }
 
+    fn paint_controls(&self, p: &mut Painter, panel: Rect, controls: &ControlsState) {
+        let c = content_rect(panel);
+        p.text("控制", c.x, c.y, 15.5, 22.0, true, TEXT, 120.0, 0);
+        p.text(
+            "系统音量 · 屏幕亮度 · 无线连接",
+            c.x + c.w,
+            c.y + 3.0,
+            11.0,
+            15.0,
+            false,
+            TEXT3,
+            260.0,
+            2,
+        );
+
+        // 左侧：音量 / 亮度粗滑块（旧版 iOS 控制中心风格）
+        let (vol_r, bri_r) = controls_slider_rects();
+        let vol_glyph = if controls.muted {
+            "\u{E74F}"
+        } else if controls.volume < 0.34 {
+            "\u{E995}"
+        } else {
+            "\u{E767}"
+        };
+        let vol_label = if controls.muted {
+            "静音".to_string()
+        } else if controls.audio_ready {
+            format!("{:.0}", (controls.volume * 100.0).round())
+        } else {
+            "不支持".to_string()
+        };
+        draw_control_slider(
+            p,
+            vol_r,
+            vol_glyph,
+            self.ctrl_vol.x,
+            &vol_label,
+            controls.audio_ready || controls.muted,
+            p.hover == Some(Action::VolumeSlider),
+        );
+        p.hit(vol_r, Action::VolumeSlider);
+
+        let bri_glyph = "\u{E706}";
+        let bri_ready = controls.brightness_ready && controls.brightness.is_some();
+        let bri_label = if !controls.brightness_ready {
+            "读取中".to_string()
+        } else {
+            controls
+                .brightness
+                .map(|v| format!("{:.0}", (v * 100.0).round()))
+                .unwrap_or_else(|| "不支持".to_string())
+        };
+        draw_control_slider(
+            p,
+            bri_r,
+            bri_glyph,
+            self.ctrl_bri.x,
+            &bri_label,
+            bri_ready,
+            p.hover == Some(Action::BrightnessSlider),
+        );
+        p.hit(bri_r, Action::BrightnessSlider);
+
+        // 右侧：WLAN / 蓝牙磁贴（旧版 Tile：圆形图标 + 标题 + 副标题，开启时圆底变蓝）
+        let tile_x = c.x + c.w - CTRL_TILE_W;
+        let tile_y = c.y + CTRL_BLOCK_TOP;
+        let wifi_sub = if controls.wifi_available {
+            if controls.wifi_on { "已开启" } else { "已关闭" }
+        } else {
+            "未检测到 · 点击打开设置"
+        };
+        draw_control_tile(
+            p,
+            Rect::new(tile_x, tile_y, CTRL_TILE_W, CTRL_TILE_H),
+            "\u{E701}",
+            "WLAN",
+            wifi_sub,
+            self.ctrl_wifi.x,
+            controls.wifi_available,
+            Action::ToggleWifi,
+        );
+        let bt_sub = if controls.bt_available {
+            if controls.bt_on { "已开启" } else { "已关闭" }
+        } else {
+            "未检测到 · 点击打开设置"
+        };
+        draw_control_tile(
+            p,
+            Rect::new(
+                tile_x,
+                tile_y + CTRL_TILE_H + CTRL_TILE_GAP,
+                CTRL_TILE_W,
+                CTRL_TILE_H,
+            ),
+            "\u{E702}",
+            "蓝牙",
+            bt_sub,
+            self.ctrl_bt.x,
+            controls.bt_available,
+            Action::ToggleBt,
+        );
+    }
+
     fn paint_settings(&self, p: &mut Painter, panel: Rect) {
         let c = content_rect(panel);
         p.text("设置", c.x, c.y, 15.5, 22.0, true, TEXT, 120.0, 0);
@@ -2144,6 +2309,131 @@ fn paint_home(
     }
 }
 
+
+fn draw_control_slider(
+    p: &mut Painter,
+    r: Rect,
+    glyph: &str,
+    shown: f32,
+    label: &str,
+    available: bool,
+    hovered: bool,
+) {
+    let v = shown.clamp(0.0, 1.0);
+    let track = if hovered {
+        [255, 255, 255, 50]
+    } else {
+        TRACK
+    };
+    p.rect(r, track, r.h * 0.5);
+    let mut fill_right = r.x;
+    if v > 0.001 && available {
+        let fw = (r.w * v).max(r.h).min(r.w);
+        fill_right = r.x + fw;
+        p.rect(
+            Rect::new(r.x, r.y, fw, r.h),
+            [245, 250, 255, 240],
+            r.h * 0.5,
+        );
+    }
+    // 图标：被白色填充盖住时改用深色，否则用半透明白
+    let icon_cx = r.x + r.h * 0.55;
+    let on_fill = fill_right >= icon_cx + 5.0;
+    let icon_col = if on_fill {
+        [28, 30, 36, 235]
+    } else if available {
+        [246, 250, 255, 217]
+    } else {
+        [246, 250, 255, 128]
+    };
+    p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
+
+    // 右侧数值 / 状态标签
+    let label_col = if !available {
+        [246, 250, 255, 120]
+    } else if v > 0.9 {
+        [28, 30, 36, 190]
+    } else {
+        TEXT2
+    };
+    p.text(
+        label,
+        r.x + r.w - 15.0,
+        r.y + (r.h - 16.0) * 0.5 - 0.5,
+        11.5,
+        16.0,
+        true,
+        label_col,
+        90.0,
+        2,
+    );
+}
+
+fn draw_control_tile(
+    p: &mut Painter,
+    r: Rect,
+    glyph: &str,
+    title: &str,
+    sub: &str,
+    on_spring: f32,
+    enabled: bool,
+    action: Action,
+) {
+    let hovered = p.hover == Some(action);
+    p.rect(
+        r,
+        if hovered { CARD_HOVER } else { CARD },
+        16.0,
+    );
+    let d = r.h - 16.0;
+    let circle = Rect::new(r.x + 8.0, r.y + 8.0, d, d);
+    let t = on_spring.clamp(0.0, 1.0);
+    // 圆底颜色从轨道白 40 过渡到强调蓝 #79d8ff
+    let col = [
+        (255.0 + (121.0 - 255.0) * t).round() as u8,
+        (255.0 + (216.0 - 255.0) * t).round() as u8,
+        (255.0 + (255.0 - 255.0) * t).round() as u8,
+        (40.0 + (255.0 - 40.0) * t).round() as u8,
+    ];
+    p.rect(circle, col, d * 0.5);
+    p.icon(
+        glyph,
+        circle.cx(),
+        circle.cy(),
+        15.5,
+        if t > 0.5 {
+            DARK
+        } else {
+            [246, 250, 255, 217]
+        },
+    );
+    let tx = circle.x + circle.w + 9.0;
+    let tw = (r.x + r.w - 6.0 - tx).max(20.0);
+    let a = if enabled { 1.0 } else { 0.45 };
+    p.text(
+        title,
+        tx,
+        r.y + 8.0,
+        12.5,
+        17.0,
+        true,
+        [TEXT[0], TEXT[1], TEXT[2], (255.0 * a) as u8],
+        tw,
+        0,
+    );
+    p.text(
+        sub,
+        tx,
+        r.y + 28.0,
+        11.0,
+        15.0,
+        false,
+        [TEXT[0], TEXT[1], TEXT[2], (189.0 * a) as u8],
+        tw,
+        0,
+    );
+    p.hit(r, action);
+}
 
 fn action_tile(
     p: &mut Painter,
