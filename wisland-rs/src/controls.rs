@@ -24,8 +24,28 @@ pub struct ControlsState {
     pub bt_available: bool,
     /// Windows 系统代理（Internet Settings ProxyEnable）是否开启
     pub sysproxy_on: bool,
-    /// 是否检测到 Clash Verge / mihomo 系客户端正在运行
+    /// 是否检测到代理客户端正在运行（API 态或仅系统代理的降级态）
     pub clash_running: bool,
+    /// Clash/mihomo 控制 API 是否可用（模式 / 节点 / TUN 能力）
+    pub clash_api: bool,
+    /// 代理客户端显示名：Clash Verge / Mihomo Party / v2rayN ...
+    pub clash_client: String,
+    /// rule / global / direct
+    pub clash_mode: String,
+    pub clash_tun: bool,
+    /// 实时速率（B/s）
+    pub clash_up: f64,
+    pub clash_down: f64,
+    /// 当前策略组、当前节点、组内节点列表
+    pub clash_group: String,
+    pub clash_node: String,
+    pub clash_nodes: Vec<String>,
+    /// 当前节点最后已知延迟（ms）
+    pub clash_delay: Option<u32>,
+    /// 系统代理服务器地址（ProxyServer，如 127.0.0.1:7897）
+    pub clash_srv: String,
+    /// 连接失败原因（调试 / 降级展示）
+    pub clash_error: String,
 }
 
 impl Default for ControlsState {
@@ -42,6 +62,18 @@ impl Default for ControlsState {
             bt_available: false,
             sysproxy_on: false,
             clash_running: false,
+            clash_api: false,
+            clash_client: String::new(),
+            clash_mode: String::new(),
+            clash_tun: false,
+            clash_up: 0.0,
+            clash_down: 0.0,
+            clash_group: String::new(),
+            clash_node: String::new(),
+            clash_nodes: Vec::new(),
+            clash_delay: None,
+            clash_srv: String::new(),
+            clash_error: String::new(),
         }
     }
 }
@@ -76,6 +108,11 @@ enum RadioCmd {
 enum ProxyCmd {
     Set(bool),
     Refresh,
+    SetMode(String),
+    SetTun(bool),
+    SelectNode { group: String, name: String },
+    TestDelay(String),
+    OpenApp,
 }
 
 impl ControlsHandle {
@@ -188,6 +225,58 @@ impl ControlsHandle {
         let on = self.state.lock().map(|s| !s.sysproxy_on).unwrap_or(false);
         self.edit(|s| s.sysproxy_on = on);
         let _ = self.proxy_tx.send(ProxyCmd::Set(on));
+    }
+
+    pub fn set_clash_mode(&self, mode: &str) {
+        if !matches!(mode, "rule" | "global" | "direct") {
+            return;
+        }
+        let mode_s = mode.to_string();
+        self.edit(|s| {
+            if s.clash_api {
+                s.clash_mode = mode_s.clone();
+            }
+        });
+        let _ = self.proxy_tx.send(ProxyCmd::SetMode(mode_s));
+    }
+
+    pub fn set_clash_tun(&self, enable: bool) {
+        self.edit(|s| {
+            if s.clash_api {
+                s.clash_tun = enable;
+            }
+        });
+        let _ = self.proxy_tx.send(ProxyCmd::SetTun(enable));
+    }
+
+    pub fn toggle_clash_tun(&self) {
+        let on = self.state.lock().map(|s| s.clash_tun).unwrap_or(false);
+        self.set_clash_tun(!on);
+    }
+
+    pub fn select_clash_node(&self, group: &str, name: &str) {
+        let group_s = group.to_string();
+        let name_s = name.to_string();
+        self.edit(|s| {
+            if s.clash_api && !name_s.is_empty() {
+                s.clash_node = name_s.clone();
+                s.clash_delay = None;
+            }
+        });
+        let _ = self.proxy_tx.send(ProxyCmd::SelectNode {
+            group: group_s,
+            name: name_s,
+        });
+    }
+
+    pub fn test_clash_delay(&self, name: &str) {
+        if !name.is_empty() {
+            let _ = self.proxy_tx.send(ProxyCmd::TestDelay(name.to_string()));
+        }
+    }
+
+    pub fn open_clash_app(&self) {
+        let _ = self.proxy_tx.send(ProxyCmd::OpenApp);
     }
 
     pub fn refresh(&self) {
@@ -871,50 +960,132 @@ fn radio_thread(state: Arc<Mutex<ControlsState>>, version: Arc<AtomicU64>, rx: m
 
 // ───────────────────────────── 系统代理（Clash Verge） ─────────────────────────────
 
-fn parse_proxy_port(text: &str) -> Option<u16> {
-    let mut mixed: Option<u16> = None;
-    let mut plain: Option<u16> = None;
+/// 读取 yaml 顶层标量（忽略缩进子项与注释），用于 Clash 客户端配置解析。
+fn yaml_scalar(text: &str, key: &str) -> Option<String> {
     for raw in text.lines() {
-        if raw.starts_with(' ') || raw.starts_with('\t') || raw.trim_start().starts_with('#') {
+        if raw.starts_with(' ') || raw.starts_with('\t') {
             continue;
         }
         let line = raw.split('#').next().unwrap_or("").trim();
-        let parse = |prefix: &str| -> Option<u16> {
-            line.strip_prefix(prefix)
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .filter(|p| *p > 0)
+        let Some(rest) = line.strip_prefix(key) else {
+            continue;
         };
-        if let Some(p) = parse("mixed-port:") {
-            mixed = Some(p);
-        } else if let Some(p) = parse("port:") {
-            plain = Some(p);
+        let Some(val) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let mut v = val.trim();
+        if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+            || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+        {
+            v = &v[1..v.len() - 1];
         }
+        let v = v.trim();
+        if v.is_empty() {
+            return None;
+        }
+        return Some(v.to_string());
     }
-    mixed.or(plain)
+    None
 }
 
-fn clash_proxy_port() -> u16 {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("APPDATA") {
-        dirs.push(std::path::PathBuf::from(p).join("io.github.clash-verge-rev.clash-verge-rev"));
-        dirs.push(std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("mihomo-party"));
+fn parse_proxy_port(text: &str) -> Option<u16> {
+    yaml_scalar(text, "mixed-port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .or_else(|| {
+            yaml_scalar(text, "port")
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+        })
+}
+
+/// 代理客户端配置与默认目录（对齐旧版 services/clash.py）。
+#[derive(Clone, Default)]
+struct ClashCfg {
+    secret: String,
+    controller: String,
+    pipe_cfg: String,
+    port: u16,
+    client_hint: String,
+}
+
+const CLASH_CLIENTS: &[(&str, &str, &[&str], &[&str])] = &[
+    (
+        "Clash Verge",
+        "clash-verge.exe",
+        &["%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev", "%LOCALAPPDATA%\\io.github.clash-verge-rev.clash-verge-rev"],
+        &["config.yaml", "clash-verge.yaml", "verge.yaml"],
+    ),
+    (
+        "Clash for Windows",
+        "clash for windows.exe",
+        &["%USERPROFILE%\\.config\\clash"],
+        &["config.yaml"],
+    ),
+    (
+        "Mihomo Party",
+        "mihomo-party.exe",
+        &["%APPDATA%\\mihomo-party"],
+        &["config.yaml", "config.yml"],
+    ),
+    (
+        "Clash Nyanpasu",
+        "clash-nyanpasu.exe",
+        &["%APPDATA%\\moe.elaina.clash.nyanpasu"],
+        &["config.yaml"],
+    ),
+    ("FlClash", "flclash.exe", &["%APPDATA%\\FlClash"], &["config.yaml"]),
+];
+
+fn expand_env_path(p: &str) -> std::path::PathBuf {
+    let mut out = p.to_string();
+    for var in ["APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+        if let Ok(v) = std::env::var(var) {
+            out = out.replace(&format!("%{var}%"), &v);
+        }
     }
-    if let Ok(p) = std::env::var("LOCALAPPDATA") {
-        dirs.push(std::path::PathBuf::from(p).join("io.github.clash-verge-rev.clash-verge-rev"));
-    }
-    if let Ok(p) = std::env::var("USERPROFILE") {
-        dirs.push(std::path::PathBuf::from(p).join(".config").join("clash"));
-    }
-    for dir in dirs {
-        for file in ["config.yaml", "clash-verge.yaml", "config.yml", "verge.yaml"] {
-            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
-                if let Some(p) = parse_proxy_port(&text) {
-                    return p;
+    std::path::PathBuf::from(out)
+}
+
+fn load_clash_config() -> ClashCfg {
+    let mut c = ClashCfg::default();
+    for (who, _exe, dirs, files) in CLASH_CLIENTS {
+        for d in *dirs {
+            let dir = expand_env_path(d);
+            if !dir.is_dir() {
+                continue;
+            }
+            for f in *files {
+                let Ok(text) = std::fs::read_to_string(dir.join(f)) else {
+                    continue;
+                };
+                if let Some(s) = yaml_scalar(&text, "secret") {
+                    c.secret = s;
+                }
+                if let Some(s) = yaml_scalar(&text, "external-controller") {
+                    c.controller = s;
+                    if c.client_hint.is_empty() {
+                        c.client_hint = (*who).to_string();
+                    }
+                }
+                if let Some(s) = yaml_scalar(&text, "external-controller-pipe") {
+                    c.pipe_cfg = s;
+                    if c.client_hint.is_empty() {
+                        c.client_hint = (*who).to_string();
+                    }
+                }
+                if c.port == 0 {
+                    if let Some(p) = parse_proxy_port(&text) {
+                        c.port = p;
+                    }
                 }
             }
         }
     }
-    7897
+    if c.port == 0 {
+        c.port = 7897;
+    }
+    c
 }
 
 mod sysproxy {
@@ -976,6 +1147,48 @@ mod sysproxy {
         }
     }
 
+    /// 读取 ProxyServer（如 127.0.0.1:7897）；旧版系统代理磁贴开启时直接显示它。
+    pub fn read_server() -> String {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let key = wide(INET_KEY);
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return String::new();
+            }
+            let name = wide("ProxyServer");
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut size: u32 = 0;
+            let mut res = RegQueryValueExW(
+                hkey,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut size),
+            );
+            let mut out = String::new();
+            if res == ERROR_SUCCESS && ty == REG_SZ && size >= 2 {
+                let mut buf = vec![0u16; (size as usize) / 2 + 1];
+                res = RegQueryValueExW(
+                    hkey,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut size),
+                );
+                if res == ERROR_SUCCESS {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    out = String::from_utf16_lossy(&buf[..len]);
+                }
+            }
+            let _ = RegCloseKey(hkey);
+            out
+        }
+    }
+
     pub fn write_enabled(enable: bool, port: u16) -> bool {
         unsafe {
             let mut hkey = HKEY::default();
@@ -1020,34 +1233,521 @@ mod sysproxy {
     }
 }
 
-fn clash_pipe_present() -> bool {
+const COMMON_PORTS: &[u16] = &[9090, 9097, 9091, 6170, 9095, 6756, 7890];
+const SKIP_GROUPS: &[&str] = &["GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+const GROUP_TYPES: &[&str] = &["Selector", "URLTest", "Fallback", "LoadBalance", "Relay"];
+const DELAY_URL: &str = "http://www.gstatic.com/generate_204";
+
+fn find_pipe(configured: &str) -> Option<String> {
+    let normalized = configured.replace('/', "\\");
+    let base = normalized.rsplit('\\').next().unwrap_or("").to_string();
+    let mut fallback: Option<String> = None;
     if let Ok(rd) = std::fs::read_dir(r"\\.\pipe") {
         for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.starts_with("verge-mihomo") && !name.starts_with("clash-verge-service") {
-                return true;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !base.is_empty() && name == base {
+                return Some(format!(r"\\.\pipe\{name}"));
+            }
+            let lower = name.to_ascii_lowercase();
+            if fallback.is_none()
+                && lower.starts_with("verge-mihomo")
+                && !lower.starts_with("clash-verge-service")
+            {
+                fallback = Some(format!(r"\\.\pipe\{name}"));
             }
         }
     }
-    false
+    fallback
 }
 
-fn local_port_open(port: u16) -> bool {
+fn http_complete(buf: &[u8]) -> bool {
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+    let body = &buf[pos + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    for line in head.lines() {
+        if let Some(v) = line.strip_prefix("content-length:") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                return body.len() >= n;
+            }
+        }
+    }
+    let status_line = head.lines().next().unwrap_or("");
+    let parts: Vec<&str> = status_line.split_whitespace().collect();
+    matches!(parts.get(1).copied(), Some("204") | Some("304"))
+}
+
+fn dechunk(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 2 <= data.len() {
+        let Some(rel) = data[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let j = i + rel;
+        let line = String::from_utf8_lossy(&data[i..j]);
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let start = j + 2;
+        let end = (start + size).min(data.len());
+        out.extend_from_slice(&data[start..end]);
+        i = (end + 2).min(data.len());
+    }
+    out
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("响应不完整".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..pos]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let _ver = parts.next();
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "响应格式错误".to_string())?;
+    let mut chunked = false;
+    let mut content_len: Option<usize> = None;
+    for ln in lines {
+        let Some((k, v)) = ln.split_once(':') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if k == "content-length" {
+            content_len = v.parse().ok();
+        }
+    }
+    let mut body = raw[pos + 4..].to_vec();
+    if chunked {
+        body = dechunk(&body);
+    } else if let Some(n) = content_len {
+        body.truncate(n.min(body.len()));
+    }
+    Ok((status, body))
+}
+
+/// 在 Windows 命名管道上手写 HTTP/1.1（mihomo external-controller-pipe）。
+fn pipe_request(
+    pipe: &str,
+    method: &str,
+    path: &str,
+    secret: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if !secret.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {secret}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    let mut data = req.into_bytes();
+    if let Some(b) = body {
+        data.extend_from_slice(b);
+    }
+    let mut file = None;
+    for attempt in 0..6 {
+        match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                if code == 231 || code == 16 {
+                    std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+                    continue;
+                }
+                return Err(format!("pipe open: {e}"));
+            }
+        }
+    }
+    let mut f = file.ok_or_else(|| "管道忙".to_string())?;
+    f.write_all(&data).map_err(|e| format!("pipe write: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if http_complete(&buf) {
+                    break;
+                }
+            }
+            Err(e) => {
+                if buf.is_empty() {
+                    return Err(format!("pipe read: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    parse_http_response(&buf)
+}
+
+#[derive(Clone, Debug)]
+enum ClashTransport {
+    Pipe(String),
+    Http(String),
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn clash_request(
+    t: &ClashTransport,
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    let body_bytes = body.map(|v| serde_json::to_vec(v).unwrap_or_default());
+    let (status, data) = match t {
+        ClashTransport::Pipe(pipe) => {
+            pipe_request(pipe, method, path, secret, body_bytes.as_deref())?
+        }
+        ClashTransport::Http(base) => {
+            let url = format!("{base}{path}");
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(500))
+                .timeout(Duration::from_secs(3))
+                .build();
+            let mut req = agent.request(method, &url);
+            if !secret.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {secret}"));
+            }
+            if body_bytes.is_some() {
+                req = req.set("Content-Type", "application/json");
+            }
+            let res = match &body_bytes {
+                Some(bytes) => req.send_bytes(bytes),
+                None => req.call(),
+            };
+            match res {
+                Ok(r) => {
+                    let st = r.status();
+                    let mut buf = Vec::new();
+                    let _ = r.into_reader().read_to_end(&mut buf);
+                    (st, buf)
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let mut buf = Vec::new();
+                    let _ = r.into_reader().read_to_end(&mut buf);
+                    (code, buf)
+                }
+                Err(e) => return Err(format!("HTTP 请求失败：{e}")),
+            }
+        }
+    };
+    if status == 401 {
+        return Err("鉴权失败（secret）".into());
+    }
+    if status >= 400 {
+        let msg = serde_json::from_slice::<serde_json::Value>(&data)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        return Err(format!("HTTP {status} {msg}").trim().to_string());
+    }
+    if data.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(serde_json::from_slice(&data).unwrap_or(serde_json::Value::Null))
+}
+
+fn tcp_host_open(host: &str) -> bool {
     use std::net::{SocketAddr, TcpStream};
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+    let addr = host.trim_start_matches("http://").trim_end_matches('/');
+    let Ok(sa) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&sa, Duration::from_millis(150)).is_ok()
 }
 
-fn publish_proxy_state(
-    state: &Arc<Mutex<ControlsState>>,
-    version: &Arc<AtomicU64>,
-    enabled: bool,
-    running: bool,
-) {
-    publish(state, version, |s| {
-        s.sysproxy_on = enabled;
-        s.clash_running = running;
-    });
+fn normalize_controller(controller: &str) -> String {
+    let mut host = controller.trim().to_string();
+    if host.starts_with(':') {
+        host = format!("127.0.0.1{host}");
+    }
+    host.replace("0.0.0.0", "127.0.0.1")
+}
+
+fn detect_clash_transport(cfg: &ClashCfg) -> Option<ClashTransport> {
+    // 1) Verge 系命名管道最快，且不必先尝试可能超时的 HTTP 控制端口
+    if let Some(pipe) = find_pipe(&cfg.pipe_cfg) {
+        let t = ClashTransport::Pipe(pipe);
+        if clash_request(&t, &cfg.secret, "GET", "/version", None).is_ok() {
+            return Some(t);
+        }
+    }
+    // 2) 配置里的 external-controller 或常见控制端口
+    let mut bases: Vec<String> = Vec::new();
+    if !cfg.controller.is_empty() {
+        bases.push(format!("http://{}", normalize_controller(&cfg.controller)));
+    }
+    bases.push(format!("http://127.0.0.1:{}", cfg.port));
+    for port in COMMON_PORTS {
+        bases.push(format!("http://127.0.0.1:{port}"));
+    }
+    for base in bases {
+        let host = base.trim_start_matches("http://").to_string();
+        if !tcp_host_open(&host) {
+            continue;
+        }
+        let t = ClashTransport::Http(base);
+        if clash_request(&t, &cfg.secret, "GET", "/version", None).is_ok() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn running_exes() -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let Ok(out) = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .output()
+    else {
+        return names;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        let rest = &line[1..];
+        if let Some(end) = rest.find('"') {
+            let exe = rest[..end].trim().to_ascii_lowercase();
+            if !exe.is_empty() {
+                names.insert(exe);
+            }
+        }
+    }
+    names
+}
+
+fn process_match(procs: &std::collections::HashSet<String>) -> Option<String> {
+    for (who, exe, _, _) in CLASH_CLIENTS {
+        if procs.contains(*exe) {
+            return Some((*who).to_string());
+        }
+    }
+    let stems: std::collections::HashSet<String> = procs
+        .iter()
+        .map(|n| n.split('.').next().unwrap_or(n).to_string())
+        .collect();
+    for (who, exe, _, _) in CLASH_CLIENTS {
+        if stems.contains(exe.split('.').next().unwrap_or(exe)) {
+            return Some((*who).to_string());
+        }
+    }
+    if procs.contains("v2rayn.exe") || procs.contains("v2ray.exe") {
+        return Some("v2rayN".into());
+    }
+    None
+}
+
+fn guess_clash_client(
+    procs: &std::collections::HashSet<String>,
+    cfg: &ClashCfg,
+    api: bool,
+) -> String {
+    if let Some(who) = process_match(procs) {
+        return who;
+    }
+    if !cfg.client_hint.is_empty() {
+        cfg.client_hint.clone()
+    } else if api {
+        "Mihomo".into()
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClashProxyInfo {
+    group: String,
+    node: String,
+    nodes: Vec<String>,
+    delay: Option<u32>,
+}
+
+fn last_delay(
+    proxies: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    depth: u8,
+) -> Option<u32> {
+    let p = proxies.get(name)?;
+    if let Some(hist) = p.get("history").and_then(|v| v.as_array()) {
+        if let Some(last) = hist.last() {
+            if let Some(dl) = last.get("delay").and_then(|v| v.as_u64()) {
+                if dl > 0 {
+                    return Some(dl as u32);
+                }
+                let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !GROUP_TYPES.contains(&ty) {
+                    return None;
+                }
+            }
+        }
+    }
+    if depth < 4 {
+        if let Some(now) = p.get("now").and_then(|v| v.as_str()) {
+            if !now.is_empty() {
+                return last_delay(proxies, now, depth + 1);
+            }
+        }
+    }
+    None
+}
+
+fn fetch_proxies(
+    t: &ClashTransport,
+    secret: &str,
+    mode: &str,
+) -> Result<ClashProxyInfo, String> {
+    let data = clash_request(t, secret, "GET", "/proxies", None)?;
+    let proxies = data
+        .get("proxies")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "无代理数据".to_string())?;
+    let glob = proxies.get("GLOBAL");
+    let mut group = String::new();
+    if mode == "global" && glob.is_some() {
+        group = "GLOBAL".into();
+    } else {
+        let mut order: Vec<String> = Vec::new();
+        if let Some(all) = glob.and_then(|g| g.get("all")).and_then(|v| v.as_array()) {
+            for n in all {
+                if let Some(s) = n.as_str() {
+                    order.push(s.to_string());
+                }
+            }
+        }
+        if order.is_empty() {
+            order.extend(proxies.keys().cloned());
+        }
+        for n in order {
+            if SKIP_GROUPS.contains(&n.as_str()) {
+                continue;
+            }
+            let ty = proxies
+                .get(&n)
+                .and_then(|p| p.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if ty == "Selector" {
+                group = n;
+                break;
+            }
+        }
+    }
+    if group.is_empty() {
+        return Ok(ClashProxyInfo::default());
+    }
+    let g = proxies.get(&group).and_then(|v| v.as_object());
+    let node = g
+        .and_then(|g| g.get("now"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let nodes: Vec<String> = g
+        .and_then(|g| g.get("all"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let delay = if node.is_empty() {
+        None
+    } else {
+        last_delay(proxies, &node, 0)
+    };
+    Ok(ClashProxyInfo {
+        group,
+        node,
+        nodes,
+        delay,
+    })
+}
+
+fn launch_clash_app() {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(&pf)
+                .join("Clash Verge")
+                .join("clash-verge.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(
+            std::path::PathBuf::from(&pf)
+                .join("Clash Verge")
+                .join("clash-verge.exe"),
+        );
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(&la)
+                .join("Programs")
+                .join("Clash Verge")
+                .join("clash-verge.exe"),
+        );
+    }
+    candidates.push(std::path::PathBuf::from(
+        r"C:\Program Files\Clash Verge\clash-verge.exe",
+    ));
+    for p in candidates {
+        if p.is_file() {
+            let _ = Command::new(&p).spawn();
+            return;
+        }
+    }
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", "clash-verge.exe"])
+        .creation_flags(0x08000000)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn proxy_thread(
@@ -1055,49 +1755,236 @@ fn proxy_thread(
     version: Arc<AtomicU64>,
     rx: mpsc::Receiver<ProxyCmd>,
 ) {
-    let mut port = clash_proxy_port();
-    let mut port_at = Instant::now();
-    let mut last_poll = Instant::now();
-    let poll = |port: u16| {
-        let enabled = sysproxy::read_enabled();
-        let running = clash_pipe_present() || local_port_open(port);
-        debug_log(format!(
-            "proxy poll enabled={enabled} clash_running={running} port={port}"
-        ));
-        publish_proxy_state(&state, &version, enabled, running);
-    };
-    poll(port);
+    let mut cfg = load_clash_config();
+    let mut cfg_at = Instant::now();
+    let mut transport = detect_clash_transport(&cfg);
+    let mut procs_at = Instant::now() - Duration::from_secs(10);
+    let mut procs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut last_totals: Option<(Instant, u64, u64)> = None;
+    let mut proxy_info = ClashProxyInfo::default();
+    let mut last_proxies_at = Instant::now() - Duration::from_secs(10);
+    let mut last_mode = String::new();
+    let mut last_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_ok = false;
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(600)) {
-            Ok(ProxyCmd::Set(enable)) => {
-                if port_at.elapsed() >= Duration::from_secs(10) {
-                    port = clash_proxy_port();
-                    port_at = Instant::now();
+        let interval = if last_ok {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(3)
+        };
+        let since_poll = last_poll.elapsed();
+        let wait = if since_poll >= interval {
+            Duration::from_millis(0)
+        } else {
+            (interval - since_poll).min(Duration::from_millis(250))
+        };
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => match cmd {
+                ProxyCmd::Set(enable) => {
+                    let port = cfg.port;
+                    let ok = sysproxy::write_enabled(enable, port);
+                    debug_log(format!("proxy set enable={enable} port={port} -> {ok}"));
+                    let real = sysproxy::read_enabled();
+                    let srv = sysproxy::read_server();
+                    publish(&state, &version, |s| {
+                        s.sysproxy_on = real;
+                        s.clash_srv = srv;
+                    });
                 }
-                let ok = sysproxy::write_enabled(enable, port);
-                debug_log(format!("proxy set enable={enable} port={port} -> {ok}"));
-                let real = sysproxy::read_enabled();
-                let running = clash_pipe_present() || local_port_open(port);
-                publish_proxy_state(&state, &version, real, running);
-                last_poll = Instant::now();
-            }
-            Ok(ProxyCmd::Refresh) => {
-                port = clash_proxy_port();
-                port_at = Instant::now();
-                poll(port);
-                last_poll = Instant::now();
-            }
+                ProxyCmd::Refresh => {
+                    cfg = load_clash_config();
+                    cfg_at = Instant::now();
+                    transport = detect_clash_transport(&cfg);
+                    last_poll = Instant::now() - Duration::from_secs(10);
+                }
+                ProxyCmd::SetMode(mode) => {
+                    if let Some(t) = &transport {
+                        let body = serde_json::json!({ "mode": mode });
+                        if clash_request(t, &cfg.secret, "PATCH", "/configs", Some(&body)).is_ok() {
+                            last_proxies_at = Instant::now() - Duration::from_secs(10);
+                            last_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                    }
+                }
+                ProxyCmd::SetTun(enable) => {
+                    if let Some(t) = &transport {
+                        let body = serde_json::json!({ "tun": { "enable": enable } });
+                        if clash_request(t, &cfg.secret, "PATCH", "/configs", Some(&body)).is_ok() {
+                            last_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                    }
+                }
+                ProxyCmd::SelectNode { group, name } => {
+                    if let Some(t) = &transport {
+                        let path = format!("/proxies/{}", url_encode(&group));
+                        let body = serde_json::json!({ "name": name });
+                        if clash_request(t, &cfg.secret, "PUT", &path, Some(&body)).is_ok() {
+                            last_proxies_at = Instant::now() - Duration::from_secs(10);
+                            last_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                    }
+                }
+                ProxyCmd::TestDelay(name) => {
+                    if let Some(t) = transport.clone() {
+                        let secret = cfg.secret.clone();
+                        let st = state.clone();
+                        let ver = version.clone();
+                        std::thread::spawn(move || {
+                            let path = format!(
+                                "/proxies/{}/delay?timeout=3000&url={}",
+                                url_encode(&name),
+                                url_encode(DELAY_URL)
+                            );
+                            let dl = clash_request(&t, &secret, "GET", &path, None)
+                                .ok()
+                                .and_then(|v| v.get("delay").and_then(|d| d.as_u64()))
+                                .map(|d| d as u32)
+                                .filter(|d| *d > 0);
+                            publish(&st, &ver, |s| {
+                                if s.clash_node == name {
+                                    s.clash_delay = dl;
+                                }
+                            });
+                        });
+                    }
+                }
+                ProxyCmd::OpenApp => {
+                    launch_clash_app();
+                }
+            },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if last_poll.elapsed() >= Duration::from_secs(3) {
-            if port_at.elapsed() >= Duration::from_secs(15) {
-                port = clash_proxy_port();
-                port_at = Instant::now();
+
+        if last_poll.elapsed() < interval {
+            continue;
+        }
+        last_poll = Instant::now();
+
+        if procs_at.elapsed() >= Duration::from_secs(8) {
+            procs = running_exes();
+            procs_at = Instant::now();
+        }
+        if cfg_at.elapsed() >= Duration::from_secs(15) {
+            cfg = load_clash_config();
+            cfg_at = Instant::now();
+        }
+        if transport.is_none() {
+            transport = detect_clash_transport(&cfg);
+        }
+        let enabled = sysproxy::read_enabled();
+        let srv = sysproxy::read_server();
+        let mut success = false;
+
+        if let Some(t) = transport.clone() {
+            let poll_res = (|| -> Result<(String, bool, f64, f64, String, String, Vec<String>, Option<u32>), String> {
+                let conf = clash_request(&t, &cfg.secret, "GET", "/configs", None)?;
+                let mode = conf
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let tun = conf
+                    .get("tun")
+                    .and_then(|v| v.get("enable"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let conn = clash_request(&t, &cfg.secret, "GET", "/connections", None)
+                    .unwrap_or(serde_json::Value::Null);
+                let upt = conn.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dnt = conn.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let now = Instant::now();
+                let (mut up, mut down) = (0.0, 0.0);
+                if let Some((pt, pu, pd)) = last_totals {
+                    let dt = (now - pt).as_secs_f64().max(0.2);
+                    if upt >= pu && dnt >= pd {
+                        up = (upt - pu) as f64 / dt;
+                        down = (dnt - pd) as f64 / dt;
+                    }
+                }
+                last_totals = Some((now, upt, dnt));
+                if now.duration_since(last_proxies_at).as_secs_f64() > 5.0 || last_mode != mode {
+                    if let Ok(pi) = fetch_proxies(&t, &cfg.secret, &mode) {
+                        proxy_info = pi;
+                        last_proxies_at = now;
+                        last_mode = mode.clone();
+                    }
+                }
+                Ok((
+                    mode,
+                    tun,
+                    up,
+                    down,
+                    proxy_info.group.clone(),
+                    proxy_info.node.clone(),
+                    proxy_info.nodes.clone(),
+                    proxy_info.delay,
+                ))
+            })();
+            match poll_res {
+                Ok((mode, tun, up, down, group, node, nodes, delay)) => {
+                    success = true;
+                    last_ok = true;
+                    let client = guess_clash_client(&procs, &cfg, true);
+                    publish(&state, &version, |s| {
+                        s.sysproxy_on = enabled;
+                        s.clash_srv = srv.clone();
+                        s.clash_running = true;
+                        s.clash_api = true;
+                        s.clash_client = client.clone();
+                        s.clash_mode = mode;
+                        s.clash_tun = tun;
+                        s.clash_up = up;
+                        s.clash_down = down;
+                        s.clash_group = group;
+                        s.clash_node = node;
+                        s.clash_nodes = nodes;
+                        s.clash_delay = delay;
+                        s.clash_error.clear();
+                    });
+                }
+                Err(e) => {
+                    debug_log(format!("clash poll failed: {e}"));
+                    transport = None;
+                    last_totals = None;
+                    proxy_info = ClashProxyInfo::default();
+                    last_mode.clear();
+                    last_proxies_at = Instant::now() - Duration::from_secs(10);
+                }
             }
-            poll(port);
-            last_poll = Instant::now();
+        }
+
+        if !success {
+            last_ok = false;
+            let fallback = process_match(&procs);
+            publish(&state, &version, |s| {
+                s.sysproxy_on = enabled;
+                s.clash_srv = srv.clone();
+                s.clash_api = false;
+                s.clash_up = 0.0;
+                s.clash_down = 0.0;
+                s.clash_tun = false;
+                s.clash_mode.clear();
+                s.clash_group.clear();
+                s.clash_node.clear();
+                s.clash_nodes.clear();
+                s.clash_delay = None;
+                match &fallback {
+                    Some(c) => {
+                        s.clash_running = true;
+                        s.clash_client = c.clone();
+                        s.clash_error.clear();
+                    }
+                    None => {
+                        s.clash_running = false;
+                        if s.clash_client.is_empty() {
+                            s.clash_client = cfg.client_hint.clone();
+                        }
+                        s.clash_error = "代理客户端未运行".into();
+                    }
+                }
+            });
         }
     }
 }

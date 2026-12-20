@@ -86,6 +86,12 @@ pub enum Action {
     ToggleWifi,
     ToggleBt,
     ToggleSysProxy,
+    ToggleTun,
+    ClashMode(u8),
+    ClashOpenApp,
+    ClashNodeMenu,
+    ClashPickNode(usize),
+    ClashTestDelay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,31 +156,162 @@ fn nav_rects_from(widths: &[f32; 5]) -> [Rect; 5] {
     })
 }
 
-// ─────────────── 控制页几何（点击 / 拖动滑块与绘制共用） ───────────────
-const CTRL_COL_GAP: f32 = 12.0;
+// ─────────────── 控制页几何（点击 / 拖动滑块与绘制共用；对齐旧版 ControlsPage） ───────────────
+const CTRL_COL_GAP: f32 = 10.0;
+/// 右侧 2×2 磁贴网格总宽（旧版 gw.setFixedWidth(270)）
 const CTRL_TILE_W: f32 = 270.0;
-const CTRL_SLIDER_H: f32 = 42.0;
-const CTRL_TILE_H: f32 = 54.0;
-const CTRL_BLOCK_TOP: f32 = 44.0;
-const CTRL_ROW_GAP: f32 = 10.0;
+const CTRL_TILE_H: f32 = 52.0;
+const CTRL_TILE_GAP: f32 = 8.0;
+const CTRL_SLIDER_H: f32 = 34.0;
+const CTRL_SLIDER_GAP: f32 = 8.0;
+const CTRL_CARD_H: f32 = 82.0;
+const CTRL_SEG_W: f32 = 156.0;
+const CTRL_CARD_PAD_L: f32 = 14.0;
+const CTRL_CARD_PAD_R: f32 = 10.0;
+const CTRL_CARD_PAD_Y: f32 = 10.0;
+const CTRL_ROW1_H: f32 = 28.0;
+const CTRL_ROW2_H: f32 = 28.0;
+const CTRL_ROW_GAP: f32 = 6.0;
 
 fn controls_content_rect() -> Rect {
     let h = panel_h_for(Page::Controls, false);
     content_rect(Rect::new(PANEL_X, WIN_H - h, PANEL_W, h))
 }
 
+fn controls_left_w(c: &Rect) -> f32 {
+    c.w - CTRL_TILE_W - CTRL_COL_GAP
+}
+
 /// 返回控制页两个滑块（音量、亮度）的静止矩形。
 pub fn controls_slider_rects() -> (Rect, Rect) {
     let c = controls_content_rect();
-    let left_w = c.w - CTRL_TILE_W - CTRL_COL_GAP;
-    // 右侧三行磁贴总高 182，左侧两条滑块（各 42 高、间距 12）在其中垂直居中
-    let block_h = CTRL_TILE_H * 3.0 + CTRL_ROW_GAP * 2.0;
-    let sliders_h = CTRL_SLIDER_H * 2.0 + 12.0;
-    let y = c.y + CTRL_BLOCK_TOP + (block_h - sliders_h) * 0.5;
+    let w = controls_left_w(&c);
     (
-        Rect::new(c.x, y, left_w, CTRL_SLIDER_H),
-        Rect::new(c.x, y + CTRL_SLIDER_H + 12.0, left_w, CTRL_SLIDER_H),
+        Rect::new(c.x, c.y, w, CTRL_SLIDER_H),
+        Rect::new(
+            c.x,
+            c.y + CTRL_SLIDER_H + CTRL_SLIDER_GAP,
+            w,
+            CTRL_SLIDER_H,
+        ),
     )
+}
+
+/// Clash 卡片（左侧滑块下方）：客户端名 + 速率 + 打开按钮 / 模式分段 + 节点胶囊。
+fn controls_card_rect() -> Rect {
+    let c = controls_content_rect();
+    let w = controls_left_w(&c);
+    let y = c.y + (CTRL_SLIDER_H + CTRL_SLIDER_GAP) * 2.0;
+    Rect::new(c.x, y, w, CTRL_CARD_H)
+}
+
+/// 卡片第二行的分段控件（规则 / 全局 / 直连）与打开客户端按钮矩形。
+fn controls_seg_rect() -> Rect {
+    let card = controls_card_rect();
+    Rect::new(
+        card.x + CTRL_CARD_PAD_L,
+        card.y + CTRL_CARD_PAD_Y + CTRL_ROW1_H + CTRL_ROW_GAP,
+        CTRL_SEG_W,
+        CTRL_ROW2_H,
+    )
+}
+
+fn controls_open_rect() -> Rect {
+    let card = controls_card_rect();
+    Rect::new(
+        card.x + card.w - CTRL_CARD_PAD_R - CTRL_ROW1_H,
+        card.y + CTRL_CARD_PAD_Y,
+        CTRL_ROW1_H,
+        CTRL_ROW1_H,
+    )
+}
+
+/// 代理客户端名称缩写（旧版 short_node：含 @ 取 @ 后 5 个字符）。
+fn short_node(name: &str) -> String {
+    if let Some((_, rest)) = name.split_once('@') {
+        rest.chars().take(5).collect()
+    } else {
+        name.to_string()
+    }
+}
+
+fn clash_node_label(controls: &ControlsState) -> String {
+    if !controls.clash_api {
+        return "—".to_string();
+    }
+    let short = short_node(&controls.clash_node);
+    if let Some(ms) = controls.clash_delay {
+        format!("{short}  {ms}ms")
+    } else {
+        short
+    }
+}
+
+/// 节点胶囊（对齐旧版 PillButton：图标 + 文字，最大宽 190，右对齐卡片内边缘）。
+fn controls_node_rect(controls: &ControlsState) -> Rect {
+    let card = controls_card_rect();
+    let seg = controls_seg_rect();
+    let right = card.x + card.w - CTRL_CARD_PAD_R;
+    let max_w = (right - (seg.x + seg.w + 8.0)).max(60.0);
+    let label = clash_node_label(controls);
+    let want = (estimate_text_width(&label, 12.5) + 46.0).clamp(64.0, 190.0);
+    let w = want.min(max_w);
+    Rect::new(
+        right - w,
+        seg.y,
+        w,
+        CTRL_ROW2_H,
+    )
+}
+
+/// 右侧磁贴 2×2 网格：顺序与旧版 `(WLAN, 蓝牙, 系统代理, TUN 模式)` 一致。
+fn controls_tile_rects() -> (Rect, Rect, Rect, Rect) {
+    let c = controls_content_rect();
+    let grid_x = c.x + c.w - CTRL_TILE_W;
+    let tw = (CTRL_TILE_W - CTRL_TILE_GAP) * 0.5;
+    let total_h = CTRL_TILE_H * 2.0 + CTRL_TILE_GAP;
+    let y0 = c.y + (c.h - total_h) * 0.5;
+    let x1 = grid_x + tw + CTRL_TILE_GAP;
+    let y1 = y0 + CTRL_TILE_H + CTRL_TILE_GAP;
+    (
+        Rect::new(grid_x, y0, tw, CTRL_TILE_H),
+        Rect::new(x1, y0, tw, CTRL_TILE_H),
+        Rect::new(grid_x, y1, tw, CTRL_TILE_H),
+        Rect::new(x1, y1, tw, CTRL_TILE_H),
+    )
+}
+
+/// 节点选择浮层：像旧版 QMenu 一样弹在灵动岛上方，最多显示 5 行、滚轮滚动。
+const CLASH_MENU_ROWS: usize = 5;
+const CLASH_MENU_ROW_H: f32 = 30.0;
+const CLASH_MENU_H: f32 = 8.0 + CLASH_MENU_ROWS as f32 * CLASH_MENU_ROW_H + 9.0 + CLASH_MENU_ROW_H + 8.0;
+
+fn clash_menu_rect_for(rows: usize) -> Rect {
+    let rows = rows.clamp(1, CLASH_MENU_ROWS);
+    let h = 8.0 + rows as f32 * CLASH_MENU_ROW_H + 9.0 + CLASH_MENU_ROW_H + 8.0;
+    // 面板顶部 = WIN_H - 318；浮层悬在面板上方 8px，与旧版弹出菜单一致不遮挡控制页
+    Rect::new(PANEL_X + 150.0, WIN_H - 318.0 - h - 8.0, 340.0, h)
+}
+
+/// 浮层最大包围盒（用于交互区与悬停留驻判定）。
+fn clash_menu_zone() -> Rect {
+    Rect::new(PANEL_X + 146.0, WIN_H - 318.0 - CLASH_MENU_H - 14.0, 348.0, CLASH_MENU_H + 14.0)
+}
+
+/// 旧版 fmt_bytes(n, True) 同款速率格式：0B/s、12.3K/s、1.5M/s。
+fn fmt_rate(v: f64) -> String {
+    let units = ["B", "K", "M", "G", "T"];
+    let mut n = v.max(0.0);
+    let mut i = 0usize;
+    while n >= 1024.0 && i < units.len() - 1 {
+        n /= 1024.0;
+        i += 1;
+    }
+    if n >= 100.0 || i == 0 {
+        format!("{n:.0}{}/s", units[i])
+    } else {
+        format!("{n:.1}{}/s", units[i])
+    }
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -318,6 +455,13 @@ pub struct Ui {
     ctrl_wifi: Spring,
     ctrl_bt: Spring,
     ctrl_proxy: Spring,
+    ctrl_tun: Spring,
+    ctrl_mode: Spring,
+    /// 节点选择浮层开关与滚动位置
+    pub node_menu_open: bool,
+    pub node_menu_scroll: usize,
+    /// 浮层关闭后的驻留宽限：光标还停在面板上方菜单原位置时，给时间移回面板再判定收起
+    menu_grace_until: Option<Instant>,
 
     // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
     pub compact_view: CompactView,
@@ -396,6 +540,11 @@ impl Ui {
             ctrl_wifi: Spring::new(0.0, 380.0, 0.85),
             ctrl_bt: Spring::new(0.0, 380.0, 0.85),
             ctrl_proxy: Spring::new(0.0, 380.0, 0.85),
+            ctrl_tun: Spring::new(0.0, 380.0, 0.85),
+            ctrl_mode: Spring::new(0.0, 520.0, 0.72),
+            node_menu_open: false,
+            node_menu_scroll: 0,
+            menu_grace_until: None,
             compact_view: CompactView::Clock,
             compact_w: COMPACT_W,
             lyr_song_key: String::new(),
@@ -479,7 +628,17 @@ impl Ui {
 
     pub fn interactive_rect(&self) -> Rect {
         if self.expanded_target {
-            self.panel_target_rect().inflate(6.0)
+            let panel = self.panel_target_rect().inflate(6.0);
+            if self.node_menu_open {
+                // 浮层位于面板上方，需要一并纳入可点击区域
+                let mz = clash_menu_zone();
+                let x0 = panel.x.min(mz.x);
+                let y0 = panel.y.min(mz.y);
+                let x1 = (panel.x + panel.w).max(mz.x + mz.w);
+                let y1 = (panel.y + panel.h).max(mz.y + mz.h);
+                return Rect::new(x0, y0, x1 - x0, y1 - y0);
+            }
+            panel
         } else if self.drag_hover || self.box_open.x > 0.02 {
             let h = 36.0 + 80.0;
             let w = self.compact_w.max(COMPACT_W) + 48.0;
@@ -544,6 +703,8 @@ impl Ui {
         self.pending_nav = None;
         self.nav_armed = false;
         self.nav_last_cursor = None;
+        self.node_menu_open = false;
+        self.menu_grace_until = None;
         for i in 0..NAV_TABS.len() {
             self.nav_hover_amt[i].to(0.0, 400.0, 1.0);
             self.nav_bounce[i].to(0.0, 340.0, 0.34);
@@ -558,6 +719,7 @@ impl Ui {
 
     pub fn set_page(&mut self, page: Page) {
         if self.page != page {
+            self.node_menu_open = false;
             self.page = page;
             // Q 弹切页：欠阻尼弹簧让页面淡入 + 上浮回弹一次
             self.page_t.x = 0.0;
@@ -574,6 +736,38 @@ impl Ui {
                 self.sh.to(self.panel_h_target(), 760.0, 0.82);
             }
         }
+    }
+
+    pub fn node_menu_visible(&self) -> bool {
+        self.node_menu_open
+    }
+
+    pub fn close_node_menu(&mut self) {
+        if self.node_menu_open {
+            self.menu_grace_until = Some(Instant::now() + std::time::Duration::from_millis(900));
+        }
+        self.node_menu_open = false;
+    }
+
+    /// 打开/关闭节点选择浮层；打开时把当前节点滚动到可见区域。
+    pub fn toggle_node_menu(&mut self, total: usize, selected: Option<usize>) {
+        if total == 0 {
+            return;
+        }
+        if self.node_menu_open {
+            self.node_menu_open = false;
+            return;
+        }
+        let max_scroll = total.saturating_sub(CLASH_MENU_ROWS);
+        self.node_menu_scroll = selected.unwrap_or(0).min(max_scroll);
+        self.node_menu_open = true;
+    }
+
+    /// 滚轮滚动节点列表（delta > 0 向下）。
+    pub fn scroll_node_menu(&mut self, delta: i32, total: usize) {
+        let max_scroll = total.saturating_sub(CLASH_MENU_ROWS) as i32;
+        let cur = self.node_menu_scroll as i32 + delta;
+        self.node_menu_scroll = cur.clamp(0, max_scroll.max(0)) as usize;
     }
 
     /// 排入一次 0ms 定时切页（进入导航图标时调用）
@@ -747,7 +941,18 @@ impl Ui {
             self.leave_since = None;
         } else if self.expanded_target {
             let zone = self.panel_target_rect().inflate(10.0);
-            let inside = cursor_local.map(|(x, y)| zone.contains(x, y)).unwrap_or(false);
+            let menu_zone = clash_menu_zone();
+            let grace = self
+                .menu_grace_until
+                .map(|t| now < t)
+                .unwrap_or(false);
+            let inside = cursor_local
+                .map(|(x, y)| {
+                    zone.contains(x, y)
+                        || (self.node_menu_open && menu_zone.contains(x, y))
+                        || grace
+                })
+                .unwrap_or(false);
             if inside {
                 self.leave_since = None;
             } else {
@@ -832,6 +1037,18 @@ impl Ui {
         self.ctrl_wifi.to(if controls.wifi_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_bt.to(if controls.bt_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_proxy.to(if controls.sysproxy_on { 1.0 } else { 0.0 }, 380.0, 0.85);
+        self.ctrl_tun.to(if controls.clash_tun { 1.0 } else { 0.0 }, 380.0, 0.85);
+        let mode_idx = match controls.clash_mode.as_str() {
+            "global" => 1.0,
+            "direct" => 2.0,
+            _ => 0.0,
+        };
+        self.ctrl_mode.to(mode_idx, 520.0, 0.72);
+        if self.node_menu_open
+            && (!self.expanded_target || self.page != Page::Controls || !controls.clash_api)
+        {
+            self.node_menu_open = false;
+        }
 
         // 步进所有弹簧
         self.box_open.step(dt);
@@ -856,6 +1073,8 @@ impl Ui {
         self.ctrl_wifi.step(dt);
         self.ctrl_bt.step(dt);
         self.ctrl_proxy.step(dt);
+        self.ctrl_tun.step(dt);
+        self.ctrl_mode.step(dt);
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -888,6 +1107,8 @@ impl Ui {
             || self.ctrl_wifi.active()
             || self.ctrl_bt.active()
             || self.ctrl_proxy.active()
+            || self.ctrl_tun.active()
+            || self.ctrl_mode.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -2159,21 +2380,8 @@ fn paint_home(
         }
     }
 
-    fn paint_controls(&self, p: &mut Painter, panel: Rect, controls: &ControlsState) {
-        let c = content_rect(panel);
-        p.text("控制", c.x, c.y, 15.5, 22.0, true, TEXT, 120.0, 0);
-        p.text(
-            "系统音量 · 屏幕亮度 · 无线连接",
-            c.x + c.w,
-            c.y + 3.0,
-            11.0,
-            15.0,
-            false,
-            TEXT3,
-            260.0,
-            2,
-        );
-
+    fn paint_controls(&self, p: &mut Painter, _panel: Rect, controls: &ControlsState) {
+        // 旧版 ControlsPage 无页标题，内容区直接从音量滑块开始。
         // 左侧：音量 / 亮度粗滑块（旧版 iOS 控制中心风格）
         let (vol_r, bri_r) = controls_slider_rects();
         let vol_glyph = if controls.muted {
@@ -2222,9 +2430,8 @@ fn paint_home(
         );
         p.hit(bri_r, Action::BrightnessSlider);
 
-        // 右侧：WLAN / 蓝牙磁贴（旧版 Tile：圆形图标 + 标题 + 副标题，开启时圆底变蓝）
-        let tile_x = c.x + c.w - CTRL_TILE_W;
-        let tile_y = c.y + CTRL_BLOCK_TOP;
+        // 右侧：2×2 磁贴（旧版顺序：WLAN / 蓝牙 / 系统代理 / TUN 模式）
+        let (wifi_r, bt_r, proxy_r, tun_r) = controls_tile_rects();
         let wifi_sub = if controls.wifi_available {
             if controls.wifi_on { "已开启" } else { "已关闭" }
         } else {
@@ -2232,7 +2439,7 @@ fn paint_home(
         };
         draw_control_tile(
             p,
-            Rect::new(tile_x, tile_y, CTRL_TILE_W, CTRL_TILE_H),
+            wifi_r,
             "\u{E701}",
             "WLAN",
             wifi_sub,
@@ -2245,10 +2452,9 @@ fn paint_home(
         } else {
             "未检测到 · 点击打开设置"
         };
-        let tile_row = CTRL_TILE_H + CTRL_ROW_GAP;
         draw_control_tile(
             p,
-            Rect::new(tile_x, tile_y + tile_row, CTRL_TILE_W, CTRL_TILE_H),
+            bt_r,
             "\u{E702}",
             "蓝牙",
             bt_sub,
@@ -2257,26 +2463,303 @@ fn paint_home(
             Action::ToggleBt,
         );
 
-        // 系统代理（对齐旧版：检测到 Clash Verge / mihomo 运行时出现，或系统代理仍开着时保留以便关闭）
+        // 系统代理：开启时副标题直接显示系统代理地址（如 127.0.0.1:7897），与旧版一致
         if controls.clash_running || controls.sysproxy_on {
             let proxy_sub = if controls.sysproxy_on {
-                "已开启"
+                if !controls.clash_srv.is_empty() {
+                    controls.clash_srv.clone()
+                } else {
+                    "已开启".to_string()
+                }
             } else if controls.clash_running {
-                "已关闭"
+                "已关闭".to_string()
             } else {
-                "Clash 未运行"
+                "Clash 未运行".to_string()
             };
             draw_control_tile(
                 p,
-                Rect::new(tile_x, tile_y + tile_row * 2.0, CTRL_TILE_W, CTRL_TILE_H),
+                proxy_r,
                 "\u{E774}",
                 "系统代理",
-                proxy_sub,
+                &proxy_sub,
                 self.ctrl_proxy.x,
                 controls.clash_running || controls.sysproxy_on,
                 Action::ToggleSysProxy,
             );
         }
+        // TUN 模式：仅在代理控制 API 可用时显示
+        if controls.clash_running && controls.clash_api {
+            draw_control_tile(
+                p,
+                tun_r,
+                "\u{E945}",
+                "TUN 模式",
+                if controls.clash_tun { "已开启" } else { "已关闭" },
+                self.ctrl_tun.x,
+                true,
+                Action::ToggleTun,
+            );
+        }
+
+        // 左侧下方：Clash 状态卡（客户端 / 实时速率 / 模式分段 / 当前加速地区节点与延迟）
+        if controls.clash_running {
+            self.paint_clash_card(p, controls);
+        }
+        // 节点选择浮层最后绘制，命中区优先
+        if self.node_menu_open {
+            self.paint_clash_menu(p, controls);
+        }
+    }
+
+    fn paint_clash_card(&self, p: &mut Painter, controls: &ControlsState) {
+        let card = controls_card_rect();
+        p.rect(card, CARD, 18.0);
+        let row1_y = card.y + CTRL_CARD_PAD_Y;
+        let open_r = controls_open_rect();
+        let client = if controls.clash_client.is_empty() {
+            "Clash Verge"
+        } else {
+            controls.clash_client.as_str()
+        };
+        p.text(
+            client,
+            card.x + CTRL_CARD_PAD_L,
+            row1_y,
+            13.0,
+            CTRL_ROW1_H,
+            true,
+            TEXT,
+            130.0,
+            0,
+        );
+        let speed = if controls.clash_api {
+            format!(
+                "↑ {}   ↓ {}",
+                fmt_rate(controls.clash_up),
+                fmt_rate(controls.clash_down)
+            )
+        } else {
+            "仅系统代理".to_string()
+        };
+        p.text(
+            speed,
+            open_r.x - 6.0,
+            row1_y,
+            11.5,
+            CTRL_ROW1_H,
+            false,
+            TEXT2,
+            190.0,
+            2,
+        );
+        // 打开代理客户端（旧版圆形 IconButton ±hover 底）
+        if p.hover == Some(Action::ClashOpenApp) {
+            p.rect(open_r, [255, 255, 255, 36], CTRL_ROW1_H * 0.5);
+        }
+        p.icon(
+            "\u{E8A7}",
+            open_r.cx(),
+            open_r.cy(),
+            13.0,
+            [246, 250, 255, 230],
+        );
+        p.hit(open_r, Action::ClashOpenApp);
+
+        if !controls.clash_api {
+            return;
+        }
+
+        // 第二行左：规则 / 全局 / 直连 分段选择（弹性滑块对齐旧版 Segmented）
+        let seg = controls_seg_rect();
+        let seg_w = seg.w / 3.0;
+        let sel = match controls.clash_mode.as_str() {
+            "global" => 1usize,
+            "direct" => 2usize,
+            _ => 0usize,
+        };
+        let pos = self.ctrl_mode.x.clamp(-0.2, 2.2);
+        let pill = Rect::new(
+            seg.x + seg_w * pos + 2.0,
+            seg.y + 2.0,
+            seg_w - 4.0,
+            seg.h - 4.0,
+        );
+        p.rect(pill, [255, 255, 255, 150], pill.h * 0.5);
+        let modes = ["规则", "全局", "直连"];
+        for (i, label) in modes.iter().enumerate() {
+            let r = Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h);
+            let active = i == sel;
+            p.text(
+                *label,
+                r.cx(),
+                seg.y,
+                12.0,
+                seg.h,
+                false,
+                if active { DARK } else { [246, 250, 255, 153] },
+                seg_w - 6.0,
+                1,
+            );
+            p.hit(r, Action::ClashMode(i as u8));
+        }
+
+        // 第二行右：当前节点胶囊（地区 / 节点名 + 延迟）
+        let node_r = controls_node_rect(controls);
+        let node_hover = p.hover == Some(Action::ClashNodeMenu);
+        p.rect(
+            node_r,
+            if node_hover { CARD_HOVER } else { CARD },
+            node_r.h * 0.5,
+        );
+        p.icon(
+            "\u{E774}",
+            node_r.x + 21.0,
+            node_r.cy(),
+            13.0,
+            [246, 250, 255, 235],
+        );
+        // 节点名 + 延迟：宽度不足时自动脱掉「2x专线-」这类前缀，始终保留地区与延迟
+        let full = short_node(&controls.clash_node);
+        let region = full.split_once('-').map(|(_, r)| r).unwrap_or(full.as_str());
+        let delay_txt = controls.clash_delay.map(|ms| format!("{ms}ms"));
+        let has_delay = delay_txt.is_some();
+        let avail = (node_r.w - 44.0).max(16.0);
+        let delay_w = delay_txt
+            .as_deref()
+            .map(|d| estimate_text_width(d, 11.5))
+            .unwrap_or(0.0);
+        let name_budget = if has_delay {
+            (avail - delay_w - 6.0).max(20.0)
+        } else {
+            avail
+        };
+        let shown = if estimate_text_width(&full, 12.5) <= name_budget {
+            full.clone()
+        } else if estimate_text_width(region, 12.5) <= name_budget {
+            region.to_string()
+        } else {
+            full
+        };
+        p.text(
+            shown,
+            node_r.x + 33.0,
+            node_r.y,
+            12.5,
+            node_r.h,
+            false,
+            [246, 250, 255, 235],
+            name_budget,
+            0,
+        );
+        if let Some(d) = delay_txt {
+            p.text(
+                d,
+                node_r.x + node_r.w - 10.0,
+                node_r.y,
+                11.5,
+                node_r.h,
+                false,
+                [246, 250, 255, 196],
+                delay_w + 2.0,
+                2,
+            );
+        }
+        p.hit(node_r, Action::ClashNodeMenu);
+    }
+
+    fn paint_clash_menu(&self, p: &mut Painter, controls: &ControlsState) {
+        let total = controls.clash_nodes.len().min(60);
+        if total == 0 {
+            return;
+        }
+        let rows = total.min(CLASH_MENU_ROWS);
+        let max_scroll = total.saturating_sub(CLASH_MENU_ROWS);
+        let scroll = self.node_menu_scroll.min(max_scroll);
+        let menu = clash_menu_rect_for(rows);
+        // 深色浮层底上保持浅色字，不参与背景自适应墨色翻转
+        let saved_lums = p.ink_lums;
+        p.ink_lums = None;
+        p.rect_border(menu, [22, 26, 36, 238], 16.0, [255, 255, 255, 26], 1.0);
+        let row_w = menu.w - 16.0;
+        for r in 0..rows {
+            let idx = scroll + r;
+            let Some(name) = controls.clash_nodes.get(idx) else {
+                break;
+            };
+            let rr = Rect::new(
+                menu.x + 8.0,
+                menu.y + 8.0 + r as f32 * CLASH_MENU_ROW_H,
+                row_w,
+                CLASH_MENU_ROW_H,
+            );
+            let act = Action::ClashPickNode(idx);
+            let is_cur = *name == controls.clash_node;
+            if p.hover == Some(act) {
+                p.rect(rr, [255, 255, 255, 34], 8.0);
+            } else if is_cur {
+                p.rect(rr, [121, 216, 255, 34], 8.0);
+            }
+            let short = short_node(name);
+            let label = if let Some((prefix, _)) = name.split_once('@') {
+                format!("{short}    {prefix}")
+            } else {
+                short
+            };
+            if is_cur {
+                p.icon("\u{E73E}", rr.x + 18.0, rr.cy(), 11.0, ACCENT);
+            }
+            p.text(
+                label,
+                rr.x + 32.0,
+                rr.y,
+                12.0,
+                rr.h,
+                false,
+                [246, 250, 255, 232],
+                (rr.w - 44.0).max(20.0),
+                0,
+            );
+            p.hit(rr, act);
+        }
+        let sep_y = menu.y + 8.0 + rows as f32 * CLASH_MENU_ROW_H + 4.0;
+        p.rect(
+            Rect::new(menu.x + 12.0, sep_y, menu.w - 24.0, 1.0),
+            [255, 255, 255, 32],
+            0.5,
+        );
+        let fr = Rect::new(
+            menu.x + 8.0,
+            sep_y + 5.0,
+            row_w,
+            CLASH_MENU_ROW_H,
+        );
+        let footer_hover = p.hover == Some(Action::ClashTestDelay);
+        if footer_hover {
+            p.rect(fr, [255, 255, 255, 34], 8.0);
+        }
+        p.text(
+            "测试当前节点延迟",
+            fr.x + 32.0,
+            fr.y,
+            12.0,
+            fr.h,
+            false,
+            [246, 250, 255, 225],
+            (fr.w - 44.0).max(20.0),
+            0,
+        );
+        p.hit(fr, Action::ClashTestDelay);
+        if total > CLASH_MENU_ROWS {
+            let track_x = menu.x + menu.w - 6.0;
+            let track_y = menu.y + 10.0;
+            let track_h = rows as f32 * CLASH_MENU_ROW_H - 4.0;
+            p.rect(Rect::new(track_x, track_y, 2.0, track_h), [255, 255, 255, 24], 1.0);
+            let thumb_h = (track_h * rows as f32 / total as f32).max(16.0);
+            let thumb_y = track_y
+                + (track_h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
+            p.rect(Rect::new(track_x, thumb_y, 2.0, thumb_h), [255, 255, 255, 110], 1.0);
+        }
+        p.ink_lums = saved_lums;
     }
 
     fn paint_settings(&self, p: &mut Painter, panel: Rect) {

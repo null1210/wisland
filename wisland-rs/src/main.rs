@@ -172,6 +172,52 @@ impl App {
             Action::ToggleSysProxy => {
                 toggle_sysproxy(st);
             }
+            Action::ToggleTun => {
+                if st.controls_state.clash_api {
+                    st.controls.toggle_clash_tun();
+                    sync_controls(st);
+                    st.wants_redraw = true;
+                }
+            }
+            Action::ClashMode(i) => {
+                let mode = match i {
+                    1 => "global",
+                    2 => "direct",
+                    _ => "rule",
+                };
+                st.controls.set_clash_mode(mode);
+                sync_controls(st);
+                st.wants_redraw = true;
+            }
+            Action::ClashOpenApp => {
+                st.controls.open_clash_app();
+            }
+            Action::ClashNodeMenu => {
+                let total = st.controls_state.clash_nodes.len().min(60);
+                let selected = st
+                    .controls_state
+                    .clash_nodes
+                    .iter()
+                    .position(|n| *n == st.controls_state.clash_node);
+                st.ui.toggle_node_menu(total, selected);
+                st.wants_redraw = true;
+            }
+            Action::ClashPickNode(idx) => {
+                if let Some(name) = st.controls_state.clash_nodes.get(idx).cloned() {
+                    let group = st.controls_state.clash_group.clone();
+                    st.controls.select_clash_node(&group, &name);
+                    st.ui.close_node_menu();
+                    sync_controls(st);
+                    st.wants_redraw = true;
+                }
+            }
+            Action::ClashTestDelay => {
+                let node = st.controls_state.clash_node.clone();
+                st.controls.test_clash_delay(&node);
+                st.ui.close_node_menu();
+                sync_controls(st);
+                st.wants_redraw = true;
+            }
         }
     }
 
@@ -514,6 +560,24 @@ impl App {
         let ly = (gy - st.window_pos.1) as f32 / st.scale.max(0.25);
         st.cursor_local = Some((lx, ly));
         st.mouse_down = true;
+        // 节点选择浮层打开时：菜单项照常命中，其余点击只负责关闭浮层
+        if st.ui.node_menu_visible() {
+            if let Some(act) = st.ui.hit_test(lx, ly) {
+                match act {
+                    Action::ClashPickNode(_) | Action::ClashTestDelay => {
+                        self.handle_action(el, act);
+                    }
+                    _ => {
+                        st.ui.close_node_menu();
+                        st.wants_redraw = true;
+                    }
+                }
+            } else {
+                st.ui.close_node_menu();
+                st.wants_redraw = true;
+            }
+            return;
+        }
         if st.ui.expanded_target {
             if let Some(act) = st.ui.hit_test(lx, ly) {
                 match act {
@@ -972,7 +1036,12 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                if dy.abs() > 0.01
+                if dy.abs() > 0.01 && st.ui.node_menu_visible() {
+                    // 节点选择浮层：滚轮上下滚动列表
+                    let total = st.controls_state.clash_nodes.len().min(60);
+                    st.ui.scroll_node_menu(if dy < 0.0 { 1 } else { -1 }, total);
+                    st.wants_redraw = true;
+                } else if dy.abs() > 0.01
                     && !st.ui.expanded_target
                     && !st.ui.drag_hover
                     && !st.ui.box_open.active()
