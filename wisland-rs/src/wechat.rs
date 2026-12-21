@@ -1193,36 +1193,397 @@ impl WeChatStore {
     }
 }
 
-/// 打开 / 唤起微信客户端（用于点击消息预览卡片）。
-pub fn open_wechat() {
-    use windows::core::PWSTR;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+fn window_title(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    unsafe {
+        let n = GetWindowTextLengthW(hwnd);
+        if n <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (n + 1) as usize];
+        let got = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..got.max(0) as usize])
+    }
+}
+
+fn window_class(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    unsafe {
+        let mut buf = [0u16; 256];
+        let got = GetClassNameW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..got.max(0) as usize])
+    }
+}
+
+fn is_tray_helper_title(title: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains("trayiconmessagewindow")
+        || matches!(
+            t.as_str(),
+            "wxtrayiconwindow" | "wxmessagewindow" | "wechattrayiconwindow"
+        )
+}
+
+/// 一次 Toolhelp 快照拿到所有微信进程 PID，后续枚举窗口只做 PID 比对，
+/// 避免对系统中每个隐藏窗口逐个 OpenProcess / 查询映像路径导致卡顿或阻塞。
+fn weixin_process_ids() -> HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    for pid in list_weixin_pids() {
-        let mut buf = [0u16; 1024];
-        let mut sz = buf.len() as u32;
-        let path = unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                .ok()
-                .and_then(|h| {
-                    let _guard = ProcessHandle(h);
-                    if QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut sz).is_ok() {
-                        Some(String::from_utf16_lossy(&buf[..sz as usize]))
-                    } else {
-                        None
-                    }
-                })
+    let mut out = HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
         };
-        if let Some(p) = path {
-            if !p.is_empty() && std::process::Command::new(p).spawn().is_ok() {
-                return;
+        let _guard = ProcessHandle(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if is_wechat_exe_name(&name) {
+                    out.insert(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
             }
         }
+    }
+    out
+}
+
+fn window_pid(hwnd: windows::Win32::Foundation::HWND) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn enum_top_windows() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let out = &mut *(lparam.0 as *mut Vec<HWND>);
+            out.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut out: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn is_window_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut v = 0u32;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut v as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && v != 0
+}
+
+const WS_EX_TOOLWINDOW_I: isize = 0x0000_0080;
+const WS_EX_APPWINDOW_I: isize = 0x0004_0000;
+const WS_EX_NOACTIVATE_I: isize = 0x0800_0000;
+
+fn window_rect(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// 找到已经显示在桌面/任务栏（Alt-Tab）里的微信主窗口，Z 序最靠上的那个。
+fn find_visible_wechat_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+    };
+    let pids = weixin_process_ids();
+    if pids.is_empty() {
+        return None;
+    }
+    for h in enum_top_windows() {
+        if !pids.contains(&window_pid(h)) {
+            continue;
+        }
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ex & WS_EX_TOOLWINDOW_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if ex & WS_EX_NOACTIVATE_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if GetWindow(h, GW_OWNER).is_ok() && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if is_window_cloaked(h) {
+                continue;
+            }
+            let title = window_title(h);
+            if title.trim().is_empty() || is_tray_helper_title(&title) {
+                continue;
+            }
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// 找被收进托盘的微信主窗口（不可见但仍在进程里，标题为 微信/Weixin/WeChat）。
+fn find_hidden_wechat_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_OWNER};
+    let helper_classes = [
+        "IME",
+        "MSCTFIME UI",
+        "GDI+ Hook Window Class",
+        "Electron_NotifyIconHostWindow",
+        "Base_PowerMessageWindow",
+    ];
+    let pids = weixin_process_ids();
+    if pids.is_empty() {
+        return None;
+    }
+    let mut best: Option<((i32, i64), windows::Win32::Foundation::HWND)> = None;
+    for h in enum_top_windows() {
+        if !pids.contains(&window_pid(h)) {
+            continue;
+        }
+        unsafe {
+            if IsWindowVisible(h).as_bool() || GetWindow(h, GW_OWNER).is_ok() {
+                continue;
+            }
+            let title = window_title(h);
+            let t = title.trim();
+            if t.is_empty() || is_tray_helper_title(t) {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ex & WS_EX_TOOLWINDOW_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if ex & WS_EX_NOACTIVATE_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if is_window_cloaked(h) {
+                continue;
+            }
+            let cls = window_class(h);
+            if helper_classes.contains(&cls.as_str()) || cls.ends_with("_WidgetWin_0") {
+                continue;
+            }
+            let (_, _, w, ht) = window_rect(h);
+            if w < 200 || ht < 200 {
+                continue;
+            }
+            let main_title = matches!(t.to_lowercase().as_str(), "微信" | "weixin" | "wechat") as i32;
+            let score = (main_title, (w as i64) * (ht as i64));
+            if best.map(|(s, _)| score > s).unwrap_or(true) {
+                best = Some((score, h));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+fn is_iconic(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+fn is_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// 把已有窗口切到前台；参考旧版 `WindowService.activate`，必要时临时 AttachThreadInput。
+fn activate_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
+    };
+    if !is_window(hwnd) {
+        return false;
+    }
+    unsafe {
+        if is_iconic(hwnd) {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut ok = SetForegroundWindow(hwnd).as_bool();
+        if !ok || GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let tgt_tid = GetWindowThreadProcessId(hwnd, None);
+            let mut attached: Vec<u32> = Vec::new();
+            for t in [fg_tid, tgt_tid] {
+                if t != 0 && t != cur_tid && AttachThreadInput(cur_tid, t, true).as_bool() {
+                    attached.push(t);
+                }
+            }
+            let _ = BringWindowToTop(hwnd);
+            ok = SetForegroundWindow(hwnd).as_bool();
+            for t in attached {
+                let _ = AttachThreadInput(cur_tid, t, false);
+            }
+        }
+        let _ = BringWindowToTop(hwnd);
+        ok || GetForegroundWindow() == hwnd
+    }
+}
+
+/// 微信 4.x 主窗口被收进托盘时的 Win32 兜底显示（正常优先走微信自己的 Ctrl+Alt+W）。
+fn show_hidden_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW};
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if is_iconic(hwnd) {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let (left, top, w, ht) = window_rect(hwnd);
+        if w > 0 && ht > 0 {
+            let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !hm.0.is_null() && GetMonitorInfoW(hm, &mut mi).as_bool() {
+                let wk = mi.rcWork;
+                let right = left + w;
+                let bottom = top + ht;
+                let visible = right > wk.left && left < wk.right && bottom > wk.top && top < wk.bottom;
+                if !visible {
+                    let gap = 32.min(wk.right - wk.left - w).min(wk.bottom - wk.top - ht).max(0);
+                    let x = if right <= wk.left {
+                        wk.left + gap
+                    } else if left >= wk.right {
+                        wk.right - w - gap
+                    } else {
+                        left.min(wk.right - w).max(wk.left)
+                    };
+                    let y = if bottom <= wk.top {
+                        wk.top + gap
+                    } else if top >= wk.bottom {
+                        wk.bottom - ht - gap
+                    } else {
+                        top.min(wk.bottom - ht).max(wk.top)
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND(std::ptr::null_mut())),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        activate_window(hwnd)
+    }
+}
+
+/// 发送微信自带的「打开微信」全局快捷键 Ctrl+Alt+W（与旧版 config apps.restore_hotkey 一致）。
+fn send_wechat_restore_hotkey() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
+    };
+    let keys = [VK_CONTROL.0 as u8, VK_MENU.0 as u8, b'W'];
+    unsafe {
+        for &vk in &keys {
+            keybd_event(vk, 0, KEYBD_EVENT_FLAGS(0), 0);
+        }
+        for &vk in keys.iter().rev() {
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        }
+    }
+    true
+}
+
+fn wechat_process_running() -> bool {
+    !weixin_process_ids().is_empty()
+}
+
+/// 打开 / 唤起已运行的微信主面板（对齐旧版 `WindowService.open_or_focus`）：
+/// 1. 已有可见窗口 → 激活；
+/// 2. 主窗口收在托盘里 → 先发微信自带全局快捷键 Ctrl+Alt+W，500ms 后仍未出现再 ShowWindow 兜底；
+/// 3. 进程在但窗口没找到 → 仍只发快捷键，不重复启动新微信；
+/// 4. 完全没运行 → 才启动 Weixin.exe。
+pub fn open_wechat() {
+    if let Some(hwnd) = find_visible_wechat_window() {
+        let _ = activate_window(hwnd);
+        return;
+    }
+    if let Some(hidden) = find_hidden_wechat_window() {
+        if send_wechat_restore_hotkey() {
+            let raw = hidden.0 as isize;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(500));
+                let h = windows::Win32::Foundation::HWND(raw as *mut c_void);
+                if is_window(h) && find_visible_wechat_window().is_none() {
+                    let _ = show_hidden_window(h);
+                }
+            });
+            return;
+        }
+        if show_hidden_window(hidden) {
+            return;
+        }
+    }
+    if wechat_process_running() {
+        if send_wechat_restore_hotkey() {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(600));
+                if let Some(hwnd) = find_visible_wechat_window() {
+                    let _ = activate_window(hwnd);
+                }
+            });
+        }
+        return;
     }
     for cand in [
         r"C:\Program Files\Tencent\Weixin\Weixin.exe",
         r"C:\Program Files (x86)\Tencent\Weixin\Weixin.exe",
+        r"C:\Program Files\Tencent\WeChat\WeChat.exe",
+        r"C:\Program Files (x86)\Tencent\WeChat\WeChat.exe",
     ] {
         if Path::new(cand).is_file() && std::process::Command::new(cand).spawn().is_ok() {
             return;
