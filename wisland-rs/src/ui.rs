@@ -3,7 +3,7 @@ use crate::controls::ControlsState;
 use crate::gfx::{CoverData, GlassParams, ImageInstance, Scene, ShapeInstance, TextSpec};
 use crate::lyrics::Lyrics;
 use crate::media::MediaSnapshot;
-use crate::model::{format_bytes, truncate_chars, DownloadItem};
+use crate::model::{format_bytes, truncate_chars, DownloadItem, ThemeKind};
 use crate::wechat::WeChatMessage;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,98 @@ const ACCENT: [u8; 4] = [121, 216, 255, 255];
 const ACCENT_SOFT: [u8; 4] = [121, 216, 255, 58];
 const GREEN: [u8; 4] = [79, 224, 176, 255];
 
+// Create 主题色板（取自 post-impressionist-create-style：黄铜工坊 / 羊皮纸大底 + 紫铜 + 黄铜）
+#[allow(dead_code)]
+const CR_PAPER: [u8; 4] = [228, 204, 169, 255]; // #e4cca9 羊皮纸大底
+const CR_PAPER_LIGHT: [u8; 4] = [246, 234, 212, 255]; // #f6ead4 卡片 / 列表行
+const CR_CREAM: [u8; 4] = [251, 243, 223, 255]; // #fbf3df 高亮 / 内细线
+const CR_INK: [u8; 4] = [47, 43, 37, 255]; // #2f2b25 炭墨正文
+const CR_INK2: [u8; 4] = [83, 67, 49, 255]; // 次级墨色
+#[allow(dead_code)]
+const CR_INK3: [u8; 4] = [104, 84, 62, 255]; // 弱化墨色
+const CR_COPPER: [u8; 4] = [113, 74, 64, 255]; // #714a40 紫铜暗
+const CR_COPPER_LIGHT: [u8; 4] = [135, 90, 77, 255]; // #875a4d 紫铜主色
+const CR_COPPER_DARK: [u8; 4] = [74, 45, 49, 255]; // #4a2d31 暗红棕
+const CR_BRASS: [u8; 4] = [191, 154, 68, 255]; // #bf9a44 黄铜
+const CR_BRASS_DARK: [u8; 4] = [170, 132, 54, 255]; // 黄铜暗一档（排线）
+const CR_SLATE: [u8; 4] = [48, 48, 48, 255]; // #303030 深板岩
+const CR_SLATE_LIGHT: [u8; 4] = [64, 64, 64, 255]; // #404040
+const CR_STEEL: [u8; 4] = [141, 143, 141, 255]; // #8d8f8d 冷钢
+const CR_TEAL: [u8; 4] = [47, 93, 98, 255]; // #2f5d62 深青点缀
+const CR_OUTLINE: [u8; 4] = [16, 12, 10, 255]; // #100c0a 1px 深色描边
+
+fn with_a(c: [u8; 4], a: u8) -> [u8; 4] {
+    [c[0], c[1], c[2], a]
+}
+
+/// 识别显式 Create 色板颜色（含 alpha 变体），避免在 rgba 映射时被二次转换。
+fn is_create_palette(c: [u8; 4]) -> bool {
+    matches!(
+        (c[0], c[1], c[2]),
+        (228, 204, 169)
+            | (246, 234, 212)
+            | (251, 243, 223)
+            | (47, 43, 37)
+            | (83, 67, 49)
+            | (104, 84, 62)
+            | (113, 74, 64)
+            | (135, 90, 77)
+            | (74, 45, 49)
+            | (191, 154, 68)
+            | (170, 132, 54)
+            | (48, 48, 48)
+            | (64, 64, 64)
+            | (141, 143, 141)
+            | (47, 93, 98)
+            | (16, 12, 10)
+    )
+}
+
+/// 把旧液态玻璃主题的语义色映射到 Create 色板（白/蓝白 → 墨色，青蓝强调 → 紫铜，绿 → 深青）。
+fn create_map(c: [u8; 4]) -> [u8; 4] {
+    if is_create_palette(c) {
+        return c;
+    }
+    let [r, g, b, a] = c;
+    let (ri, gi, bi) = (r as i16, g as i16, b as i16);
+    // 微信绿保持品牌识别色
+    if (r, g, b) == (7, 193, 96) {
+        return c;
+    }
+    // 青绿/紫色小面积点缀 → 深青
+    if gi > ri + 40 && gi > bi + 10 {
+        return with_a(CR_TEAL, a);
+    }
+    if bi > ri + 20 && ri > 150 && gi < 195 {
+        return with_a(CR_TEAL, a);
+    }
+    // 青蓝强调 → 紫铜
+    if bi > ri + 20 && ri > 100 && bi > 190 {
+        if r >= 180 {
+            return with_a(CR_COPPER_LIGHT, a);
+        }
+        return with_a(CR_COPPER, a);
+    }
+    // 深色（原液态主题的深墨/白字反色）→ 炭墨
+    if ri < 90 && gi < 90 && bi < 90 {
+        return with_a(CR_INK, a);
+    }
+    // 白 / 蓝白中性色：按透明度语义分档
+    if r >= 200 && g >= 200 && b >= 185 {
+        if a >= 200 {
+            return with_a(CR_INK, a);
+        }
+        if a >= 80 {
+            return with_a(CR_INK2, ((a as f32) * 1.45).min(255.0) as u8);
+        }
+        if a >= 20 {
+            return with_a(CR_COPPER_LIGHT, a);
+        }
+        return with_a(CR_BRASS, a);
+    }
+    c
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -76,6 +168,7 @@ pub enum Action {
     Nav(Page),
     TogglePin,
     ToggleRefraction,
+    SetTheme(ThemeKind),
     GoHome,
     Quit,
     OpenDataDir,
@@ -597,6 +690,7 @@ pub struct Ui {
     // 展开状态机
     pub pinned: bool,
     pub refraction: bool,
+    pub theme: ThemeKind,
     pub expanded_target: bool,
     pub perp_started: bool,
     pub expand_started: Option<Instant>,
@@ -625,7 +719,7 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(pinned: bool, refraction: bool) -> Self {
+    pub fn new(pinned: bool, refraction: bool, theme: ThemeKind) -> Self {
         // 常驻展开模式直接从展开尺寸起步，避免卡在“目标已展开但弹簧仍为胶囊尺寸”
         let (sw, sh) = if pinned {
             (PANEL_W, HOME_PANEL_H)
@@ -686,6 +780,7 @@ impl Ui {
             lyr_marquee: false,
             pinned,
             refraction,
+            theme,
             expanded_target: pinned,
             perp_started: pinned,
             expand_started: None,
@@ -1535,8 +1630,13 @@ impl Ui {
         let body = Rect::new(cx - ew * 0.5, bottom - eh, ew, eh);
         let target_h = panel_h_for(self.page, !stash.is_empty());
         let e = ((eh - COMPACT_H) / (target_h - COMPACT_H)).clamp(0.0, 1.0);
-        // 旧版圆角：收起 18，展开 30（四角一致，底部也保持圆润的液态玻璃角）
-        let rad = lerp(18.0, 30.0, e);
+        // 旧版圆角：收起 18，展开 30；Create 主题改为更克制的平直圆角（8 / 12）
+        let rad = if self.theme == ThemeKind::Create {
+            lerp(8.0, 12.0, e)
+        } else {
+            lerp(18.0, 30.0, e)
+        };
+        let solid = self.theme == ThemeKind::Create;
         let glass = GlassParams {
             win_w: WIN_W,
             cx,
@@ -1546,7 +1646,8 @@ impl Ui {
             radii: [rad, rad, rad, rad],
             glass_k: self.glass_k.x.clamp(0.0, 1.0),
             lum,
-            refraction: self.refraction,
+            refraction: self.refraction && !solid,
+            solid,
         };
 
         // ── 收起态内容 ──
@@ -1618,6 +1719,7 @@ impl Ui {
                     hover: self.hover_action,
                     ink_lums: Some(lums),
                     ink_global_lum: lum,
+                    theme: self.theme,
                 };
                 self.paint_expanded(
                     &mut p,
@@ -1685,6 +1787,7 @@ impl Ui {
             hover: self.hover_action,
             ink_lums: Some(ink_lums),
             ink_global_lum,
+            theme: self.theme,
         };
         let cx = WIN_W * 0.5;
         let cy = body.cy();
@@ -1977,7 +2080,12 @@ impl Ui {
         // 左侧微信绿色圆形图标
         let cr = Rect::new(body.x + 10.0, cy - 12.0, 24.0, 24.0);
         p.rect(cr, WECHAT, 12.0);
-        p.icon("\u{E8BD}", cr.cx(), cy - 0.5, 13.0, [255, 255, 255, 255]);
+        let on_wechat = if p.theme == ThemeKind::Create {
+            CR_CREAM
+        } else {
+            [255, 255, 255, 255]
+        };
+        p.icon("\u{E8BD}", cr.cx(), cy - 0.5, 13.0, on_wechat);
 
         // 右侧：时间 + 未读总数 pill
         let stamp = if msg.time > 0.0 { msg.time } else { now };
@@ -2004,7 +2112,7 @@ impl Ui {
             let pill_w = (estimate_text_width(&txt, 10.0) + 11.0).max(18.0);
             let pill = Rect::new(cursor_right - pill_w, cy - 8.5, pill_w, 17.0);
             p.rect(pill, WECHAT, 8.5);
-            p.text(txt, pill.cx(), cy - 6.5, 10.0, 13.0, true, [255, 255, 255, 255], pill_w, 1);
+            p.text(txt, pill.cx(), cy - 6.5, 10.0, 13.0, true, on_wechat, pill_w, 1);
             cursor_right = pill.x - 7.0;
         }
 
@@ -2049,11 +2157,26 @@ impl Ui {
                 body.w - 20.0,
                 (body.h - COMPACT_H - 11.0).max(24.0),
             );
-            p.rect(
-                box_r,
-                [10, 22, 38, (120.0 * op) as u8],
-                12.0,
-            );
+            if p.theme == ThemeKind::Create {
+                p.rect_border(
+                    box_r,
+                    with_a(CR_CREAM, (255.0 * op) as u8),
+                    6.0,
+                    with_a(CR_COPPER, (255.0 * op) as u8),
+                    1.0,
+                );
+            } else {
+                p.rect(
+                    box_r,
+                    [10, 22, 38, (120.0 * op) as u8],
+                    12.0,
+                );
+            }
+            let label_col = if p.theme == ThemeKind::Create {
+                with_a(CR_INK2, (255.0 * op).min(255.0) as u8)
+            } else {
+                [246, 250, 255, (190.0 * op) as u8]
+            };
             p.text(
                 "消息内容",
                 box_r.x + 10.0,
@@ -2061,10 +2184,15 @@ impl Ui {
                 10.5,
                 15.0,
                 false,
-                [246, 250, 255, (190.0 * op) as u8],
+                label_col,
                 120.0,
                 0,
             );
+            let link_col = if p.theme == ThemeKind::Create {
+                with_a(CR_COPPER, (255.0 * op).min(255.0) as u8)
+            } else {
+                [121, 216, 255, (225.0 * op) as u8]
+            };
             p.text(
                 "点击打开微信",
                 box_r.x + box_r.w - 10.0,
@@ -2072,12 +2200,17 @@ impl Ui {
                 10.0,
                 15.0,
                 false,
-                [121, 216, 255, (225.0 * op) as u8],
+                link_col,
                 110.0,
                 2,
             );
             let detail = msg.detail_text();
             let text_w = box_r.w - 20.0;
+            let body_col = if p.theme == ThemeKind::Create {
+                with_a(CR_INK, (255.0 * op).min(255.0) as u8)
+            } else {
+                [246, 250, 255, (230.0 * op) as u8]
+            };
             let lines = wrap_text_lines(&detail, 12.0, text_w, 4);
             for (i, line) in lines.iter().enumerate() {
                 p.text(
@@ -2087,7 +2220,7 @@ impl Ui {
                     12.0,
                     17.0,
                     false,
-                    [246, 250, 255, (230.0 * op) as u8],
+                    body_col,
                     text_w,
                     0,
                 );
@@ -2247,16 +2380,48 @@ impl Ui {
         cover: Option<&CoverData>,
         controls: &ControlsState,
     ) {
-        // ── 底部导航栏（旧版 NavBar：非激活只显图标，激活项展开图标+文字；液体模式胶囊极淡）──
+        // ── 底部导航栏（旧版 NavBar：非激活只显图标，激活项展开图标+文字）──
         let rects = self.nav_paint_rects();
+        let create = self.theme == ThemeKind::Create;
         let pill = Rect::new(
             self.nav_pill_x.x + 1.0,
             NAV_Y + 1.0,
             (self.nav_pill_w.x - 2.0).max(NAV_ICON_W * 0.8),
             NAV_H - 2.0,
         );
-        // 选中胶囊（旧版液态玻璃滑块）：内缩 1px，纵向渐变白 26 → 8，只有填充没有描边
-        p.rect_grad(pill, [255, 255, 255, 26], [255, 255, 255, 8], pill.h * 0.5);
+        if create {
+            // Create：页顶纯色黄铜条带 + 深板岩底栏 + 黄铜选中块（斜排线）+ 极细描边
+            p.rect(
+                Rect::new(panel.x + 18.0, panel.y + 7.0, panel.w - 36.0, 3.0),
+                CR_BRASS,
+                1.5,
+            );
+            let nav_bg = Rect::new(
+                panel.x + PAD - 4.0,
+                NAV_Y - 4.0,
+                panel.w - 2.0 * (PAD - 4.0),
+                NAV_H + 8.0,
+            );
+            p.rect_border(nav_bg, CR_SLATE, 8.0, CR_OUTLINE, 1.0);
+            p.rect(
+                Rect::new(nav_bg.x + 4.0, nav_bg.y + 2.5, nav_bg.w - 8.0, 1.0),
+                CR_SLATE_LIGHT,
+                0.0,
+            );
+            p.rect_border(pill, CR_BRASS, 5.0, CR_OUTLINE, 1.0);
+            // 选中块右端 4 笔 45° 短排线（不压文字）
+            p.hatch(
+                pill.x + pill.w - 27.0,
+                pill.cy(),
+                4,
+                5.0,
+                10.0,
+                with_a(CR_BRASS_DARK, 215),
+            );
+        } else {
+            // 选中胶囊（旧版液态玻璃滑块）：内缩 1px，纵向渐变白 26 → 8，只有填充没有描边
+            p.rect_grad(pill, [255, 255, 255, 26], [255, 255, 255, 8], pill.h * 0.5);
+        }
 
         let active_dl = downloads.iter().any(|d| d.active);
         for i in 0..NAV_TABS.len() {
@@ -2264,13 +2429,21 @@ impl Ui {
             let r = rects[i];
             let active = self.page == pg;
             let hov = self.nav_hover_amt[i].x.clamp(0.0, 1.25);
-            // 非激活项悬停：一个很淡的圆形柔光
+            // 非激活项悬停：一个很淡的柔光（Create：板岩亮一档平涂）
             if !active && hov > 0.01 {
-                p.rect(
-                    r,
-                    [255, 255, 255, (28.8 * hov).min(255.0) as u8],
-                    r.h * 0.5,
-                );
+                if create {
+                    p.rect(
+                        r,
+                        with_a(CR_SLATE_LIGHT, (235.0 * hov.min(1.0)) as u8),
+                        6.0,
+                    );
+                } else {
+                    p.rect(
+                        r,
+                        [255, 255, 255, (28.8 * hov).min(255.0) as u8],
+                        r.h * 0.5,
+                    );
+                }
             }
             // 图标弹跳：向上跳起 + 轻微放大再回弹（只作用于图标，文字保持稳定）
             let bounce = self.nav_bounce[i].x.clamp(-0.38, 1.2);
@@ -2279,7 +2452,13 @@ impl Ui {
             let fs = (15.0 * icon_scale).clamp(11.5, 20.5);
             let icon_cx = r.x + NAV_ICON_W * 0.5;
             let icon_cy = r.cy() + hop;
-            let icon_col = if active {
+            let icon_col = if create {
+                if active {
+                    CR_INK
+                } else {
+                    with_a(CR_PAPER_LIGHT, (158.0 + 78.0 * hov).min(235.0) as u8)
+                }
+            } else if active {
                 TEXT
             } else {
                 [TEXT[0], TEXT[1], TEXT[2], (158.0 + 78.0 * hov).min(235.0) as u8]
@@ -2294,7 +2473,11 @@ impl Ui {
                 let lx = r.x + NAV_ICON_W - 4.0;
                 let clip_w = (r.x + cur - lx - 4.0).max(1.0);
                 let la = (255.0 * prog.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
-                let col = [TEXT[0], TEXT[1], TEXT[2], la];
+                let col = if create {
+                    with_a(CR_INK, la)
+                } else {
+                    [TEXT[0], TEXT[1], TEXT[2], la]
+                };
                 p.text_clipped(
                     label,
                     lx,
@@ -2310,8 +2493,10 @@ impl Ui {
             }
             // 状态小圆点
             let dot = match pg {
-                Page::Downloads if active_dl => Some(ACCENT),
-                Page::Stash if !stash.is_empty() => Some([255, 255, 255, 220]),
+                Page::Downloads if active_dl => Some(if create { CR_COPPER } else { ACCENT }),
+                Page::Stash if !stash.is_empty() => {
+                    Some(if create { CR_CREAM } else { [255, 255, 255, 220] })
+                }
                 _ => None,
             };
             if let Some(col) = dot {
@@ -2343,6 +2528,7 @@ impl Ui {
             hover: p.hover,
             ink_lums: p.ink_lums,
             ink_global_lum: p.ink_global_lum,
+            theme: p.theme,
         };
 
         match self.page {
@@ -2375,26 +2561,44 @@ fn paint_home(
         // 旧版 CoverTitle：widget 顶 6（卡片上边距）+ 内部 4px，封面中心 39；悬停上浮 2.5
         let ccy = media_r.y + 39.0 - 2.5 * hov;
         let cr = Rect::new(ccx - cs * 0.5, ccy - cs * 0.5, cs, cs);
-        // 封面主色柔光（悬停时扩散更开）
-        let glow = cover.map(|c| c.glow).unwrap_or([132, 158, 255]);
-        let gstr = 0.12 + 0.88 * hov;
-        for i in 0..9 {
-            let t = i as f32 / 8.0;
-            let grow = 7.0 + t * 54.0;
-            let a = (15.0 * (1.0 - t).powf(1.6) * gstr).round() as u8;
-            if a > 0 {
+        // 封面主色柔光（悬停时扩散更开）；Create 主题禁用光晕，改为单块硬边平涂投影
+        let create = p.theme == ThemeKind::Create;
+        if create {
+            if has_media && cover.is_some() {
                 p.rect(
-                    cr.inflate(grow),
-                    [glow[0], glow[1], glow[2], a],
-                    cr.w * 0.5 + grow,
+                    Rect::new(cr.x + 4.0, cr.y + 4.0, cr.w, cr.h),
+                    CR_COPPER_DARK,
+                    4.0,
                 );
             }
-        }
-        if has_media && cover.is_some() {
-            p.cover(cr, 13.0, 1.0);
+            if has_media && cover.is_some() {
+                p.cover(cr, 4.0, 1.0);
+                p.rect_border(cr, [0, 0, 0, 0], 4.0, CR_OUTLINE, 1.0);
+            } else {
+                p.rect_border(cr, CR_PAPER_LIGHT, 4.0, CR_COPPER, 1.0);
+                draw_note(p, cr.cx(), cr.cy(), 22.0, CR_INK2);
+            }
         } else {
-            p.rect(cr, [255, 255, 255, 30], 13.0);
-            draw_note(p, cr.cx(), cr.cy(), 22.0, [246, 250, 255, 153]);
+            let glow = cover.map(|c| c.glow).unwrap_or([132, 158, 255]);
+            let gstr = 0.12 + 0.88 * hov;
+            for i in 0..9 {
+                let t = i as f32 / 8.0;
+                let grow = 7.0 + t * 54.0;
+                let a = (15.0 * (1.0 - t).powf(1.6) * gstr).round() as u8;
+                if a > 0 {
+                    p.rect(
+                        cr.inflate(grow),
+                        [glow[0], glow[1], glow[2], a],
+                        cr.w * 0.5 + grow,
+                    );
+                }
+            }
+            if has_media && cover.is_some() {
+                p.cover(cr, 13.0, 1.0);
+            } else {
+                p.rect(cr, [255, 255, 255, 30], 13.0);
+                draw_note(p, cr.cx(), cr.cy(), 22.0, [246, 250, 255, 153]);
+            }
         }
         // 标题压在封面下沿（旧版 CoverTitle 的位置），先画一层柔和阴影保证可读
         let title = if has_media {
@@ -2406,24 +2610,37 @@ fn paint_home(
         } else {
             "未在播放".to_string()
         };
-        let title_y = cr.y + cr.h - 12.0;
-        p.text(title.clone(), ccx + 0.6, title_y + 1.0, 13.5, 21.0, true, [0, 0, 0, 128], 184.0, 1);
-        p.text(
-            title,
-            ccx,
-            title_y,
-            13.5,
-            21.0,
-            true,
-            if has_media { TEXT } else { TEXT2 },
-            184.0,
-            1,
-        );
+        let title_y = if create {
+            // Create：标题落在封面下方的羊皮纸上，固定炭墨字，避免奶油字压羊皮纸不可读
+            cr.y + cr.h + 2.0
+        } else {
+            cr.y + cr.h - 12.0
+        };
+        if create {
+            p.text(title, ccx, title_y, 12.5, 20.0, true, CR_INK, 184.0, 1);
+        } else {
+            p.text(title.clone(), ccx + 0.6, title_y + 1.0, 13.5, 21.0, true, [0, 0, 0, 128], 184.0, 1);
+            p.text(
+                title,
+                ccx,
+                title_y,
+                13.5,
+                21.0,
+                true,
+                if has_media { TEXT } else { TEXT2 },
+                184.0,
+                1,
+            );
+        }
 
         // 进度条 + 时间（旧版 Progress：轨道中心 y=550、高 4~7；悬停加粗）
         let bar_y = media_r.y + 100.0;
         let track = Rect::new(HOME_SEEK_X, bar_y - (4.0 + 2.0 * hov) * 0.5, HOME_SEEK_W, 4.0 + 2.0 * hov);
-        p.rect(track, TRACK, track.h * 0.5);
+        if create {
+            p.rect_border(track, CR_STEEL, 1.0, CR_OUTLINE, 1.0);
+        } else {
+            p.rect(track, TRACK, track.h * 0.5);
+        }
         let (pos, dur) = if has_media {
             (media.position_at(now), media.duration)
         } else {
@@ -2436,24 +2653,30 @@ fn paint_home(
         };
         if frac > 0.0 {
             let fw = (HOME_SEEK_W * frac).max(4.0);
+            let fill_col = if create {
+                CR_COPPER_LIGHT
+            } else {
+                [245, 250, 255, 240]
+            };
             p.rect(
                 Rect::new(HOME_SEEK_X, track.y, fw, track.h),
-                [245, 250, 255, 240],
-                track.h * 0.5,
+                fill_col,
+                if create { 0.5 } else { track.h * 0.5 },
             );
         }
         if hov > 0.03 && dur > 0.0 {
             let kr = 4.2 + 2.0 * hov;
-            p.rect(
-                Rect::new(
-                    HOME_SEEK_X + HOME_SEEK_W * frac - kr * 0.5,
-                    bar_y - kr * 0.5,
-                    kr,
-                    kr,
-                ),
-                [255, 255, 255, 245],
-                kr * 0.5,
+            let thumb = Rect::new(
+                HOME_SEEK_X + HOME_SEEK_W * frac - kr * 0.5,
+                bar_y - kr * 0.5,
+                kr,
+                kr,
             );
+            if create {
+                p.rect_border(thumb, CR_BRASS, 2.0, CR_OUTLINE, 1.0);
+            } else {
+                p.rect(thumb, [255, 255, 255, 245], kr * 0.5);
+            }
         }
         let fmt = |t: f64| {
             let s = t.max(0.0) as u64;
@@ -2491,31 +2714,62 @@ fn paint_home(
         let prev = Rect::new(180.0, cy - 17.0, 34.0, 34.0);
         let play = Rect::new(222.0, cy - 20.0, 40.0, 40.0);
         let next = Rect::new(270.0, cy - 17.0, 34.0, 34.0);
-        let ctrl_col = if has_media { TEXT } else { [246, 250, 255, 96] };
+        let ctrl_col = if create {
+    if has_media { CR_INK } else { with_a(CR_INK2, 150) }
+} else if has_media {
+    TEXT
+} else {
+    [246, 250, 255, 96]
+};
+        let hover_bg = if create {
+            with_a(CR_COPPER_LIGHT, 52)
+        } else {
+            [255, 255, 255, 42]
+        };
         if p.hover == Some(Action::MediaPrev) {
-            p.rect(prev, [255, 255, 255, 42], 17.0);
+            p.rect(prev, hover_bg, if create { 6.0 } else { 17.0 });
         }
         draw_triangle(p, prev.cx() - 4.0, prev.cy(), 9.0, 11.0, -1, ctrl_col);
         p.hit(prev, Action::MediaPrev);
         let play_hov = if p.hover == Some(Action::MediaPlayPause) { 1.0 } else { 0.0 };
         let pr = 20.0 + 1.2 * play_hov;
-        p.rect(
-            Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
-            if has_media {
-                [246, 250, 255, 238]
+        if create {
+            let play_fill = if has_media {
+                CR_BRASS
             } else {
-                [246, 250, 255, 112]
-            },
-            pr,
-        );
-        if has_media && media.playing {
-            draw_pause(p, play.cx(), play.cy(), 3.2, 13.0, DARK);
+                with_a(CR_STEEL, 190)
+            };
+            p.rect_border(
+                Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
+                play_fill,
+                pr,
+                CR_OUTLINE,
+                1.0,
+            );
+            if has_media {
+                // 按钮右下 3 笔短排线，避开播放图标
+                p.hatch(play.cx() + 12.0, play.cy() + 2.0, 3, 3.5, 6.0, with_a(CR_BRASS_DARK, 220));
+            }
         } else {
-            draw_triangle(p, play.cx() - 4.5, play.cy(), 10.5, 14.0, 1, DARK);
+            p.rect(
+                Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
+                if has_media {
+                    [246, 250, 255, 238]
+                } else {
+                    [246, 250, 255, 112]
+                },
+                pr,
+            );
+        }
+        let play_icon = if create { CR_INK } else { DARK };
+        if has_media && media.playing {
+            draw_pause(p, play.cx(), play.cy(), 3.2, 13.0, play_icon);
+        } else {
+            draw_triangle(p, play.cx() - 4.5, play.cy(), 10.5, 14.0, 1, play_icon);
         }
         p.hit(play, Action::MediaPlayPause);
         if p.hover == Some(Action::MediaNext) {
-            p.rect(next, [255, 255, 255, 42], 17.0);
+            p.rect(next, hover_bg, if create { 6.0 } else { 17.0 });
         }
         draw_triangle(p, next.cx() - 4.5, next.cy(), 9.0, 11.0, 1, ctrl_col);
         p.hit(next, Action::MediaNext);
@@ -2529,14 +2783,25 @@ fn paint_home(
         let tile = |i: usize, j: usize| Rect::new(gx + j as f32 * (cw + gap), gy + i as f32 * (ch + gap), cw, ch);
         let pin_glyph = if self.pinned { "\u{E718}" } else { "\u{E77A}" };
         action_tile(p, tile(0, 0), pin_glyph, "保持展开", Action::TogglePin, self.pinned);
-        action_tile(
-            p,
-            tile(0, 1),
-            "\u{E890}",
-            "液态折射",
-            Action::ToggleRefraction,
-            self.refraction,
-        );
+        if create {
+            action_tile(
+                p,
+                tile(0, 1),
+                "\u{E890}",
+                "切回液态",
+                Action::SetTheme(ThemeKind::Liquid),
+                false,
+            );
+        } else {
+            action_tile(
+                p,
+                tile(0, 1),
+                "\u{E890}",
+                "液态折射",
+                Action::ToggleRefraction,
+                self.refraction,
+            );
+        }
         action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
         action_tile(p, tile(1, 1), "\u{E7E8}", "退出", Action::Quit, false);
     }
@@ -2581,7 +2846,8 @@ fn paint_home(
         for (i, d) in downloads.iter().take(max_rows).enumerate() {
             let y = rows_y + i as f32 * (row_h + gap);
             let r = Rect::new(c.x, y, c.w, row_h);
-            p.rect(r, CARD, 16.0);
+            p.card_rect(r, false, 16.0);
+            let create = p.theme == ThemeKind::Create;
             let frac = if d.total > 0 {
                 (d.received as f64 / d.total as f64).clamp(0.0, 1.0) as f32
             } else {
@@ -2618,17 +2884,34 @@ fn paint_home(
             let track_x = r.x + 15.0;
             let track_y = y + 29.0;
             let track_w = r.w - 30.0;
-            p.rect(Rect::new(track_x, track_y, track_w, 4.0), TRACK, 2.0);
+            if create {
+                p.rect_border(
+                    Rect::new(track_x, track_y, track_w, 4.0),
+                    CR_STEEL,
+                    2.0,
+                    CR_INK2,
+                    0.8,
+                );
+            } else {
+                p.rect(Rect::new(track_x, track_y, track_w, 4.0), TRACK, 2.0);
+            }
             if d.active && d.total == 0 {
                 let fw = track_w * 0.30;
                 let t = (now * 0.6).fract() as f32;
                 let fx =
                     track_x + (track_w - fw) * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                p.rect(Rect::new(fx, track_y, fw, 4.0), [190, 232, 255, 230], 2.0);
+                let ind_col = if create {
+                    CR_COPPER_LIGHT
+                } else {
+                    [190, 232, 255, 230]
+                };
+                p.rect(Rect::new(fx, track_y, fw, 4.0), ind_col, 2.0);
             } else {
                 let fill = if d.active { frac } else { 1.0 };
                 let fw = (track_w * fill).max(4.0);
-                let col = if d.active {
+                let col = if create {
+                    if d.active { CR_COPPER_LIGHT } else { CR_TEAL }
+                } else if d.active {
                     [245, 250, 255, 238]
                 } else {
                     [79, 224, 176, 220]
@@ -2719,7 +3002,7 @@ fn paint_home(
             let r = Rect::new(c.x, y, c.w, row_h);
             let act = Action::ActivateStash(it.id);
             let hovered = p.hover == Some(act);
-            p.rect(r, if hovered { CARD_HOVER } else { CARD }, 16.0);
+            p.card_rect(r, hovered, 16.0);
             let is_file = it.kind == "file";
             let icon_col = if is_file {
                 ACCENT_SOFT
@@ -2923,7 +3206,8 @@ fn paint_home(
 
     fn paint_clash_card(&self, p: &mut Painter, controls: &ControlsState) {
         let card = controls_card_rect();
-        p.rect(card, CARD, 18.0);
+        let create = p.theme == ThemeKind::Create;
+        p.card_rect(card, false, 18.0);
         let row1_y = card.y + CTRL_CARD_PAD_Y;
         let open_r = controls_open_rect();
         let client = if controls.clash_client.is_empty() {
@@ -2994,19 +3278,31 @@ fn paint_home(
             seg_w - 4.0,
             seg.h - 4.0,
         );
-        p.rect(pill, [255, 255, 255, 150], pill.h * 0.5);
+        if create {
+            p.rect_border(seg, CR_STEEL, 4.0, CR_OUTLINE, 1.0);
+            p.rect_border(pill, CR_BRASS, 3.0, CR_OUTLINE, 1.0);
+        } else {
+            p.rect(pill, [255, 255, 255, 150], pill.h * 0.5);
+        }
         let modes = ["规则", "全局", "直连"];
         for (i, label) in modes.iter().enumerate() {
             let r = Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h);
             let active = i == sel;
+            let col = if create {
+                if active { CR_INK } else { CR_CREAM }
+            } else if active {
+                DARK
+            } else {
+                [246, 250, 255, 153]
+            };
             p.text(
                 *label,
                 r.cx(),
                 seg.y,
                 12.0,
                 seg.h,
-                false,
-                if active { DARK } else { [246, 250, 255, 153] },
+                active,
+                col,
                 seg_w - 6.0,
                 1,
             );
@@ -3016,11 +3312,7 @@ fn paint_home(
         // 第二行右：当前节点胶囊（地区 / 节点名 + 延迟）
         let node_r = controls_node_rect(controls);
         let node_hover = p.hover == Some(Action::ClashNodeMenu);
-        p.rect(
-            node_r,
-            if node_hover { CARD_HOVER } else { CARD },
-            node_r.h * 0.5,
-        );
+        p.card_rect(node_r, node_hover, node_r.h * 0.5);
         p.icon(
             "\u{E774}",
             node_r.x + 21.0,
@@ -3089,8 +3381,22 @@ fn paint_home(
         // 深色浮层底上保持浅色字，不参与背景自适应墨色翻转
         let saved_lums = p.ink_lums;
         p.ink_lums = None;
-        p.rect_border(menu, [22, 26, 36, 238], 16.0, [255, 255, 255, 26], 1.0);
+        let create = p.theme == ThemeKind::Create;
+        if create {
+            // Create：奶油羊皮纸浮层 + 1px 深描边 + 内侧细线，纯平涂无渐变
+            p.rect_border(menu, CR_CREAM, 8.0, CR_OUTLINE, 1.0);
+            p.rect_border(
+                Rect::new(menu.x + 3.0, menu.y + 3.0, menu.w - 6.0, menu.h - 6.0),
+                CR_CREAM,
+                6.0,
+                with_a(CR_COPPER, 160),
+                0.8,
+            );
+        } else {
+            p.rect_border(menu, [22, 26, 36, 238], 16.0, [255, 255, 255, 26], 1.0);
+        }
         let row_w = menu.w - 16.0;
+        let dur_radius = if create { 4.0 } else { 8.0 };
         for r in 0..rows {
             let idx = scroll + r;
             let Some(name) = controls.clash_nodes.get(idx) else {
@@ -3105,9 +3411,25 @@ fn paint_home(
             let act = Action::ClashPickNode(idx);
             let is_cur = *name == controls.clash_node;
             if p.hover == Some(act) {
-                p.rect(rr, [255, 255, 255, 34], 8.0);
+                p.rect(
+                    rr,
+                    if create {
+                        with_a(CR_BRASS, 70)
+                    } else {
+                        [255, 255, 255, 34]
+                    },
+                    dur_radius,
+                );
             } else if is_cur {
-                p.rect(rr, [121, 216, 255, 34], 8.0);
+                p.rect(
+                    rr,
+                    if create {
+                        with_a(CR_BRASS, 125)
+                    } else {
+                        [121, 216, 255, 34]
+                    },
+                    dur_radius,
+                );
             }
             let short = short_node(name);
             let label = if let Some((prefix, _)) = name.split_once('@') {
@@ -3116,7 +3438,13 @@ fn paint_home(
                 short
             };
             if is_cur {
-                p.icon("\u{E73E}", rr.x + 18.0, rr.cy(), 11.0, ACCENT);
+                p.icon(
+                    "\u{E73E}",
+                    rr.x + 18.0,
+                    rr.cy(),
+                    11.0,
+                    if create { CR_COPPER } else { ACCENT },
+                );
             }
             p.text(
                 label,
@@ -3124,8 +3452,8 @@ fn paint_home(
                 rr.y,
                 12.0,
                 rr.h,
-                false,
-                [246, 250, 255, 232],
+                is_cur,
+                if create { CR_INK } else { [246, 250, 255, 232] },
                 (rr.w - 44.0).max(20.0),
                 0,
             );
@@ -3134,7 +3462,11 @@ fn paint_home(
         let sep_y = menu.y + 8.0 + rows as f32 * CLASH_MENU_ROW_H + 4.0;
         p.rect(
             Rect::new(menu.x + 12.0, sep_y, menu.w - 24.0, 1.0),
-            [255, 255, 255, 32],
+            if create {
+                with_a(CR_COPPER, 90)
+            } else {
+                [255, 255, 255, 32]
+            },
             0.5,
         );
         let fr = Rect::new(
@@ -3145,7 +3477,15 @@ fn paint_home(
         );
         let footer_hover = p.hover == Some(Action::ClashTestDelay);
         if footer_hover {
-            p.rect(fr, [255, 255, 255, 34], 8.0);
+            p.rect(
+                fr,
+                if create {
+                    with_a(CR_BRASS, 70)
+                } else {
+                    [255, 255, 255, 34]
+                },
+                dur_radius,
+            );
         }
         p.text(
             "测试当前节点延迟",
@@ -3154,7 +3494,7 @@ fn paint_home(
             12.0,
             fr.h,
             false,
-            [246, 250, 255, 225],
+            if create { CR_INK } else { [246, 250, 255, 225] },
             (fr.w - 44.0).max(20.0),
             0,
         );
@@ -3163,11 +3503,27 @@ fn paint_home(
             let track_x = menu.x + menu.w - 6.0;
             let track_y = menu.y + 10.0;
             let track_h = rows as f32 * CLASH_MENU_ROW_H - 4.0;
-            p.rect(Rect::new(track_x, track_y, 2.0, track_h), [255, 255, 255, 24], 1.0);
+            p.rect(
+                Rect::new(track_x, track_y, 2.0, track_h),
+                if create {
+                    with_a(CR_COPPER, 55)
+                } else {
+                    [255, 255, 255, 24]
+                },
+                1.0,
+            );
             let thumb_h = (track_h * rows as f32 / total as f32).max(16.0);
             let thumb_y = track_y
                 + (track_h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
-            p.rect(Rect::new(track_x, thumb_y, 2.0, thumb_h), [255, 255, 255, 110], 1.0);
+            p.rect(
+                Rect::new(track_x, thumb_y, 2.0, thumb_h),
+                if create {
+                    CR_COPPER
+                } else {
+                    [255, 255, 255, 110]
+                },
+                1.0,
+            );
         }
         p.ink_lums = saved_lums;
     }
@@ -3187,41 +3543,63 @@ fn paint_home(
             2,
         );
 
-        let rows = [
+        let mut rows: Vec<(&str, &str, &str, Action, bool)> = Vec::new();
+        rows.push((
+            "展开方式",
+            if self.pinned {
+                "当前：常驻展开"
+            } else {
+                "当前：悬停展开，移开 0.3 秒后收起"
+            },
+            if self.pinned { "切换为悬停" } else { "切换为常驻" },
+            Action::TogglePin,
+            self.pinned,
+        ));
+        let (theme_desc, theme_btn, theme_target) = if self.theme == ThemeKind::Create {
             (
-                "展开方式",
-                if self.pinned {
-                    "当前：常驻展开"
-                } else {
-                    "当前：悬停展开，移开 0.3 秒后收起"
-                },
-                if self.pinned { "切换为悬停" } else { "切换为常驻" },
-                Action::TogglePin,
-                self.pinned,
-            ),
+                "当前：Create · 羊皮纸 / 紫铜 / 黄铜",
+                "切回液态",
+                ThemeKind::Liquid,
+            )
+        } else {
             (
+                "当前：液态玻璃 · 背景折射",
+                "切换到 Create",
+                ThemeKind::Create,
+            )
+        };
+        rows.push((
+            "界面主题",
+            theme_desc,
+            theme_btn,
+            Action::SetTheme(theme_target),
+            false,
+        ));
+        if self.theme == ThemeKind::Liquid {
+            rows.push((
                 "液态玻璃折射",
                 "边缘环带放大背景 1.46×，呈现光路扭曲",
                 if self.refraction { "已开启" } else { "已关闭" },
                 Action::ToggleRefraction,
                 self.refraction,
-            ),
-            (
-                "数据与暂存",
-                "config.json / stash.json 所在目录",
-                "打开目录",
-                Action::OpenDataDir,
-                false,
-            ),
-        ];
+            ));
+        }
+        rows.push((
+            "数据与暂存",
+            "config.json / stash.json 所在目录",
+            "打开目录",
+            Action::OpenDataDir,
+            false,
+        ));
+
         let rows_y = c.y + 34.0;
-        let row_h = 56.0;
-        let gap = 8.0;
+        let row_h = 48.0;
+        let gap = 6.0;
         for (i, (title, desc, btn, act, on)) in rows.iter().enumerate() {
             let r = Rect::new(c.x, rows_y + i as f32 * (row_h + gap), c.w, row_h);
-            p.rect(r, CARD, 18.0);
-            p.text(*title, r.x + 18.0, r.y + 9.0, 13.0, 18.0, true, TEXT, 260.0, 0);
-            p.text(*desc, r.x + 18.0, r.y + 29.0, 10.5, 14.0, false, TEXT3, 400.0, 0);
+            p.card_rect(r, false, 18.0);
+            p.text(*title, r.x + 18.0, r.y + 6.0, 12.5, 17.0, true, TEXT, 260.0, 0);
+            p.text(*desc, r.x + 18.0, r.y + 25.0, 10.5, 14.0, false, TEXT3, 400.0, 0);
             let br = Rect::new(r.x + r.w - 128.0, r.cy() - 14.0, 112.0, 28.0);
             p.button(br, btn, *act, *on);
         }
@@ -3239,6 +3617,55 @@ fn draw_control_slider(
     hovered: bool,
 ) {
     let v = shown.clamp(0.0, 1.0);
+    let create = p.theme == ThemeKind::Create;
+    if create {
+        // Create：冷钢槽 + 紫铜平涂填充 + 1px 深笔描边，无发光/渐变
+        p.rect_border(r, CR_STEEL, 4.0, CR_OUTLINE, 1.0);
+        let mut fill_right = r.x;
+        if v > 0.001 && available {
+            let fw = (r.w * v).max(r.h).min(r.w);
+            fill_right = r.x + fw;
+            p.rect(
+                Rect::new(r.x + 1.0, r.y + 1.0, (fw - 2.0).max(0.0), r.h - 2.0),
+                CR_COPPER_LIGHT,
+                3.0,
+            );
+            p.rect(
+                Rect::new(r.x + r.h * 0.5, r.y + 4.0, (fw - r.h).max(0.0), 1.0),
+                with_a(CR_CREAM, 110),
+                0.5,
+            );
+        }
+        let icon_cx = r.x + r.h * 0.55;
+        let on_fill = fill_right >= icon_cx + 5.0;
+        let icon_col = if !available {
+            with_a(CR_INK2, 130)
+        } else if on_fill {
+            CR_CREAM
+        } else {
+            CR_INK
+        };
+        p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
+        let label_col = if !available {
+            with_a(CR_INK2, 150)
+        } else if v > 0.9 {
+            CR_CREAM
+        } else {
+            CR_INK
+        };
+        p.text(
+            label,
+            r.x + r.w - 15.0,
+            r.y + (r.h - 16.0) * 0.5 - 0.5,
+            11.5,
+            16.0,
+            true,
+            label_col,
+            90.0,
+            2,
+        );
+        return;
+    }
     let track = if hovered {
         [255, 255, 255, 50]
     } else {
@@ -3299,6 +3726,49 @@ fn draw_control_tile(
     action: Action,
 ) {
     let hovered = p.hover == Some(action);
+    let create = p.theme == ThemeKind::Create;
+    if create {
+        p.card_rect(r, hovered, 6.0);
+        let d = r.h - 16.0;
+        let circle = Rect::new(r.x + 8.0, r.y + 8.0, d, d);
+        let t = on_spring.clamp(0.0, 1.0);
+        let col = if t > 0.5 { CR_BRASS } else { CR_STEEL };
+        p.rect_border(circle, col, d * 0.42, CR_OUTLINE, 1.0);
+        p.icon(
+            glyph,
+            circle.cx(),
+            circle.cy(),
+            15.5,
+            if enabled { CR_INK } else { with_a(CR_INK2, 140) },
+        );
+        let tx = circle.x + circle.w + 9.0;
+        let tw = (r.x + r.w - 6.0 - tx).max(20.0);
+        let a: u8 = if enabled { 255 } else { 130 };
+        p.text(
+            title,
+            tx,
+            r.y + 8.0,
+            12.5,
+            17.0,
+            true,
+            with_a(CR_INK, a),
+            tw,
+            0,
+        );
+        p.text(
+            sub,
+            tx,
+            r.y + 28.0,
+            11.0,
+            15.0,
+            false,
+            with_a(CR_INK2, a),
+            tw,
+            0,
+        );
+        p.hit(r, action);
+        return;
+    }
     p.rect(
         r,
         if hovered { CARD_HOVER } else { CARD },
@@ -3363,6 +3833,27 @@ fn action_tile(
     on: bool,
 ) {
     let hovered = p.hover == Some(action);
+    if p.theme == ThemeKind::Create {
+        p.card_rect(r, hovered, 6.0);
+        if on {
+            p.rect(Rect::new(r.x + 8.0, r.y + 5.0, 18.0, 2.0), CR_BRASS, 1.0);
+        }
+        let icon_col = if on { CR_COPPER } else { CR_INK };
+        p.icon(glyph, r.cx(), r.y + 19.0, 18.0, icon_col);
+        p.text(
+            label,
+            r.cx(),
+            r.y + 32.0,
+            11.5,
+            18.0,
+            on,
+            if on { CR_COPPER } else { CR_INK2 },
+            r.w - 4.0,
+            1,
+        );
+        p.hit(r, action);
+        return;
+    }
     if hovered {
         let hr = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
         p.rect(hr, [255, 255, 255, 36], 16.0);
@@ -3397,17 +3888,27 @@ pub struct Painter<'a> {
     /// 6×4 背景局部亮度网格（自适应文字墨色，对齐旧版 ThemedPainter）
     pub ink_lums: Option<&'a [f32; 24]>,
     pub ink_global_lum: f32,
+    pub theme: ThemeKind,
 }
 
 impl<'a> Painter<'a> {
     fn rgba(&self, c: [u8; 4], a: f32) -> [f32; 4] {
+        let c = if self.theme == ThemeKind::Create {
+            create_map(c)
+        } else {
+            c
+        };
         let alpha = (c[3] as f32 / 255.0) * self.alpha * a;
         [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, alpha.clamp(0.0, 1.0)]
     }
 
     /// 自适应墨色：背景（液态玻璃最终亮度）偏亮时，把浅色字自动压成近黑墨蓝，
     /// 避免白字糊在亮桌面/白窗口上（旧版 ThemedPainter._bg_lum 同款阈值 0.52）。
+    /// Create 主题是不透明羊皮纸面板，颜色固定，不做背景自适应翻转。
     fn adapt_ink(&self, color: [u8; 4], x: f32, y: f32) -> [u8; 4] {
+        if self.theme == ThemeKind::Create {
+            return create_map(color);
+        }
         let Some(lums) = self.ink_lums else {
             return color;
         };
@@ -3438,7 +3939,18 @@ impl<'a> Painter<'a> {
     }
 
     /// 纵向渐变圆角矩形（color → border；shader 参数 z=1 关闭描边语义）
+    /// Create 主题禁用渐变：回退为纯色平涂。
     pub fn rect_grad(&mut self, r: Rect, top: [u8; 4], bottom: [u8; 4], radius: f32) {
+        if self.theme == ThemeKind::Create {
+            let flat = [
+                ((top[0] as u16 + bottom[0] as u16) / 2) as u8,
+                ((top[1] as u16 + bottom[1] as u16) / 2) as u8,
+                ((top[2] as u16 + bottom[2] as u16) / 2) as u8,
+                ((top[3] as u16 + bottom[3] as u16) / 2) as u8,
+            ];
+            self.rect(r, flat, radius);
+            return;
+        }
         self.shapes.push(ShapeInstance {
             rect: [
                 r.x * self.scale,
@@ -3464,6 +3976,59 @@ impl<'a> Painter<'a> {
             params: [radius * self.scale, 0.0, 0.0, 0.0],
             border: [0.0; 4],
         });
+    }
+
+    /// 卡片：液态主题为半透明白圆角块；Create 主题为平涂奶油卡片 + 1px 紫铜外框 + 内侧细线。
+    pub fn card_rect(&mut self, r: Rect, hovered: bool, radius: f32) {
+        match self.theme {
+            ThemeKind::Liquid => {
+                let c = if hovered { CARD_HOVER } else { CARD };
+                self.rect(r, c, radius);
+            }
+            ThemeKind::Create => {
+                let fill = if hovered { CR_CREAM } else { CR_PAPER_LIGHT };
+                self.rect_border(r, fill, 6.0, CR_COPPER, 1.0);
+                if r.w > 12.0 && r.h > 12.0 {
+                    let inner = Rect::new(r.x + 2.2, r.y + 2.2, r.w - 4.4, r.h - 4.4);
+                    let inner_col = if hovered {
+                        with_a(CR_BRASS, 210)
+                    } else {
+                        with_a(CR_CREAM, 190)
+                    };
+                    self.rect_border(inner, fill, 4.4, inner_col, 0.8);
+                }
+            }
+        }
+    }
+
+    /// 任意角度细线（Create 主题的斜向排线用；angle 为弧度，正方向为顺时针）。
+    pub fn line(&mut self, cx: f32, cy: f32, len: f32, thick: f32, angle: f32, color: [u8; 4]) {
+        self.shapes.push(ShapeInstance {
+            rect: [
+                (cx - len * 0.5) * self.scale,
+                (cy - thick * 0.5 + self.oy) * self.scale,
+                len * self.scale,
+                thick * self.scale,
+            ],
+            color: self.rgba(color, 1.0),
+            params: [0.0, 0.0, 0.0, angle],
+            border: [0.0; 4],
+        });
+    }
+
+    /// 3–5 笔一组的 45° 短斜排线，落在按钮/标题端头等小面积表面。
+    pub fn hatch(&mut self, x: f32, cy: f32, count: usize, step: f32, len: f32, color: [u8; 4]) {
+        let angle = -std::f32::consts::FRAC_PI_4;
+        for i in 0..count {
+            self.line(
+                x + i as f32 * step,
+                cy + (i as f32 - (count.saturating_sub(1)) as f32 * 0.5) * (step * 0.35),
+                len,
+                1.4,
+                angle,
+                color,
+            );
+        }
     }
 
     pub fn rect_border(
@@ -3619,6 +4184,18 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, r: Rect, label: &str, action: Action, active: bool) {
         let hovered = self.hover == Some(action);
+        if self.theme == ThemeKind::Create {
+            if active {
+                self.rect_border(r, CR_BRASS, 4.0, CR_OUTLINE, 1.0);
+                self.text(label, r.cx(), r.y + 7.0, 11.5, 16.0, true, CR_INK, r.w - 8.0, 1);
+            } else {
+                let fill = if hovered { CR_CREAM } else { CR_PAPER_LIGHT };
+                self.rect_border(r, fill, 4.0, CR_COPPER, 1.0);
+                self.text(label, r.cx(), r.y + 7.0, 11.5, 16.0, false, CR_INK, r.w - 8.0, 1);
+            }
+            self.hit(r, action);
+            return;
+        }
         if active {
             self.rect(r, [121, 216, 255, 224], r.h * 0.5);
             self.text(label, r.cx(), r.y + 7.0, 11.5, 16.0, true, DARK, r.w - 8.0, 1);
@@ -3628,7 +4205,8 @@ impl<'a> Painter<'a> {
             } else {
                 [255, 255, 255, 28]
             };
-            self.rect_border(r, fill, r.h * 0.5, [255, 255, 255, 74], 1.0);
+            let rad = if self.theme == ThemeKind::Create { 4.0 } else { r.h * 0.5 };
+            self.rect_border(r, fill, rad, [255, 255, 255, 74], 1.0);
             self.text(label, r.cx(), r.y + 7.0, 11.5, 16.0, false, TEXT, r.w - 8.0, 1);
         }
         self.hit(r, action);

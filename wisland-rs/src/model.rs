@@ -30,6 +30,15 @@ pub fn data_dir() -> PathBuf {
 
 // ───────────────────────── 配置 ─────────────────────────
 
+/// 界面主题：液态玻璃（默认）/ Create 四风融一画风（羊皮纸 · 紫铜 · 黄铜）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeKind {
+    #[default]
+    Liquid,
+    Create,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_pos")]
@@ -40,6 +49,8 @@ pub struct Config {
     pub pinned: bool, // 常驻展开
     #[serde(default = "default_true")]
     pub refraction: bool,
+    #[serde(default)]
+    pub theme: ThemeKind,
     /// 原点（“回原点”按钮回到的位置）；对齐旧版 config.json 的 island.home.pos
     #[serde(default)]
     pub home_pos: Option<f64>,
@@ -62,6 +73,7 @@ impl Default for Config {
             edge: "bottom".into(),
             pinned: false,
             refraction: true,
+            theme: ThemeKind::Liquid,
             home_pos: None,
         }
     }

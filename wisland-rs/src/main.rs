@@ -12,7 +12,7 @@ mod ui;
 mod wechat;
 
 use gfx::{Renderer, Scene};
-use model::{Config, DownloadMonitor, Downloads, Stash};
+use model::{Config, DownloadMonitor, Downloads, Stash, ThemeKind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,6 +133,12 @@ impl App {
             Action::ToggleRefraction => {
                 st.ui.refraction = !st.ui.refraction;
                 st.config.refraction = st.ui.refraction;
+                st.config.save(&st.data_dir);
+                st.wants_redraw = true;
+            }
+            Action::SetTheme(theme) => {
+                st.ui.theme = theme;
+                st.config.theme = theme;
                 st.config.save(&st.data_dir);
                 st.wants_redraw = true;
             }
@@ -604,7 +610,9 @@ impl App {
             || st.ui.box_open.active()
             || st.ui.msg_preview_active()
             || st.home_anim.is_some();
-        let cap_ms = if urgent {
+        let cap_ms = if st.ui.theme == ThemeKind::Create {
+            2000
+        } else if urgent {
             52
         } else if near_island || st.downloads.iter().any(|d| d.active) {
             240
@@ -904,7 +912,12 @@ impl State {
             self.cover.as_ref(),
             &self.controls_state,
         );
-        let bg = self.pending_backdrop.take();
+        let bg = if self.ui.theme == ThemeKind::Liquid {
+            self.pending_backdrop.take()
+        } else {
+            let _ = self.pending_backdrop.take();
+            None
+        };
         let mut render_ms = 0.0f32;
         let t1 = Instant::now();
         match self.renderer.render(&scene, bg.as_ref()) {
@@ -1093,7 +1106,7 @@ impl ApplicationHandler for App {
         // 初始隐藏外部置顶干扰 & 应用点击穿透
         platform::keep_topmost(hwnd);
 
-        let ui = Ui::new(config.pinned, config.refraction);
+        let ui = Ui::new(config.pinned, config.refraction, config.theme);
         let (hh, mm, _, _, _) = ui::local_time_parts();
         let media = media::MediaHandle::start();
         let lyrics_service = lyrics::LyricsService::start(media.shared.clone(), true);

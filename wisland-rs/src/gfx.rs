@@ -42,6 +42,8 @@ pub struct GlassParams {
     pub glass_k: f32,    // 0..1
     pub lum: f32,
     pub refraction: bool,
+    /// Create 主题：不透明羊皮纸平涂面板 + 深色细双线框（不走液态玻璃/背景采样）。
+    pub solid: bool,
 }
 
 #[repr(C)]
@@ -159,6 +161,26 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     let p = in.frag - u.center;
     let sd = sd_rbox(p, u.half, u.radii);
     let mask = clamp(0.5 - sd, 0.0, 1.0);
+
+    // Create 主题：不透明羊皮纸大底 + 1px 深色描边 + 1px 内侧细线；无渐变/玻璃/柔光/厚投影。
+    if (u.extra.y > 0.5) {
+        let line_a = clamp(1.25 - abs(sd), 0.0, 1.0) * (245.0 / 255.0);
+        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        if (sd >= 1.0) {
+            return vec4<f32>(dark * line_a, line_a);
+        }
+        let d = max(-sd, 0.0);
+        var col = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // 羊皮纸 #e4cca9
+        // 内侧 1px 奶油细线（距边 3.5px），构成极细双线框
+        let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
+        col = mix(col, vec3<f32>(251.0, 243.0, 223.0) / 255.0, inner_line);
+        // 1px 深色外框压在边界内侧
+        let edge = clamp(1.15 - d, 0.0, 1.0);
+        col = mix(col, dark, edge);
+        let body = vec4<f32>(col, 1.0);
+        let outside = vec4<f32>(dark * line_a, line_a);
+        return mix(outside, body, mask);
+    }
 
     // 旧版三层半透明描边阴影：宽 24/14/6、alpha 4/7/12，整体下移 1.5px；逐层 SourceOver 叠加
     let sp = in.frag - (u.center + vec2<f32>(0.0, 1.5));
@@ -336,7 +358,12 @@ fn vs(
     let c = corners[vi];
     let half = rect.zw * 0.5 + vec2<f32>(2.0, 2.0);
     let center = rect.xy + rect.zw * 0.5;
-    let pos = center + c * half;
+    let rot = params.w;
+    let cs = cos(rot);
+    let sn = sin(rot);
+    let local_raw = vec2<f32>(c.x * half.x, c.y * half.y);
+    let local = vec2<f32>(local_raw.x * cs - local_raw.y * sn, local_raw.x * sn + local_raw.y * cs);
+    let pos = center + local;
     var o: VSOut;
     o.pos = vec4<f32>(pos.x / su.win.x * 2.0 - 1.0, 1.0 - pos.y / su.win.y * 2.0, 0.0, 1.0);
     o.local = c * half;
@@ -1141,7 +1168,12 @@ impl Renderer {
                 g.radii[3] * scale,
             ],
             params: [scale, g.glass_k, if self.has_backdrop { 1.0 } else { 0.0 }, g.lum],
-            extra: [if g.refraction { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            extra: [
+                if g.refraction { 1.0 } else { 0.0 },
+                if g.solid { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.glass_uniform_buf, 0, bytemuck::bytes_of(&uniform));
