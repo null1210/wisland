@@ -20,9 +20,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha512 = Hmac<Sha512>;
@@ -811,6 +811,7 @@ pub struct WeChatStore {
     initialized: HashSet<String>,
     scan_block: HashMap<(String, Vec<u32>), (f64, f64)>,
     salt_keys: HashMap<String, String>,
+    muted_activity_at: f64,
     pub last_error: String,
 }
 
@@ -835,6 +836,7 @@ impl WeChatStore {
             initialized: HashSet::new(),
             scan_block: HashMap::new(),
             salt_keys: HashMap::new(),
+            muted_activity_at: 0.0,
             last_error: String::new(),
         }
     }
@@ -1120,6 +1122,10 @@ impl WeChatStore {
         Some(out)
     }
 
+    pub fn muted_activity_recent(&self, window_secs: f64) -> bool {
+        self.muted_activity_at > 0.0 && now_secs() - self.muted_activity_at <= window_secs
+    }
+
     pub fn poll(&mut self, force: bool) -> Vec<WeChatMessage> {
         self.last_error.clear();
         match self.poll_inner(force) {
@@ -1153,6 +1159,25 @@ impl WeChatStore {
         let now = now_secs();
         let first = !self.initialized.contains(&sdir);
         let base = self.baselines.get(&sdir).cloned().unwrap_or_default();
+        // 免打扰会话出现新变化时记下时间：任务栏闪烁若来自免打扰会话，
+        // 即使在库里拿不到可提示详情，也不走通用兜底（避免破坏免打扰过滤）。
+        let muted_hit = rows.iter().any(|r| {
+            if !muted.contains(&r.username) {
+                return false;
+            }
+            let body = clean_summary(&decode_summary_value(&r.summary));
+            let fp = short_hash(&body);
+            match base.get(&r.username) {
+                None => r.unread_count > 0 && r.last_timestamp as f64 >= now - 30.0,
+                Some((pts, pu, pfp)) => {
+                    (r.unread_count > *pu || r.last_timestamp > *pts || fp != *pfp)
+                        && r.last_timestamp as f64 >= now - 20.0
+                }
+            }
+        });
+        if muted_hit && !first {
+            self.muted_activity_at = now;
+        }
         let mut recent = self.recent_changes.get(&sdir).cloned().unwrap_or_default();
         let (new_base, mut events) =
             evaluate_sessions(&rows, &base, &contacts, &muted, &mut recent, first, force, now);
@@ -1227,6 +1252,9 @@ fn evaluate_sessions(
         let unread = row.unread_count.max(0);
         let ts = row.last_timestamp;
         let body = clean_summary(&decode_summary_value(&row.summary));
+        // 图片/表情/语音等消息的 summary 常常为空，但 last_msg_type 能给出占位文案；
+        // 只要占位文案存在就允许提示，避免漏掉这类新消息。
+        let has_body = !body.is_empty() || !placeholder_for_type(row.last_msg_type).is_empty();
         let fp = short_hash(&body);
         new_base.insert(username.clone(), (ts, unread, fp.clone()));
         if first {
@@ -1239,21 +1267,21 @@ fn evaluate_sessions(
         }
         match base.get(&username) {
             None => {
-                if unread > 0 && ts as f64 >= now - 30.0 && !body.is_empty() {
+                if unread > 0 && ts as f64 >= now - 30.0 && has_body {
                     events.push(build_event(row, contacts, unread.max(1) as u32));
                 }
             }
             Some((prev_ts, prev_unread, prev_fp)) => {
                 let delta = (unread - *prev_unread).max(0);
                 let advanced = ts > *prev_ts || fp != *prev_fp;
-                if delta > 0 && advanced && !body.is_empty() {
+                if delta > 0 && advanced && has_body {
                     events.push(build_event(row, contacts, delta as u32));
                     recent.remove(&username);
                 } else if advanced
                     && delta == 0
                     && ts > *prev_ts
                     && ts as f64 >= now - 20.0
-                    && !body.is_empty()
+                    && has_body
                 {
                     if force {
                         events.push(build_event(row, contacts, 1));
@@ -1311,6 +1339,152 @@ fn value_int(v: &Value) -> Option<i64> {
     }
 }
 
+// ───────────────────────── 任务栏闪烁监听（HSHELL_FLASH） ─────────────────────────
+//
+// 微信窗口已打开（但被别的窗口挡住）时，新消息往往不会增加 unread_count，
+// 只会闪烁任务栏。旧版 Python 通过 SHELLHOOK 的 HSHELL_FLASH 触发 force 轮询；
+// 这里用独立的隐藏窗口线程监听，收到微信进程的闪烁后立刻强制重读会话库。
+
+const HSHELL_FLASH: u32 = 0x8006;
+const FLASH_GRACE_MS: u64 = 2200;
+
+thread_local! {
+    static SHELL_FLASH_TX: std::cell::RefCell<Option<mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn is_wechat_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("weixin.exe") || name.eq_ignore_ascii_case("wechat.exe")
+}
+
+fn window_is_wechat(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let _guard = ProcessHandle(handle);
+        let mut buf = [0u16; 1024];
+        let mut sz = buf.len() as u32;
+        if QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut sz).is_ok() {
+            let full = String::from_utf16_lossy(&buf[..sz as usize]);
+            let base = Path::new(&full)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            return is_wechat_exe_name(base);
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn shell_hook_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, RegisterWindowMessageW};
+    unsafe {
+        let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
+        if shell_msg != 0 && msg == shell_msg && wparam.0 as u32 == HSHELL_FLASH {
+            let target = HWND(lparam.0 as *mut c_void);
+            if window_is_wechat(target) {
+                SHELL_FLASH_TX.with(|cell| {
+                    if let Some(tx) = cell.borrow().as_ref() {
+                        let _ = tx.send(());
+                    }
+                });
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 启动隐藏窗口线程监听 SHELLHOOK；微信任务栏闪烁时通过 channel 通知轮询线程。
+fn start_shell_flash_watcher() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW,
+            RegisterClassExW, RegisterShellHookWindow, TranslateMessage, MSG, WNDCLASSEXW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let Ok(hmod) = GetModuleHandleW(None) else { return };
+        let hinst = HINSTANCE(hmod.0);
+        let class_name = w!("WislandShellHookWnd");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(shell_hook_wndproc),
+            hInstance: hinst,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!("WislandShellHook"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+        SHELL_FLASH_TX.with(|cell| {
+            *cell.borrow_mut() = Some(tx);
+        });
+        let reg = RegisterShellHookWindow(hwnd).as_bool();
+        if reg {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DeregisterShellHookWindow(hwnd);
+        }
+        SHELL_FLASH_TX.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    });
+    rx
+}
+
+fn generic_wechat_event() -> WeChatMessage {
+    WeChatMessage {
+        kind: "wechat".into(),
+        name: "微信".into(),
+        source: "flash".into(),
+        time: now_secs(),
+        sender: "微信".into(),
+        chat: "新消息".into(),
+        sender_name: String::new(),
+        text: "有新消息，点击打开微信查看".into(),
+        is_group: false,
+        unread: 1,
+        delta: 1,
+    }
+}
+
 // ───────────────────────── 后台轮询服务 ─────────────────────────
 
 #[derive(Default)]
@@ -1334,23 +1508,89 @@ impl WeChatHandle {
             let st = stop.clone();
             thread::spawn(move || {
                 let mut store = WeChatStore::new();
-                while !st.load(Ordering::Relaxed) {
-                    let events = store.poll(false);
-                    if !events.is_empty() {
-                        if let Ok(mut g) = sh.lock() {
-                            for ev in events {
-                                g.unread = g.unread.saturating_add(ev.delta.max(1));
-                                g.seq = g.seq.wrapping_add(1);
-                                g.pending.push(ev);
-                            }
+                let flash_rx = start_shell_flash_watcher();
+                // 任务栏闪烁后的强制轮询窗口：微信可能先闪任务栏、稍后才提交会话库，
+                // 在窗口内以约 180ms 的间隔强制重读，拿到详情后立即提示；
+                // 若窗口结束仍读不到新行，则退回通用「微信新消息」提示。
+                let mut flash_deadline: Option<Instant> = None;
+                let mut flash_waiting = false;
+                let mut last_flash_at: Option<Instant> = None;
+                let mut last_emit: Option<Instant> = None;
+                let mut next_poll = Instant::now();
+                let push_events = |events: Vec<WeChatMessage>| {
+                    if let Ok(mut g) = sh.lock() {
+                        for ev in events {
+                            g.unread = g.unread.saturating_add(ev.delta.max(1));
+                            g.seq = g.seq.wrapping_add(1);
+                            g.pending.push(ev);
                         }
                     }
-                    let loops = (POLL_MS / 100).max(1);
-                    for _ in 0..loops {
-                        if st.load(Ordering::Relaxed) {
-                            break;
+                };
+                while !st.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if now >= next_poll {
+                        if let Some(deadline) = flash_deadline {
+                            let expired = now > deadline;
+                            let events = store.poll(true);
+                            let got = !events.is_empty();
+                            if got {
+                                last_emit = Some(Instant::now());
+                                push_events(events);
+                                flash_deadline = None;
+                                flash_waiting = false;
+                                next_poll = Instant::now() + Duration::from_millis(POLL_MS);
+                            } else if expired {
+                                // 只拿到任务栏闪烁、库里迟迟没有新行：退回通用提示，避免完全没反馈
+                                if flash_waiting {
+                                    let stale = last_emit
+                                        .map(|t| t.elapsed() < Duration::from_secs(3))
+                                        .unwrap_or(false);
+                                    let muted_only = store.muted_activity_recent(8.0);
+                                    if !stale && !muted_only {
+                                        last_emit = Some(Instant::now());
+                                        push_events(vec![generic_wechat_event()]);
+                                    }
+                                }
+                                flash_deadline = None;
+                                flash_waiting = false;
+                                next_poll = Instant::now() + Duration::from_millis(POLL_MS);
+                            } else {
+                                next_poll = Instant::now() + Duration::from_millis(180);
+                            }
+                        } else {
+                            let events = store.poll(false);
+                            if !events.is_empty() {
+                                last_emit = Some(Instant::now());
+                                push_events(events);
+                            }
+                            next_poll = Instant::now() + Duration::from_millis(POLL_MS);
                         }
-                        thread::sleep(Duration::from_millis(100));
+                    }
+                    let wait = next_poll
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(POLL_MS));
+                    match flash_rx.recv_timeout(wait) {
+                        Ok(()) => {
+                            while flash_rx.try_recv().is_ok() {}
+                            let now = Instant::now();
+                            // 与旧版一致：同类任务栏闪烁 8 秒内去重，刚提示过 2 秒内不重复触发
+                            let flash_throttled = last_flash_at
+                                .map(|t| now.duration_since(t) < Duration::from_secs(8))
+                                .unwrap_or(false);
+                            let recently_emitted = last_emit
+                                .map(|t| now.duration_since(t) < Duration::from_secs(2))
+                                .unwrap_or(false);
+                            if !flash_throttled && !recently_emitted {
+                                last_flash_at = Some(now);
+                                flash_deadline = Some(now + Duration::from_millis(FLASH_GRACE_MS));
+                                flash_waiting = true;
+                                next_poll = now;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
             });
@@ -1496,6 +1736,140 @@ mod tests {
     }
 
     #[test]
+    fn force_poll_prompts_open_chat_without_unread_increment() {
+        // 微信窗口已打开时，新消息 unread_count 仍为 0；任务栏闪烁触发的 force 轮询必须提示
+        let contacts = HashMap::new();
+        let muted = HashSet::new();
+        let mut base = HashMap::new();
+        base.insert(
+            "wxid_md2t3anfvlf022".to_string(),
+            (1_700_000_000, 0, short_hash("旧消息")),
+        );
+        let rows = vec![SessionRow {
+            username: "wxid_md2t3anfvlf022".into(),
+            unread_count: 0,
+            summary: Value::Text("嗯。".into()),
+            last_timestamp: 1_700_000_010,
+            last_msg_type: 1,
+            ..Default::default()
+        }];
+        let now = 1_700_000_015.0;
+        let mut recent = HashMap::new();
+
+        // 普通轮询先看到变化：只缓存，不立即提示
+        let (new_base, evs) = evaluate_sessions(
+            &rows, &base, &contacts, &muted, &mut recent, false, false, now,
+        );
+        assert!(evs.is_empty());
+        assert!(recent.contains_key("wxid_md2t3anfvlf022"));
+
+        // 紧接着任务栏闪烁触发 force：从刚缓存的变化行兜底提示
+        let (_, evs2) = evaluate_sessions(
+            &rows, &new_base, &contacts, &muted, &mut recent, false, true, now + 0.1,
+        );
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].text, "嗯。");
+        assert_eq!(evs2[0].delta, 1);
+
+        // 另一种时序：force 先于普通轮询到达
+        let mut recent2 = HashMap::new();
+        let (_, evs3) = evaluate_sessions(
+            &rows, &base, &contacts, &muted, &mut recent2, false, true, now,
+        );
+        assert_eq!(evs3.len(), 1);
+        assert_eq!(evs3[0].text, "嗯。");
+
+        // 免打扰单聊即使 force 也不提示
+        base.insert(
+            "wxid_muted".to_string(),
+            (1_700_000_000, 0, short_hash("旧")),
+        );
+        let mut muted2 = HashSet::new();
+        muted2.insert("wxid_muted".to_string());
+        let muted_rows = vec![SessionRow {
+            username: "wxid_muted".into(),
+            unread_count: 0,
+            summary: Value::Text("免打扰消息".into()),
+            last_timestamp: 1_700_000_010,
+            last_msg_type: 1,
+            ..Default::default()
+        }];
+        let mut recent3 = HashMap::new();
+        let (_, evs4) = evaluate_sessions(
+            &muted_rows, &base, &contacts, &muted2, &mut recent3, false, true, now,
+        );
+        assert!(evs4.is_empty());
+    }
+
+    #[test]
+    fn image_and_sticker_messages_use_placeholder() {
+        let mut contacts = HashMap::new();
+        contacts.insert("123@chatroom".to_string(), "阿一".to_string());
+        let muted = HashSet::new();
+        let mut base = HashMap::new();
+        base.insert(
+            "123@chatroom".to_string(),
+            (1_700_000_000, 0, short_hash("旧表情")),
+        );
+        let rows = vec![
+            SessionRow {
+                username: "wxid_img".into(),
+                unread_count: 1,
+                summary: Value::Text(String::new()),
+                last_timestamp: 1_700_000_010,
+                last_msg_type: 3,
+                ..Default::default()
+            },
+            SessionRow {
+                username: "123@chatroom".into(),
+                unread_count: 0,
+                summary: Value::Null,
+                last_timestamp: 1_700_000_011,
+                last_msg_type: 47,
+                last_msg_sender: "wxid_sender".into(),
+                last_sender_display_name: "阿一".into(),
+                ..Default::default()
+            },
+        ];
+        let mut recent = HashMap::new();
+        let now = 1_700_000_012.0;
+        let (new_base, evs) = evaluate_sessions(
+            &rows, &base, &contacts, &muted, &mut recent, false, true, now,
+        );
+        let img = evs.iter().find(|e| e.chat == "wxid_img").expect("图片消息应提示");
+        assert_eq!(img.text, "[图片]");
+        let sticker = evs.iter().find(|e| e.chat == "阿一").expect("群表情消息应提示");
+        assert_eq!(sticker.text, "[表情]");
+        assert_eq!(sticker.sender_name, "阿一");
+
+        // 普通轮询（未读增加）同样应提示图片消息
+        let base2 = HashMap::new();
+        let rows2 = vec![SessionRow {
+            username: "wxid_img".into(),
+            unread_count: 2,
+            summary: Value::Text(String::new()),
+            last_timestamp: 1_700_000_050,
+            last_msg_type: 3,
+            ..Default::default()
+        }];
+        let mut recent2 = HashMap::new();
+        let (_, evs2) = evaluate_sessions(
+            &rows2, &base2, &contacts, &muted, &mut recent2, false, false, 1_700_000_055.0,
+        );
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].text, "[图片]");
+        assert_eq!(new_base["wxid_img"].1, 1);
+    }
+
+    #[test]
+    fn wechat_exe_name_matching() {
+        assert!(is_wechat_exe_name("Weixin.exe"));
+        assert!(is_wechat_exe_name("wechat.exe"));
+        assert!(!is_wechat_exe_name("WeChatAppEx.exe"));
+        assert!(!is_wechat_exe_name("QQ.exe"));
+    }
+
+    #[test]
     fn real_wechat_store_reads_if_available() {
         if discover_accounts().is_empty() {
             return;
@@ -1511,7 +1885,7 @@ mod tests {
             let sdir = dir.to_string_lossy().to_string();
             if store.initialized.contains(&sdir) {
                 let contacts = store.contacts.get(&sdir).map(|c| c.len()).unwrap_or(0);
-                let mutes = store.mutes.get(&sdir).map(|c| c.len()).unwrap_or(0);
+                let _mutes = store.mutes.get(&sdir).map(|c| c.len()).unwrap_or(0);
                 let sessions = store.load_sessions(
                     dir,
                     store
