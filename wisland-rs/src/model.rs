@@ -39,10 +39,45 @@ pub enum ThemeKind {
     Create,
 }
 
+/// 灵动岛吸附的屏幕边缘。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top" => Edge::Top,
+            "left" => Edge::Left,
+            "right" => Edge::Right,
+            _ => Edge::Bottom,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+            Edge::Left => "left",
+            Edge::Right => "right",
+        }
+    }
+
+    /// 沿边方向是否为水平（贴上下边时沿 X 滑动，贴左右边时沿 Y 滑动）。
+    pub fn horizontal(self) -> bool {
+        matches!(self, Edge::Top | Edge::Bottom)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_pos")]
-    pub pos: f64, // 屏幕水平位置比例
+    pub pos: f64, // 当前吸附边上的位置比例
     #[serde(default = "default_edge")]
     pub edge: String,
     #[serde(default)]
@@ -54,6 +89,9 @@ pub struct Config {
     /// 原点（“回原点”按钮回到的位置）；对齐旧版 config.json 的 island.home.pos
     #[serde(default)]
     pub home_pos: Option<f64>,
+    /// 原点所在边（旧配置缺失时按底边处理）
+    #[serde(default)]
+    pub home_edge: Option<String>,
 }
 
 fn default_pos() -> f64 {
@@ -75,6 +113,7 @@ impl Default for Config {
             refraction: true,
             theme: ThemeKind::Liquid,
             home_pos: None,
+            home_edge: None,
         }
     }
 }
@@ -99,6 +138,17 @@ fn legacy_home_pos(legacy: &Path) -> Option<f64> {
         .map(|p| p.clamp(0.0, 1.0))
 }
 
+fn legacy_home_edge(legacy: &Path) -> Option<String> {
+    let text = fs::read_to_string(legacy).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let island = v.get("island").unwrap_or(&v);
+    island
+        .get("home")
+        .and_then(|h| h.get("edge"))
+        .and_then(|x| x.as_str())
+        .map(|s| Edge::parse(s).as_str().to_string())
+}
+
 impl Config {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("config.json");
@@ -110,6 +160,9 @@ impl Config {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                             let mut cfg = Config::default();
                             let island = v.get("island").unwrap_or(&v);
+                            if let Some(edge) = island.get("edge").and_then(|x| x.as_str()) {
+                                cfg.edge = Edge::parse(edge).as_str().to_string();
+                            }
                             if let Some(pos) = island.get("pos").and_then(|x| x.as_f64()) {
                                 cfg.pos = pos;
                             }
@@ -118,6 +171,11 @@ impl Config {
                                 .and_then(|h| h.get("pos"))
                                 .and_then(|x| x.as_f64())
                                 .map(|p| p.clamp(0.0, 1.0));
+                            cfg.home_edge = island
+                                .get("home")
+                                .and_then(|h| h.get("edge"))
+                                .and_then(|x| x.as_str())
+                                .map(|e| Edge::parse(e).as_str().to_string());
                             cfg.pinned = island
                                 .get("expand_mode")
                                 .and_then(|x| x.as_str())
@@ -137,12 +195,22 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .unwrap_or_default();
+        if cfg.home_edge.is_none() {
+            if let Some(legacy) = legacy_python_root(dir).map(|r| r.join("config.json")) {
+                if legacy.exists() {
+                    cfg.home_edge = legacy_home_edge(&legacy);
+                }
+            }
+        }
         if cfg.home_pos.is_none() {
             if let Some(legacy) = legacy_python_root(dir).map(|r| r.join("config.json")) {
                 if legacy.exists() {
                     cfg.home_pos = legacy_home_pos(&legacy);
                 }
             }
+        }
+        if cfg.home_edge.is_none() {
+            cfg.home_edge = Some(cfg.edge.clone());
         }
         if cfg.home_pos.is_none() {
             cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));

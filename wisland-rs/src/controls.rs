@@ -20,8 +20,14 @@ pub struct ControlsState {
     pub brightness_ready: bool,
     pub wifi_on: bool,
     pub wifi_available: bool,
+    /// 当前已连接的 Wi-Fi 名称（SSID）；未连接或读取失败时为空
+    pub wifi_ssid: String,
+    /// 当前 Wi-Fi 信号强度（0–100%）
+    pub wifi_signal: Option<u8>,
     pub bt_on: bool,
     pub bt_available: bool,
+    /// 当前已连接的蓝牙设备名称（多个用「、」分隔）
+    pub bt_device: String,
     /// Windows 系统代理（Internet Settings ProxyEnable）是否开启
     pub sysproxy_on: bool,
     /// 是否检测到代理客户端正在运行（API 态或仅系统代理的降级态）
@@ -58,8 +64,11 @@ impl Default for ControlsState {
             brightness_ready: false,
             wifi_on: false,
             wifi_available: false,
+            wifi_ssid: String::new(),
+            wifi_signal: None,
             bt_on: false,
             bt_available: false,
+            bt_device: String::new(),
             sysproxy_on: false,
             clash_running: false,
             clash_api: false,
@@ -794,15 +803,109 @@ fn brightness_thread(
 
 mod radio {
     use super::*;
-    use windows::Devices::Bluetooth::BluetoothAdapter;
+    use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothConnectionStatus, BluetoothDevice};
+    use windows::Devices::Enumeration::DeviceInformation;
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+    use windows::Networking::Connectivity::NetworkInformation;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
     struct RadioInfo {
         wifi_available: bool,
         wifi_on: bool,
+        wifi_ssid: String,
+        wifi_signal: Option<u8>,
         bt_available: bool,
         bt_on: bool,
+        bt_device: String,
+    }
+
+    /// 读取当前已连接 Wi-Fi 的名称与信号。优先走 WinRT 连接配置（不算位置访问，
+    /// 不会像 netsh wlan 那样让任务栏闪定位图标）。
+    fn read_wifi_link() -> (String, Option<u8>) {
+        let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
+            return (String::new(), None);
+        };
+        if !profile.IsWlanConnectionProfile().unwrap_or(false) {
+            return (String::new(), None);
+        }
+        let ssid = profile
+            .ProfileName()
+            .map(|s| s.to_string_lossy().trim().to_string())
+            .unwrap_or_default();
+        if ssid.is_empty() {
+            return (String::new(), None);
+        }
+        let signal = profile
+            .GetSignalBars()
+            .ok()
+            .and_then(|r| r.Value().ok())
+            .map(|bars| (bars.min(5) as u8 * 20).min(100));
+        (ssid, signal)
+    }
+
+    /// 读取当前处于“已连接”状态的蓝牙设备名（耳机 / 鼠标 / 键盘等）。
+    fn read_bt_connected() -> String {
+        fn keep(names: &mut Vec<String>, raw: &str) {
+            let name = raw.trim();
+            if name.is_empty()
+                || name.contains("蓝牙枚举")
+                || name.contains("Bluetooth")
+                || names.iter().any(|v| v == name)
+            {
+                return;
+            }
+            names.push(name.to_string());
+        }
+        let mut names: Vec<String> = Vec::new();
+        // 首选 AQS 条件直接筛出已连接设备；随后用全部已配对设备逐台核验连接状态兜底
+        if let Ok(selector) = BluetoothDevice::GetDeviceSelectorFromConnectionStatus(
+            BluetoothConnectionStatus::Connected,
+        ) {
+            if let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) {
+                if let Ok(list) = pollster::block_on(op.into_future()) {
+                    if let Ok(n) = list.Size() {
+                        for i in 0..n {
+                            if let Ok(dev) = list.GetAt(i) {
+                                if let Ok(raw) = dev.Name() {
+                                    keep(&mut names, &raw.to_string_lossy());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            if let Ok(selector) = BluetoothDevice::GetDeviceSelector() {
+                if let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) {
+                    if let Ok(list) = pollster::block_on(op.into_future()) {
+                        if let Ok(n) = list.Size() {
+                            for i in 0..n.min(24) {
+                                let Ok(dev) = list.GetAt(i) else { continue };
+                                let Ok(id) = dev.Id() else { continue };
+                                let Ok(op_bd) = BluetoothDevice::FromIdAsync(&id) else {
+                                    continue;
+                                };
+                                let Ok(bd) = pollster::block_on(op_bd.into_future()) else {
+                                    continue;
+                                };
+                                if bd.ConnectionStatus().ok() != Some(BluetoothConnectionStatus::Connected) {
+                                    continue;
+                                }
+                                if let Ok(raw) = dev.Name() {
+                                    keep(&mut names, &raw.to_string_lossy());
+                                }
+                                if names.len() >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        names.truncate(3);
+        names.join("、")
     }
 
     fn read_radios() -> windows::core::Result<RadioInfo> {
@@ -816,8 +919,11 @@ mod radio {
         let mut info = RadioInfo {
             wifi_available: false,
             wifi_on: false,
+            wifi_ssid: String::new(),
+            wifi_signal: None,
             bt_available: false,
             bt_on: false,
+            bt_device: String::new(),
         };
         let list = pollster::block_on(Radio::GetRadiosAsync()?.into_future())?;
         let n = list.Size()?;
@@ -845,6 +951,14 @@ mod radio {
                     }
                 }
             }
+        }
+        if info.wifi_on {
+            let (ssid, signal) = read_wifi_link();
+            info.wifi_ssid = ssid;
+            info.wifi_signal = signal;
+        }
+        if info.bt_on {
+            info.bt_device = read_bt_connected();
         }
         Ok(info)
     }
@@ -886,14 +1000,23 @@ mod radio {
         match read_radios() {
             Ok(info) => {
                 debug_log(format!(
-                    "radio initial wifi={}/{} bt={}/{}",
-                    info.wifi_available, info.wifi_on, info.bt_available, info.bt_on
+                    "radio initial wifi={}/{} ssid={:?} signal={:?} bt={}/{} device={:?}",
+                    info.wifi_available,
+                    info.wifi_on,
+                    info.wifi_ssid,
+                    info.wifi_signal,
+                    info.bt_available,
+                    info.bt_on,
+                    info.bt_device
                 ));
                 publish(&state, &version, |s| {
                     s.wifi_available = info.wifi_available;
                     s.wifi_on = info.wifi_on;
+                    s.wifi_ssid = info.wifi_ssid;
+                    s.wifi_signal = info.wifi_signal;
                     s.bt_available = info.bt_available;
                     s.bt_on = info.bt_on;
+                    s.bt_device = info.bt_device;
                 });
             }
             Err(e) => debug_log(format!("radio initial read failed: {e:?}")),
@@ -939,14 +1062,23 @@ mod radio {
         match read_radios() {
             Ok(info) => {
                 debug_log(format!(
-                    "radio poll wifi={}/{} bt={}/{}",
-                    info.wifi_available, info.wifi_on, info.bt_available, info.bt_on
+                    "radio poll wifi={}/{} ssid={:?} signal={:?} bt={}/{} device={:?}",
+                    info.wifi_available,
+                    info.wifi_on,
+                    info.wifi_ssid,
+                    info.wifi_signal,
+                    info.bt_available,
+                    info.bt_on,
+                    info.bt_device
                 ));
                 publish(state, version, |s| {
                     s.wifi_available = info.wifi_available;
                     s.wifi_on = info.wifi_on;
+                    s.wifi_ssid = info.wifi_ssid;
+                    s.wifi_signal = info.wifi_signal;
                     s.bt_available = info.bt_available;
                     s.bt_on = info.bt_on;
+                    s.bt_device = info.bt_device;
                 });
             }
             Err(e) => debug_log(format!("radio poll failed: {e:?}")),

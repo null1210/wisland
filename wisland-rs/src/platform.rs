@@ -19,6 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 // ───────────────────────── 光标 ─────────────────────────
 
+/// 物理左键是否处于按下状态（拖动时窗口移动可能收不到 WM_LBUTTONUP，用全局按键状态兜底）。
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 pub fn cursor_pos() -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {

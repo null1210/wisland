@@ -42,6 +42,8 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Devices_Radios",
     "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Networking_Connectivity",
 ] }
 tray-icon = "0.28"
 windows-core = "0.62"

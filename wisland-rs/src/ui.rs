@@ -3,7 +3,7 @@ use crate::controls::ControlsState;
 use crate::gfx::{CoverData, GlassParams, ImageInstance, Scene, ShapeInstance, TextSpec};
 use crate::lyrics::Lyrics;
 use crate::media::MediaSnapshot;
-use crate::model::{format_bytes, truncate_chars, DownloadItem, ThemeKind};
+use crate::model::{format_bytes, truncate_chars, DownloadItem, Edge, ThemeKind};
 use crate::wechat::WeChatMessage;
 use std::time::{Duration, Instant};
 
@@ -616,6 +616,9 @@ impl Rect {
     pub fn cy(&self) -> f32 {
         self.y + self.h * 0.5
     }
+    pub fn shift(&self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,6 +694,16 @@ pub struct Ui {
     pub pinned: bool,
     pub refraction: bool,
     pub theme: ThemeKind,
+    /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
+    pub edge: Edge,
+    /// 沿吸附边方向的胶囊中心（窗口逻辑坐标）；主线程按屏幕比例换算后写入
+    pub body_along: f32,
+    /// 相对吸附边的法向间隙（逻辑像素）：0 贴边，>0 离开边缘，<0 冲过边缘（挤压回弹）
+    pub body_gap: f32,
+    /// 正在拖动：本体悬浮跟随光标，不再贴边
+    pub body_free: bool,
+    /// 拖动时本体中心在窗口内的逻辑坐标
+    pub body_free_center: (f32, f32),
     pub expanded_target: bool,
     pub perp_started: bool,
     pub expand_started: Option<Instant>,
@@ -781,6 +794,11 @@ impl Ui {
             pinned,
             refraction,
             theme,
+            edge: Edge::Bottom,
+            body_along: WIN_W * 0.5,
+            body_gap: 0.0,
+            body_free: false,
+            body_free_center: (WIN_W * 0.5, WIN_H * 0.5),
             expanded_target: pinned,
             perp_started: pinned,
             expand_started: None,
@@ -802,10 +820,151 @@ impl Ui {
         }
     }
 
+    /// 沿吸附边放置展开面板时的实际左上角（窗口逻辑坐标）。
+    /// 面板宽 640、高 h；沿边方向按面板尺寸夹紧在窗口内。
+    fn panel_origin_for_h(&self, h: f32) -> (f32, f32) {
+        match self.edge {
+            Edge::Bottom => {
+                let half = PANEL_W * 0.5;
+                let cx = if WIN_W > PANEL_W {
+                    self.body_along.clamp(half, WIN_W - half)
+                } else {
+                    WIN_W * 0.5
+                };
+                (cx - half, WIN_H - h)
+            }
+            Edge::Top => {
+                let half = PANEL_W * 0.5;
+                let cx = if WIN_W > PANEL_W {
+                    self.body_along.clamp(half, WIN_W - half)
+                } else {
+                    WIN_W * 0.5
+                };
+                (cx - half, 0.0)
+            }
+            Edge::Left | Edge::Right => {
+                let half = h * 0.5;
+                let cy = if WIN_H > h {
+                    self.body_along.clamp(half, WIN_H - half)
+                } else {
+                    WIN_H * 0.5
+                };
+                let x = if self.edge == Edge::Left {
+                    0.0
+                } else {
+                    WIN_W - PANEL_W
+                };
+                (x, cy - half)
+            }
+        }
+    }
+
+    /// 展开页内容（按旧版底边基准绘制，再整体平移到当前吸附边）的位移量。
+    pub fn content_offset(&self) -> (f32, f32) {
+        let h = self.panel_h_target();
+        let (x, y) = self.panel_origin_for_h(h);
+        (x - PANEL_X, y - (WIN_H - h))
+    }
+
+    /// 控制页音量 / 亮度滑块在当前窗口中的实际矩形。
+    pub fn control_slider_rects(&self) -> (Rect, Rect) {
+        let (dx, dy) = self.content_offset();
+        let (v, b) = controls_slider_rects();
+        (v.shift(dx, dy), b.shift(dx, dy))
+    }
+
+    /// 主页媒体区在当前窗口中的实际矩形（用于封面悬停弹簧）。
+    pub fn home_media_rect_actual(&self) -> Rect {
+        let (dx, dy) = self.content_offset();
+        home_media_rect().shift(dx, dy)
+    }
+
+    /// 节点浮层实际占据的区域（顶边吸附时浮层改到面板下方）。
+    fn node_menu_zone_actual(&self) -> Rect {
+        let z = clash_menu_zone();
+        let (dx, dy) = self.content_offset();
+        let mut r = z.shift(dx, dy);
+        if r.y < 4.0 {
+            let ph = panel_h_for(Page::Controls, self.stash_has_items);
+            let (_, py) = self.panel_origin_for_h(ph);
+            let want = py + ph + 8.0;
+            r.y = want;
+        }
+        r
+    }
+
+    /// 本体几何：综合边吸附、回弹挤压、展开时的沿边夹紧与自由拖动。
+    fn body_geom(&self, target_h: f32) -> Rect {
+        let base_w = self.sw.x.max(1.0);
+        let base_h = self.sh.x.max(1.0);
+        let poke = if !self.body_free && self.body_gap.abs() < 0.05 && base_w < 280.0 {
+            self.poke.x
+        } else {
+            0.0
+        };
+        let mut ew = base_w * (1.0 + 0.05 * poke);
+        let mut eh = base_h * (1.0 - 0.14 * poke);
+
+        if self.body_free {
+            let (cx, cy) = self.body_free_center;
+            return Rect::new(cx - ew * 0.5, cy - eh * 0.5, ew, eh);
+        }
+
+        let gap = self.body_gap;
+        let over = (-gap).max(0.0);
+        let eff_gap = gap.max(0.0);
+        if over > 0.0 {
+            // 冲过屏幕边缘：沿边方向拉宽、法向压扁，形成 Q 弹触底挤压
+            if self.edge.horizontal() {
+                ew += over * 1.1;
+                eh = (eh - over).max(base_h * 0.62);
+            } else {
+                eh += over * 1.1;
+                ew = (ew - over).max(base_w * 0.62);
+            }
+        }
+
+        match self.edge {
+            Edge::Top | Edge::Bottom => {
+                // 展开时沿边方向（X）从胶囊位置平滑过渡到面板允许的夹紧位置
+                let denom = (PANEL_W - COMPACT_W).max(1.0);
+                let e = ((base_w - COMPACT_W) / denom).clamp(0.0, 1.0);
+                let half = PANEL_W * 0.5;
+                let target = if WIN_W > PANEL_W {
+                    self.body_along.clamp(half, WIN_W - half)
+                } else {
+                    WIN_W * 0.5
+                };
+                let cx = self.body_along + (target - self.body_along) * e;
+                let cy = if self.edge == Edge::Top {
+                    eff_gap + eh * 0.5
+                } else {
+                    (WIN_H + 1.0) - eff_gap - eh * 0.5
+                };
+                Rect::new(cx - ew * 0.5, cy - eh * 0.5, ew, eh)
+            }
+            Edge::Left | Edge::Right => {
+                let denom = (target_h - COMPACT_H).max(1.0);
+                let e = ((base_h - COMPACT_H) / denom).clamp(0.0, 1.0);
+                let half = target_h * 0.5;
+                let target = if WIN_H > target_h {
+                    self.body_along.clamp(half, WIN_H - half)
+                } else {
+                    WIN_H * 0.5
+                };
+                let cy = self.body_along + (target - self.body_along) * e;
+                let cx = if self.edge == Edge::Left {
+                    eff_gap + ew * 0.5
+                } else {
+                    (WIN_W + 1.0) - eff_gap - ew * 0.5
+                };
+                Rect::new(cx - ew * 0.5, cy - eh * 0.5, ew, eh)
+            }
+        }
+    }
+
     pub fn body_rect(&self) -> Rect {
-        let w = self.sw.x;
-        let h = self.sh.x;
-        Rect::new((WIN_W - w) * 0.5, WIN_H - h, w, h)
+        self.body_geom(self.panel_h_target())
     }
 
     fn panel_h_target(&self) -> f32 {
@@ -814,7 +973,8 @@ impl Ui {
 
     fn panel_target_rect(&self) -> Rect {
         let h = self.panel_h_target();
-        Rect::new(PANEL_X, WIN_H - h, PANEL_W, h)
+        let (x, y) = self.panel_origin_for_h(h);
+        Rect::new(x, y, PANEL_W, h)
     }
 
     /// 静止状态的导航项矩形（悬停判定 / 点击 / 胶囊目标都用它，避免宽度动画时目标在光标下漂移）
@@ -856,8 +1016,8 @@ impl Ui {
         if self.expanded_target {
             let panel = self.panel_target_rect().inflate(6.0);
             if self.node_menu_open {
-                // 浮层位于面板上方，需要一并纳入可点击区域
-                let mz = clash_menu_zone();
+                // 浮层位于面板上方（顶边吸附时在下方），需要一并纳入可点击区域
+                let mz = self.node_menu_zone_actual();
                 let x0 = panel.x.min(mz.x);
                 let y0 = panel.y.min(mz.y);
                 let x1 = (panel.x + panel.w).max(mz.x + mz.w);
@@ -865,14 +1025,9 @@ impl Ui {
                 return Rect::new(x0, y0, x1 - x0, y1 - y0);
             }
             panel
-        } else if self.msg.is_some() {
-            self.msg_zone().inflate(6.0)
-        } else if self.drag_hover || self.box_open.x > 0.02 {
-            let h = 36.0 + 80.0;
-            let w = self.compact_w.max(COMPACT_W) + 48.0;
-            Rect::new((WIN_W - w) * 0.5, WIN_H - h, w, h).inflate(8.0)
         } else {
-            self.body_rect().inflate(10.0)
+            // 收起态 / 小箱子打开 / 微信预览 / 拖动：本体矩形（含展开的箱体弹簧）外扩一点
+            self.body_rect().inflate(12.0)
         }
     }
 
@@ -906,6 +1061,7 @@ impl Ui {
         self.expand_started = Some(now);
         self.hover_since = None;
         self.leave_since = None;
+        self.hover_lock = false;
         self.nav_hover_idx = None;
         self.pending_nav = None;
         self.nav_armed = false;
@@ -1060,6 +1216,17 @@ impl Ui {
         self.msg.is_some()
     }
 
+    pub fn begin_body_drag(&mut self) {
+        self.body_free = true;
+        self.body_gap = 0.0;
+        self.drag_hold = true;
+        self.hover_lock = false;
+        self.hover_since = None;
+        self.leave_since = None;
+        self.msg_hover = false;
+        self.poke.to(0.0, 430.0, 0.95);
+    }
+
     pub fn lock_hover_until_leave(&mut self) {
         self.hover_lock = true;
         self.hover_since = None;
@@ -1108,13 +1275,7 @@ impl Ui {
     }
 
     fn msg_zone(&self) -> Rect {
-        Rect::new(
-            (WIN_W - MSG_COMPACT_W) * 0.5,
-            WIN_H - (COMPACT_H + MSG_DETAIL_H),
-            MSG_COMPACT_W,
-            COMPACT_H + MSG_DETAIL_H,
-        )
-        .inflate(2.0)
+        self.body_rect().inflate(2.0)
     }
 
     /// 每帧逻辑更新：传入光标本地坐标（逻辑像素）
@@ -1198,10 +1359,11 @@ impl Ui {
         self.compact_w = self.compact_music_width(media, lyrics);
         self.update_lyric_state(now_unix, media, lyrics);
         // 主页播放卡片悬停弹簧（封面放大上浮、进度条加粗）
+        let media_zone = self.home_media_rect_actual().inflate(4.0);
         let over_media = self.expanded_target
             && self.page == Page::Home
             && cursor_local
-                .map(|(x, y)| home_media_rect().inflate(4.0).contains(x, y))
+                .map(|(x, y)| media_zone.contains(x, y))
                 .unwrap_or(false);
         self.media_hover.to(if over_media { 1.0 } else { 0.0 }, 260.0, 0.6);
 
@@ -1258,12 +1420,14 @@ impl Ui {
         }
         if let Some(t) = self.stash_tease_until {
             if now >= t {
+                let b = self.body_rect();
                 let box_zone = Rect::new(
-                    (WIN_W - (self.compact_w.max(COMPACT_W) + 46.0)) * 0.5,
-                    WIN_H - (COMPACT_H + 80.0) - 8.0,
-                    self.compact_w.max(COMPACT_W) + 46.0,
-                    COMPACT_H + 80.0 + 10.0,
-                );
+                    b.x - 16.0,
+                    b.y.min(b.y + b.h - COMPACT_H) - 76.0,
+                    b.w + 32.0,
+                    COMPACT_H + 80.0 + 24.0,
+                )
+                .inflate(8.0);
                 let hovering = cursor_local.map(|(x, y)| box_zone.contains(x, y)).unwrap_or(false);
                 if self.stash_box_show && hovering && !self.expanded_target {
                     self.stash_tease_until = Some(now + std::time::Duration::from_secs(3));
@@ -1280,13 +1444,13 @@ impl Ui {
             self.hover_since = None;
             self.leave_since = None;
         } else if self.pinned {
-            if !self.expanded_target {
+            if !self.expanded_target && !self.drag_hold {
                 self.begin_expand(now);
             }
             self.leave_since = None;
         } else if self.expanded_target {
             let zone = self.panel_target_rect().inflate(10.0);
-            let menu_zone = clash_menu_zone();
+            let menu_zone = self.node_menu_zone_actual();
             let grace = self
                 .menu_grace_until
                 .map(|t| now < t)
@@ -1622,13 +1786,11 @@ impl Ui {
         let mut texts: Vec<TextSpec> = Vec::with_capacity(56);
 
         // ── 几何 ──
-        let squash = if self.sw.x < 280.0 { self.poke.x } else { 0.0 };
-        let ew = self.sw.x * (1.0 + 0.05 * squash);
-        let eh = self.sh.x * (1.0 - 0.14 * squash);
-        let cx = WIN_W * 0.5;
-        let bottom = WIN_H + 1.0;
-        let body = Rect::new(cx - ew * 0.5, bottom - eh, ew, eh);
         let target_h = panel_h_for(self.page, !stash.is_empty());
+        let body = self.body_geom(target_h);
+        let ew = body.w;
+        let eh = body.h;
+        let cx = body.cx();
         let e = ((eh - COMPACT_H) / (target_h - COMPACT_H)).clamp(0.0, 1.0);
         // 旧版圆角：收起 18，展开 30；Create 主题改为更克制的平直圆角（8 / 12）
         let rad = if self.theme == ThemeKind::Create {
@@ -1644,9 +1806,9 @@ impl Ui {
             half_w: ew * 0.5,
             half_h: eh * 0.5,
             radii: [rad, rad, rad, rad],
-            glass_k: self.glass_k.x.clamp(0.0, 1.0),
+            glass_k: if self.body_free { 0.0 } else { self.glass_k.x.clamp(0.0, 1.0) },
             lum,
-            refraction: self.refraction && !solid,
+            refraction: self.refraction && !solid && !self.body_free,
             solid,
         };
 
@@ -1706,6 +1868,9 @@ impl Ui {
         if nav_reveal > 0.01 {
             let panel_h = target_h;
             let panel = Rect::new(PANEL_X, WIN_H - panel_h, PANEL_W, panel_h);
+            let (ax, ay) = self.panel_origin_for_h(panel_h);
+            let dx = ax - PANEL_X;
+            let dy = ay - (WIN_H - panel_h);
             let mut hits = std::mem::take(&mut self.hits);
             {
                 let mut p = Painter {
@@ -1715,7 +1880,8 @@ impl Ui {
                     hits: &mut hits,
                     scale,
                     alpha: nav_reveal,
-                    oy: (1.0 - nav_reveal) * 4.0,
+                    ox: dx,
+                    oy: dy + (1.0 - nav_reveal) * 4.0,
                     hover: self.hover_action,
                     ink_lums: Some(lums),
                     ink_global_lum: lum,
@@ -1783,13 +1949,14 @@ impl Ui {
             hits,
             scale,
             alpha: alpha * (0.25 + 0.75 * view_alpha),
+            ox: 0.0,
             oy: view_dy,
             hover: self.hover_action,
             ink_lums: Some(ink_lums),
             ink_global_lum,
             theme: self.theme,
         };
-        let cx = WIN_W * 0.5;
+        let cx = body.cx();
         let cy = body.cy();
         let left = cx - 78.0;
         let right = cx + 78.0;
@@ -2390,12 +2557,7 @@ impl Ui {
             NAV_H - 2.0,
         );
         if create {
-            // Create：页顶纯色黄铜条带 + 深板岩底栏 + 黄铜选中块（斜排线）+ 极细描边
-            p.rect(
-                Rect::new(panel.x + 18.0, panel.y + 7.0, panel.w - 36.0, 3.0),
-                CR_BRASS,
-                1.5,
-            );
+            // Create：深板岩底栏 + 黄铜选中块（斜排线）+ 极细描边
             let nav_bg = Rect::new(
                 panel.x + PAD - 4.0,
                 NAV_Y - 4.0,
@@ -2524,6 +2686,7 @@ impl Ui {
             hits: &mut *p.hits,
             scale,
             alpha: page_alpha,
+            ox: p.ox,
             oy: p.oy + page_dy,
             hover: p.hover,
             ink_lums: p.ink_lums,
@@ -3126,31 +3289,50 @@ fn paint_home(
         // 右侧：2×2 磁贴（旧版顺序：WLAN / 蓝牙 / 系统代理 / TUN 模式）
         let (wifi_r, bt_r, proxy_r, tun_r) = controls_tile_rects();
         let wifi_sub = if controls.wifi_available {
-            if controls.wifi_on { "已开启" } else { "已关闭" }
+            if controls.wifi_on {
+                if !controls.wifi_ssid.is_empty() {
+                    match controls.wifi_signal {
+                        Some(sig) => format!("{} · {}%", controls.wifi_ssid, sig),
+                        None => controls.wifi_ssid.clone(),
+                    }
+                } else {
+                    "已开启".to_string()
+                }
+            } else {
+                "已关闭".to_string()
+            }
         } else {
-            "未检测到 · 点击打开设置"
+            "未检测到 · 点击打开设置".to_string()
         };
         draw_control_tile(
             p,
             wifi_r,
             "\u{E701}",
             "WLAN",
-            wifi_sub,
+            &wifi_sub,
             self.ctrl_wifi.x,
             controls.wifi_available,
             Action::ToggleWifi,
         );
         let bt_sub = if controls.bt_available {
-            if controls.bt_on { "已开启" } else { "已关闭" }
+            if controls.bt_on {
+                if controls.bt_device.is_empty() {
+                    "已开启".to_string()
+                } else {
+                    controls.bt_device.clone()
+                }
+            } else {
+                "已关闭".to_string()
+            }
         } else {
-            "未检测到 · 点击打开设置"
+            "未检测到 · 点击打开设置".to_string()
         };
         draw_control_tile(
             p,
             bt_r,
             "\u{E702}",
             "蓝牙",
-            bt_sub,
+            &bt_sub,
             self.ctrl_bt.x,
             controls.bt_available,
             Action::ToggleBt,
@@ -3378,6 +3560,15 @@ fn paint_home(
         let max_scroll = total.saturating_sub(CLASH_MENU_ROWS);
         let scroll = self.node_menu_scroll.min(max_scroll);
         let menu = clash_menu_rect_for(rows);
+        // 顶边吸附时菜单原本在面板上方会跑出屏幕，改放到面板下方；并防止面板靠上时溢出顶边
+        let actual_y = menu.y + p.oy;
+        let mut extra_y = 0.0;
+        if actual_y < 4.0 {
+            let ph = panel_h_for(Page::Controls, self.stash_has_items);
+            let (_, py) = self.panel_origin_for_h(ph);
+            extra_y = (py + ph + 8.0) - actual_y;
+            p.oy += extra_y;
+        }
         // 深色浮层底上保持浅色字，不参与背景自适应墨色翻转
         let saved_lums = p.ink_lums;
         p.ink_lums = None;
@@ -3525,6 +3716,7 @@ fn paint_home(
                 1.0,
             );
         }
+        p.oy -= extra_y;
         p.ink_lums = saved_lums;
     }
 
@@ -3729,8 +3921,9 @@ fn draw_control_tile(
     let create = p.theme == ThemeKind::Create;
     if create {
         p.card_rect(r, hovered, 6.0);
-        let d = r.h - 16.0;
-        let circle = Rect::new(r.x + 8.0, r.y + 8.0, d, d);
+        // 图标缩到 26px 放左上角，把下半行整行留给设备名称（SSID / 蓝牙设备名）
+        let d = 26.0;
+        let circle = Rect::new(r.x + 9.0, r.y + 4.0, d, d);
         let t = on_spring.clamp(0.0, 1.0);
         let col = if t > 0.5 { CR_BRASS } else { CR_STEEL };
         p.rect_border(circle, col, d * 0.42, CR_OUTLINE, 1.0);
@@ -3738,16 +3931,16 @@ fn draw_control_tile(
             glyph,
             circle.cx(),
             circle.cy(),
-            15.5,
+            13.5,
             if enabled { CR_INK } else { with_a(CR_INK2, 140) },
         );
-        let tx = circle.x + circle.w + 9.0;
-        let tw = (r.x + r.w - 6.0 - tx).max(20.0);
+        let tx = circle.x + circle.w + 8.0;
+        let tw = (r.x + r.w - 7.0 - tx).max(20.0);
         let a: u8 = if enabled { 255 } else { 130 };
         p.text(
             title,
             tx,
-            r.y + 8.0,
+            r.y + 7.0,
             12.5,
             17.0,
             true,
@@ -3755,15 +3948,22 @@ fn draw_control_tile(
             tw,
             0,
         );
+        let sub_w = (r.w - 20.0).max(24.0);
+        let sub_size = if estimate_text_width(sub, 11.0) > sub_w { 10.0 } else { 11.0 };
+        let sub_txt = if estimate_text_width(sub, sub_size) > sub_w {
+            truncate_to_width(sub, sub_size, sub_w)
+        } else {
+            sub.to_string()
+        };
         p.text(
-            sub,
-            tx,
-            r.y + 28.0,
-            11.0,
+            &sub_txt,
+            r.x + 10.0,
+            r.y + 30.5,
+            sub_size,
             15.0,
             false,
             with_a(CR_INK2, a),
-            tw,
+            sub_w,
             0,
         );
         p.hit(r, action);
@@ -3774,8 +3974,8 @@ fn draw_control_tile(
         if hovered { CARD_HOVER } else { CARD },
         16.0,
     );
-    let d = r.h - 16.0;
-    let circle = Rect::new(r.x + 8.0, r.y + 8.0, d, d);
+    let d = 26.0;
+    let circle = Rect::new(r.x + 9.0, r.y + 4.0, d, d);
     let t = on_spring.clamp(0.0, 1.0);
     // 圆底颜色从轨道白 40 过渡到强调蓝 #79d8ff
     let col = [
@@ -3789,20 +3989,20 @@ fn draw_control_tile(
         glyph,
         circle.cx(),
         circle.cy(),
-        15.5,
+        13.5,
         if t > 0.5 {
             DARK
         } else {
             [246, 250, 255, 217]
         },
     );
-    let tx = circle.x + circle.w + 9.0;
-    let tw = (r.x + r.w - 6.0 - tx).max(20.0);
+    let tx = circle.x + circle.w + 8.0;
+    let tw = (r.x + r.w - 7.0 - tx).max(20.0);
     let a = if enabled { 1.0 } else { 0.45 };
     p.text(
         title,
         tx,
-        r.y + 8.0,
+        r.y + 7.0,
         12.5,
         17.0,
         true,
@@ -3810,15 +4010,22 @@ fn draw_control_tile(
         tw,
         0,
     );
+    let sub_w = (r.w - 20.0).max(24.0);
+    let sub_size = if estimate_text_width(sub, 11.0) > sub_w { 10.0 } else { 11.0 };
+    let sub_txt = if estimate_text_width(sub, sub_size) > sub_w {
+        truncate_to_width(sub, sub_size, sub_w)
+    } else {
+        sub.to_string()
+    };
     p.text(
-        sub,
-        tx,
-        r.y + 28.0,
-        11.0,
+        &sub_txt,
+        r.x + 10.0,
+        r.y + 30.5,
+        sub_size,
         15.0,
         false,
         [TEXT[0], TEXT[1], TEXT[2], (189.0 * a) as u8],
-        tw,
+        sub_w,
         0,
     );
     p.hit(r, action);
@@ -3883,6 +4090,8 @@ pub struct Painter<'a> {
     pub hits: &'a mut Vec<(Rect, Action)>,
     pub scale: f32,
     pub alpha: f32,
+    /// 展开页整体平移：把旧版底边基准的页面内容搬到当前吸附边的实际位置
+    pub ox: f32,
     pub oy: f32,
     pub hover: Option<Action>,
     /// 6×4 背景局部亮度网格（自适应文字墨色，对齐旧版 ThemedPainter）
@@ -3953,7 +4162,7 @@ impl<'a> Painter<'a> {
         }
         self.shapes.push(ShapeInstance {
             rect: [
-                r.x * self.scale,
+                (r.x + self.ox) * self.scale,
                 (r.y + self.oy) * self.scale,
                 r.w * self.scale,
                 r.h * self.scale,
@@ -3967,7 +4176,7 @@ impl<'a> Painter<'a> {
     pub fn rect(&mut self, r: Rect, color: [u8; 4], radius: f32) {
         self.shapes.push(ShapeInstance {
             rect: [
-                r.x * self.scale,
+                (r.x + self.ox) * self.scale,
                 (r.y + self.oy) * self.scale,
                 r.w * self.scale,
                 r.h * self.scale,
@@ -4005,7 +4214,7 @@ impl<'a> Painter<'a> {
     pub fn line(&mut self, cx: f32, cy: f32, len: f32, thick: f32, angle: f32, color: [u8; 4]) {
         self.shapes.push(ShapeInstance {
             rect: [
-                (cx - len * 0.5) * self.scale,
+                (cx - len * 0.5 + self.ox) * self.scale,
                 (cy - thick * 0.5 + self.oy) * self.scale,
                 len * self.scale,
                 thick * self.scale,
@@ -4041,7 +4250,7 @@ impl<'a> Painter<'a> {
     ) {
         self.shapes.push(ShapeInstance {
             rect: [
-                r.x * self.scale,
+                (r.x + self.ox) * self.scale,
                 (r.y + self.oy) * self.scale,
                 r.w * self.scale,
                 r.h * self.scale,
@@ -4078,10 +4287,10 @@ impl<'a> Painter<'a> {
             1 => x,
             _ => x - est * 0.5,
         };
-        let color = self.adapt_ink(color, sx, y + self.oy + line_h * 0.5);
+        let color = self.adapt_ink(color, sx + self.ox, y + self.oy + line_h * 0.5);
         self.texts.push(TextSpec {
             text,
-            x,
+            x: x + self.ox,
             y: y + self.oy,
             size,
             line_h,
@@ -4100,11 +4309,11 @@ impl<'a> Painter<'a> {
         if a == 0 {
             return;
         }
-        let color = self.adapt_ink(color, cx, cy + self.oy);
+        let color = self.adapt_ink(color, cx + self.ox, cy + self.oy);
         let lh = size * 1.30;
         self.texts.push(TextSpec {
             text: glyph.to_string(),
-            x: cx,
+            x: cx + self.ox,
             y: cy - lh * 0.5 + 0.5 + self.oy,
             size,
             line_h: lh,
@@ -4145,10 +4354,10 @@ impl<'a> Painter<'a> {
             1 => x,
             _ => x - est * 0.5,
         };
-        let color = self.adapt_ink(color, sx, y + self.oy + line_h * 0.5);
+        let color = self.adapt_ink(color, sx + self.ox, y + self.oy + line_h * 0.5);
         self.texts.push(TextSpec {
             text,
-            x,
+            x: x + self.ox,
             y: y + self.oy,
             size,
             line_h,
@@ -4156,7 +4365,7 @@ impl<'a> Painter<'a> {
             color: [color[0], color[1], color[2], a],
             max_w,
             align,
-            clip: Some([clip[0], clip[1] + self.oy, clip[2], clip[3]]),
+            clip: Some([clip[0] + self.ox, clip[1] + self.oy, clip[2], clip[3]]),
             font: 0,
         });
     }
@@ -4169,7 +4378,7 @@ impl<'a> Painter<'a> {
         }
         self.images.push(ImageInstance {
             rect: [
-                r.x * self.scale,
+                (r.x + self.ox) * self.scale,
                 (r.y + self.oy) * self.scale,
                 r.w * self.scale,
                 r.h * self.scale,
@@ -4179,7 +4388,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn hit(&mut self, r: Rect, action: Action) {
-        self.hits.push((r, action));
+        self.hits.push((r.shift(self.ox, self.oy), action));
     }
 
     pub fn button(&mut self, r: Rect, label: &str, action: Action, active: bool) {

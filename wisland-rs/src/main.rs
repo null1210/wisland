@@ -11,14 +11,15 @@ mod platform;
 mod ui;
 mod wechat;
 
+use anim::Spring;
 use gfx::{Renderer, Scene};
-use model::{Config, DownloadMonitor, Downloads, Stash, ThemeKind};
+use model::{Config, DownloadMonitor, Downloads, Edge, Stash, ThemeKind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use ui::{Action, Ui, WIN_H, WIN_W};
+use ui::{Action, Ui, COMPACT_H, WIN_H, WIN_W};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
@@ -39,12 +40,22 @@ struct WindowPress {
     gy: i32,
 }
 
-#[derive(Clone, Copy)]
-struct HomeAnim {
-    from_x: i32,
-    to_x: i32,
-    start: Instant,
-    dur: f32,
+/// 拖动窗口：grab_* 是按下点相对本体中心的偏移，vx/vy 为光标平滑速度（物理像素/秒）。
+struct WindowDrag {
+    grab_dx: f32,
+    grab_dy: f32,
+    last_gx: i32,
+    last_gy: i32,
+    last_t: Instant,
+    vx: f32,
+    vy: f32,
+}
+
+/// 松手后的贴边吸附：沿边位置与法向间隙都用欠阻尼弹簧，产生 Q 弹回弹。
+struct SnapAnim {
+    edge: Edge,
+    along: Spring,
+    gap: Spring,
 }
 
 struct State {
@@ -74,9 +85,10 @@ struct State {
     window_pos: (i32, i32),
     window_size: (i32, i32),
     screen_w: i32,
+    screen_h: i32,
     window_press: Option<WindowPress>,
-    window_drag_off: Option<i32>,
-    home_anim: Option<HomeAnim>,
+    window_drag: Option<WindowDrag>,
+    snap: Option<SnapAnim>,
     clock_key: String,
     dl_sig: String,
     stash_sig: String,
@@ -143,28 +155,7 @@ impl App {
                 st.wants_redraw = true;
             }
             Action::GoHome => {
-                if st.ui.pinned {
-                    st.ui.pinned = false;
-                    st.config.pinned = false;
-                }
-                st.ui.dismiss_stash_box();
-                st.ui.begin_collapse();
-                st.window_press = None;
-                st.window_drag_off = None;
-                st.ui.drag_hold = false;
-                let home = st.config.home_pos.unwrap_or(st.config.pos).clamp(0.0, 1.0);
-                let target_x = home_window_x(st, home);
-                st.config.pos = home;
-                st.config.save(&st.data_dir);
-                if (st.window_pos.0 - target_x).abs() > 1 {
-                    st.home_anim = Some(HomeAnim {
-                        from_x: st.window_pos.0,
-                        to_x: target_x,
-                        start: Instant::now(),
-                        dur: 0.28,
-                    });
-                }
-                st.wants_redraw = true;
+                go_home(st);
             }
             Action::Quit => {
                 st.config.save(&st.data_dir);
@@ -197,9 +188,10 @@ impl App {
                 st.wants_redraw = true;
             }
             Action::SeekZone => {
-                // 主页播放卡进度条：对齐旧版 MediaCard（x 152..332，宽 180）
+                // 主页播放卡进度条：对齐旧版 MediaCard（x 152..332，宽 180），需扣掉面板沿吸附边的平移量
                 let lx = st.cursor_local.map(|c| c.0).unwrap_or(152.0);
-                let pct = ui::seek_fraction(lx);
+                let (dx, _) = st.ui.content_offset();
+                let pct = ui::seek_fraction(lx - dx);
                 let dur = st.media_snapshot.duration;
                 if st.media_snapshot.has_session && dur > 0.05 {
                     st.media.send(media::MediaCommand::Seek(pct * dur));
@@ -284,26 +276,44 @@ impl App {
             }
         }
 
-        // 回原点：把胶囊平滑移回配置的原点位置（底部边缘）
-        if let Some(anim) = st.home_anim {
-            let p = ((now_inst.duration_since(anim.start)).as_secs_f32() / anim.dur).clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - p).powi(3);
-            let x = anim.from_x as f32 + (anim.to_x - anim.from_x) as f32 * e;
-            move_window_to(st, x.round() as i32, st.window_pos.1);
-            if p >= 1.0 {
-                st.home_anim = None;
+        // 贴边吸附：沿边位置 + 法向间隙的欠阻尼弹簧（Q 弹回弹）
+        if let Some(mut snap) = st.snap.take() {
+            snap.along.step(dt);
+            snap.gap.step(dt);
+            st.ui.edge = snap.edge;
+            st.ui.body_along = snap.along.x;
+            st.ui.body_gap = snap.gap.x;
+            st.ui.body_free = false;
+            // 吸附回弹期间仍视为拖动收尾：避免悬停逻辑抢跑，常驻模式等回弹落定后再展开
+            st.ui.drag_hold = true;
+            if snap.along.active() || snap.gap.active() {
+                st.snap = Some(snap);
+            } else {
+                st.ui.drag_hold = false;
+                let origin = window_along_origin(st.window_pos, snap.edge) as f32;
+                let len = screen_along_len(st, snap.edge).max(1.0);
+                let global = origin + snap.along.target * st.scale;
+                st.config.pos = (global as f64 / len as f64).clamp(0.0, 1.0);
+                st.config.edge = snap.edge.as_str().to_string();
+                st.config.save(&st.data_dir);
+                st.ui.body_along = snap.along.target;
+                st.ui.body_gap = 0.0;
+                if st.ui.pinned && !st.ui.expanded_target {
+                    st.ui.begin_expand(now_inst);
+                }
             }
             st.wants_redraw = true;
         }
-        // 收起态胶囊拖动：按住并移动超过 6px 后横向移动窗口，松手保存位置
-        if let Some(off) = st.window_drag_off {
-            if !st.mouse_down {
-                finish_window_drag(st);
+
+        // 拖动本体：按住并移动超过阈值后窗口跟随光标自由移动，松手后吸附到最近边缘
+        if let Some(mut drag) = st.window_drag.take() {
+            if !platform::left_button_down() {
+                st.mouse_down = false;
+                finish_window_drag(st, drag);
             } else {
-                let (gx, _) = platform::cursor_pos();
-                let max_x = (st.screen_w - st.window_size.0).max(0);
-                let nx = (gx - off).clamp(0, max_x);
-                move_window_to(st, nx, st.window_pos.1);
+                let (gx, gy) = platform::cursor_pos();
+                move_drag_window(st, &mut drag, gx, gy, now_inst);
+                st.window_drag = Some(drag);
                 st.ui.drag_hold = true;
                 st.wants_redraw = true;
             }
@@ -313,10 +323,35 @@ impl App {
                 st.ui.drag_hold = false;
             } else {
                 let (gx, gy) = platform::cursor_pos();
-                let d2 = (gx - p.gx) * (gx - p.gx) + (gy - p.gy) * (gy - p.gy);
-                if d2 >= 36 {
+                let d2 = (gx - p.gx) as f32 * (gx - p.gx) as f32
+                    + (gy - p.gy) as f32 * (gy - p.gy) as f32;
+                let thresh = (6.0 * st.scale.max(0.5)).max(4.0);
+                if d2 >= thresh * thresh {
                     st.window_press = None;
-                    st.window_drag_off = Some(gx - st.window_pos.0);
+                    st.snap = None;
+                    let was_expanded = st.ui.expanded_target;
+                    let (grab_dx, grab_dy) = if was_expanded {
+                        // 展开态开始拖动：保持常驻设置不变，先收起为胶囊；胶囊直接以光标为中心跟随
+                        st.ui.begin_collapse();
+                        (0.0, 0.0)
+                    } else {
+                        let b = st.ui.body_rect();
+                        let bcx = st.window_pos.0 as f32 + b.cx() * st.scale;
+                        let bcy = st.window_pos.1 as f32 + b.cy() * st.scale;
+                        (bcx - p.gx as f32, bcy - p.gy as f32)
+                    };
+                    st.ui.begin_body_drag();
+                    let mut drag = WindowDrag {
+                        grab_dx,
+                        grab_dy,
+                        last_gx: gx,
+                        last_gy: gy,
+                        last_t: now_inst,
+                        vx: 0.0,
+                        vy: 0.0,
+                    };
+                    move_drag_window(st, &mut drag, gx, gy, now_inst);
+                    st.window_drag = Some(drag);
                     st.ui.drag_hold = true;
                     st.wants_redraw = true;
                 }
@@ -588,7 +623,11 @@ impl App {
             Some((x, y)) => st.ui.interactive_rect().contains(x, y),
             None => false,
         };
-        let should_through = !interactive && !st.mouse_down;
+        let should_through = !interactive
+            && !st.mouse_down
+            && st.window_drag.is_none()
+            && st.window_press.is_none()
+            && st.snap.is_none();
         if should_through != st.click_through {
             platform::set_click_through(st.hwnd, should_through);
             st.click_through = should_through;
@@ -609,7 +648,8 @@ impl App {
             || st.ui.drag_hover
             || st.ui.box_open.active()
             || st.ui.msg_preview_active()
-            || st.home_anim.is_some();
+            || st.snap.is_some()
+            || st.window_drag.is_some();
         let cap_ms = if st.ui.theme == ThemeKind::Create {
             2000
         } else if urgent {
@@ -669,9 +709,9 @@ impl App {
                 .ui
                 .music_animating(now_unix, st.media_snapshot.playing)
             || st.drag_out_at.is_some()
-            || st.home_anim.is_some()
+            || st.snap.is_some()
             || st.window_press.is_some()
-            || st.window_drag_off.is_some()
+            || st.window_drag.is_some()
         {
             Duration::from_millis(16)
         } else {
@@ -720,7 +760,7 @@ impl App {
                         st.wants_redraw = true;
                     }
                     Action::VolumeSlider => {
-                        let (vr, _) = ui::controls_slider_rects();
+                        let (vr, _) = st.ui.control_slider_rects();
                         if lx - vr.x < vr.h * 0.9 {
                             st.controls.toggle_mute();
                             sync_controls(st);
@@ -731,7 +771,7 @@ impl App {
                         st.wants_redraw = true;
                     }
                     Action::BrightnessSlider => {
-                        let (_, br) = ui::controls_slider_rects();
+                        let (_, br) = st.ui.control_slider_rects();
                         if lx - br.x >= br.h * 0.9 && st.controls_state.brightness.is_some() {
                             st.slider_drag = Some(SliderDrag::Brightness);
                             apply_slider_value(st, SliderDrag::Brightness, lx);
@@ -739,6 +779,11 @@ impl App {
                     }
                     other => self.handle_action(el, other),
                 }
+            } else if st.ui.interactive_rect().contains(lx, ly) {
+                // 面板空白处按下并拖动：收起为胶囊后跟随光标移动，松手吸附到最近边缘
+                st.window_press = Some(WindowPress { gx, gy });
+                st.ui.drag_hold = true;
+                st.wants_redraw = true;
             }
         } else if let Some(act) = st.ui.hit_test(lx, ly) {
             // 收起态暂存小箱子中的条目：同样支持按住拖出 / 点击打开
@@ -762,10 +807,217 @@ impl App {
     }
 }
 
-fn home_window_x(st: &State, frac: f64) -> i32 {
-    let cx = (st.screen_w as f64 * frac.clamp(0.0, 1.0)) as i32;
+fn screen_along_len(st: &State, edge: Edge) -> f32 {
+    if edge.horizontal() {
+        st.screen_w.max(1) as f32
+    } else {
+        st.screen_h.max(1) as f32
+    }
+}
+
+fn window_along_origin(pos: (i32, i32), edge: Edge) -> i32 {
+    if edge.horizontal() { pos.0 } else { pos.1 }
+}
+
+/// 给定本体在屏幕沿边方向上的全局中心坐标，计算贴边时窗口应放的左上角。
+fn anchored_origin(
+    edge: Edge,
+    along_global_px: f32,
+    screen_w: i32,
+    screen_h: i32,
+    win_w: i32,
+    win_h: i32,
+) -> (i32, i32) {
+    let max_x = (screen_w - win_w).max(0);
+    let max_y = (screen_h - win_h).max(0);
+    let c = along_global_px.round() as i32;
+    match edge {
+        Edge::Top => ((c - win_w / 2).clamp(0, max_x), 0),
+        Edge::Bottom => ((c - win_w / 2).clamp(0, max_x), max_y),
+        Edge::Left => (0, (c - win_h / 2).clamp(0, max_y)),
+        Edge::Right => (max_x, (c - win_h / 2).clamp(0, max_y)),
+    }
+}
+
+/// 收起态胶囊在窗口画布内沿吸附边允许的中心范围（留 2px 边距，避免胶囊被窗口裁掉）。
+fn compact_along_range(st: &State, edge: Edge) -> (f32, f32) {
+    let (half, win_len) = if edge.horizontal() {
+        ((st.ui.compact_w * 0.5).max(1.0), WIN_W)
+    } else {
+        (COMPACT_H * 0.5, WIN_H)
+    };
+    let lo = half + 2.0;
+    let hi = (win_len - half - 2.0).max(lo);
+    (lo, hi)
+}
+
+fn move_drag_window(st: &mut State, drag: &mut WindowDrag, gx: i32, gy: i32, now: Instant) {
+    let scale = st.scale.max(0.25);
+    let dt = now.duration_since(drag.last_t).as_secs_f32();
+    if dt > 0.001 {
+        let ivx = (gx - drag.last_gx) as f32 / dt;
+        let ivy = (gy - drag.last_gy) as f32 / dt;
+        drag.vx = (drag.vx * 0.45 + ivx.clamp(-4500.0, 4500.0) * 0.55).clamp(-4500.0, 4500.0);
+        drag.vy = (drag.vy * 0.45 + ivy.clamp(-4500.0, 4500.0) * 0.55).clamp(-4500.0, 4500.0);
+        drag.last_gx = gx;
+        drag.last_gy = gy;
+        drag.last_t = now;
+    }
+    // 拖动时让本体完整留在屏幕内（收起后的胶囊半宽/半高做边距）
+    let br = st.ui.body_rect();
+    let half_w = ((br.w * 0.5).min(st.ui.compact_w * 0.5).max(1.0) * scale).min(st.screen_w as f32 * 0.5);
+    let half_h = ((br.h * 0.5).min(COMPACT_H * 0.5).max(1.0) * scale).min(st.screen_h as f32 * 0.5);
+    let target_cx = (gx as f32 + drag.grab_dx).clamp(half_w, (st.screen_w as f32 - half_w).max(half_w));
+    let target_cy = (gy as f32 + drag.grab_dy).clamp(half_h, (st.screen_h as f32 - half_h).max(half_h));
     let max_x = (st.screen_w - st.window_size.0).max(0);
-    (cx - st.window_size.0 / 2).clamp(0, max_x)
+    let max_y = (st.screen_h - st.window_size.1).max(0);
+    let nx = ((target_cx - st.window_size.0 as f32 * 0.5).round() as i32).clamp(0, max_x);
+    let ny = ((target_cy - st.window_size.1 as f32 * 0.5).round() as i32).clamp(0, max_y);
+    move_window_to(st, nx, ny);
+    st.ui.body_free = true;
+    st.ui.body_gap = 0.0;
+    st.ui.body_free_center = ((target_cx - nx as f32) / scale, (target_cy - ny as f32) / scale);
+}
+
+fn finish_window_drag(st: &mut State, drag: WindowDrag) {
+    st.window_drag = None;
+    st.window_press = None;
+    st.ui.drag_hold = true;
+    let scale = st.scale.max(0.25);
+    let r = st.ui.body_rect();
+    let left = st.window_pos.0 as f32 + r.x * scale;
+    let top = st.window_pos.1 as f32 + r.y * scale;
+    let right = left + r.w * scale;
+    let bottom = top + r.h * scale;
+    let g_top = (top / scale).max(0.0);
+    let g_bottom = ((st.screen_h as f32 - bottom) / scale).max(0.0);
+    let g_left = (left / scale).max(0.0);
+    let g_right = ((st.screen_w as f32 - right) / scale).max(0.0);
+    let gaps = [g_top, g_bottom, g_left, g_right];
+    let edges = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right];
+    let weights = [1.0, 1.0, 1.35, 1.35];
+    let mut best = 0usize;
+    let mut best_score = f32::MAX;
+    for i in 0..4 {
+        let s = gaps[i] * weights[i];
+        if s < best_score {
+            best_score = s;
+            best = i;
+        }
+    }
+    let edge = edges[best];
+    let along_global = if edge.horizontal() {
+        left + r.w * scale * 0.5
+    } else {
+        top + r.h * scale * 0.5
+    };
+    let origin = anchored_origin(
+        edge,
+        along_global,
+        st.screen_w,
+        st.screen_h,
+        st.window_size.0,
+        st.window_size.1,
+    );
+    move_window_to(st, origin.0, origin.1);
+    let origin_along = window_along_origin(st.window_pos, edge) as f32;
+    let raw = (along_global - origin_along) / scale;
+    let (lo, hi) = compact_along_range(st, edge);
+    let target = raw.clamp(lo, hi);
+
+    let mut along = Spring::new(raw, 240.0, 0.74);
+    along.v = match edge {
+        Edge::Top | Edge::Bottom => drag.vx / scale,
+        Edge::Left | Edge::Right => drag.vy / scale,
+    }
+    .clamp(-3000.0, 3000.0)
+        * 0.6;
+    along.to(target, 240.0, 0.74);
+
+    let gap0 = gaps[best].max(-4.0);
+    let mut gap = Spring::new(gap0, 300.0, 0.38);
+    let v_toward = match edge {
+        Edge::Top => -drag.vy,
+        Edge::Bottom => drag.vy,
+        Edge::Left => -drag.vx,
+        Edge::Right => drag.vx,
+    } / scale;
+    gap.v = (-v_toward).clamp(-3000.0, 3000.0) * 0.55;
+    gap.to(0.0, 300.0, 0.38);
+
+    st.ui.edge = edge;
+    st.ui.body_free = false;
+    st.ui.body_along = raw;
+    st.ui.body_gap = gap0;
+    st.ui.lock_hover_until_leave();
+    st.snap = Some(SnapAnim { edge, along, gap });
+    st.wants_redraw = true;
+}
+
+fn go_home(st: &mut State) {
+    if st.ui.pinned {
+        st.ui.pinned = false;
+        st.config.pinned = false;
+    }
+    st.ui.dismiss_stash_box();
+    st.ui.begin_collapse();
+    st.window_press = None;
+    st.window_drag = None;
+    st.ui.drag_hold = false;
+    let scale = st.scale.max(0.25);
+    let home_frac = st.config.home_pos.unwrap_or(st.config.pos).clamp(0.0, 1.0) as f32;
+    let home_edge = Edge::parse(st.config.home_edge.as_deref().unwrap_or("bottom"));
+    let len = screen_along_len(st, home_edge).max(1.0);
+    let home_global = home_frac * len;
+    let same_edge = st.ui.edge == home_edge
+        && !st.ui.body_free
+        && st.snap.is_none()
+        && st.window_drag.is_none();
+    // 同一吸附边：窗口立即以原点为中心摆好，胶囊从当前位置沿边弹簧滑回原点
+    // 不同吸附边：窗口直接定位到原点边，胶囊直接出现（旧版同款行为）
+    let start_global = if same_edge {
+        window_along_origin(st.window_pos, home_edge) as f32 + st.ui.body_along * scale
+    } else {
+        home_global
+    };
+    let origin = anchored_origin(
+        home_edge,
+        home_global,
+        st.screen_w,
+        st.screen_h,
+        st.window_size.0,
+        st.window_size.1,
+    );
+    move_window_to(st, origin.0, origin.1);
+    let origin_along = window_along_origin(st.window_pos, home_edge) as f32;
+    let (lo, hi) = compact_along_range(st, home_edge);
+    let raw = ((start_global - origin_along) / scale).clamp(lo, hi);
+    let target = ((home_global - origin_along) / scale).clamp(lo, hi);
+    st.ui.edge = home_edge;
+    st.ui.body_free = false;
+    st.ui.body_gap = 0.0;
+    st.ui.drag_hold = false;
+    if same_edge && (raw - target).abs() > 0.5 {
+        let mut along = Spring::new(raw, 240.0, 0.74);
+        along.to(target, 240.0, 0.74);
+        let mut gap = Spring::new(0.0, 300.0, 0.38);
+        gap.to(0.0, 300.0, 0.38);
+        st.ui.body_along = raw;
+        st.snap = Some(SnapAnim {
+            edge: home_edge,
+            along,
+            gap,
+        });
+    } else {
+        st.snap = None;
+        st.ui.body_along = target;
+        let actual_global = origin_along + target * scale;
+        st.config.pos = (actual_global as f64 / len as f64).clamp(0.0, 1.0);
+        st.config.edge = home_edge.as_str().to_string();
+        st.config.save(&st.data_dir);
+    }
+    st.ui.lock_hover_until_leave();
+    st.wants_redraw = true;
 }
 
 fn move_window_to(st: &mut State, x: i32, y: i32) {
@@ -779,26 +1031,13 @@ fn move_window_to(st: &mut State, x: i32, y: i32) {
         .set(x, y, st.window_size.0, st.window_size.1);
 }
 
-fn finish_window_drag(st: &mut State) {
-    st.window_drag_off = None;
-    st.window_press = None;
-    st.ui.drag_hold = false;
-    st.ui.lock_hover_until_leave();
-    let frac = ((st.window_pos.0 + st.window_size.0 / 2) as f64
-        / st.screen_w.max(1) as f64)
-        .clamp(0.0, 1.0);
-    st.config.pos = frac;
-    st.config.save(&st.data_dir);
-    st.wants_redraw = true;
-}
-
 fn sync_controls(st: &mut State) {
     st.controls_state = st.controls.snapshot();
     st.controls_ver = st.controls.version();
 }
 
 fn apply_slider_value(st: &mut State, kind: SliderDrag, lx: f32) {
-    let (vol_r, bri_r) = ui::controls_slider_rects();
+    let (vol_r, bri_r) = st.ui.control_slider_rects();
     match kind {
         SliderDrag::Volume => {
             let v = ((lx - vol_r.x) / vol_r.w.max(1.0)).clamp(0.0, 1.0);
@@ -1038,9 +1277,10 @@ impl ApplicationHandler for App {
         };
         let win_w = (WIN_W * scale).round() as i32;
         let win_h = (WIN_H * scale).round() as i32;
-        let cx = (sw as f64 * config.pos.clamp(0.0, 1.0)) as i32;
-        let wx = cx - win_w / 2;
-        let wy = sh - win_h;
+        let edge = Edge::parse(&config.edge);
+        let along_len = if edge.horizontal() { sw as f32 } else { sh as f32 };
+        let along_global = config.pos.clamp(0.0, 1.0) as f32 * along_len;
+        let (wx, wy) = anchored_origin(edge, along_global, sw, sh, win_w, win_h);
 
         let attrs = Window::default_attributes()
             .with_title("Wisland")
@@ -1106,7 +1346,21 @@ impl ApplicationHandler for App {
         // 初始隐藏外部置顶干扰 & 应用点击穿透
         platform::keep_topmost(hwnd);
 
-        let ui = Ui::new(config.pinned, config.refraction, config.theme);
+        let mut ui = Ui::new(config.pinned, config.refraction, config.theme);
+        ui.edge = edge;
+        {
+            let origin_along = window_along_origin((wx, wy), edge) as f32;
+            let raw = (along_global - origin_along) / scale.max(0.25);
+            let half = if edge.horizontal() {
+                (ui.compact_w * 0.5).max(1.0)
+            } else {
+                COMPACT_H * 0.5
+            };
+            let win_len = if edge.horizontal() { WIN_W } else { WIN_H };
+            let lo = half + 2.0;
+            let hi = (win_len - half - 2.0).max(lo);
+            ui.body_along = raw.clamp(lo, hi);
+        }
         let (hh, mm, _, _, _) = ui::local_time_parts();
         let media = media::MediaHandle::start();
         let lyrics_service = lyrics::LyricsService::start(media.shared.clone(), true);
@@ -1158,9 +1412,10 @@ impl ApplicationHandler for App {
             window_pos: (wx, wy),
             window_size: (win_w, win_h),
             screen_w: sw,
+            screen_h: sh,
             window_press: None,
-            window_drag_off: None,
-            home_anim: None,
+            window_drag: None,
+            snap: None,
             clock_key: format!("{:02}:{:02}", hh, mm),
             dl_sig: String::new(),
             stash_sig: String::new(),
@@ -1246,8 +1501,8 @@ impl ApplicationHandler for App {
             } => {
                 st.mouse_down = false;
                 st.slider_drag = None;
-                if st.window_drag_off.is_some() {
-                    finish_window_drag(st);
+                if let Some(drag) = st.window_drag.take() {
+                    finish_window_drag(st, drag);
                 } else if st.window_press.take().is_some() {
                     st.ui.drag_hold = false;
                     if st.ui.msg_preview_active() {
