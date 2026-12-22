@@ -302,7 +302,7 @@ fn rain_strip(
     // 整格摆动（±2 格），避免亚像素柔边；缩短周期让雨条明显左右晃
     let sway = round(1.7 * sin(wt * 5.0 + phase));
     let center = round(cx01 * total_cols + sway);
-    let cw = max(2.0, round(hw));
+    let cw = clamp(round(hw), 1.0, 2.0);
     let left = center - floor(cw * 0.5);
     if (gc < left || gc >= left + cw) {
         return bg;
@@ -322,7 +322,7 @@ fn rain_strip(
     let k = clamp(band / 5.0, 0.0, 1.0);
     var strip = mix(cream, copper, k);
     // 左侧一列提亮一档，做出像素条的受光边
-    if (gc == left) {
+    if (gc == left && cw > 1.0) {
         strip = mix(strip, cream, 0.22);
     }
     let aa = mix(0.38, 0.84, k) * fxk;
@@ -709,11 +709,15 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             let h = 2.0 * u.half.y;
             let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
             let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
-            col = rain_strip(col, px, py, w, h, 0.095, 3.0, 0.02, 0.74, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.285, 4.0, 0.10, 0.84, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.475, 2.7, 0.03, 0.66, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.665, 3.6, 0.13, 0.80, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.865, 3.1, 0.05, 0.86, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.055, 1.6, 0.02, 0.72, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.145, 1.9, 0.11, 0.82, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.225, 1.2, 0.04, 0.64, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.320, 1.8, 0.14, 0.78, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.410, 1.3, 0.06, 0.86, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.505, 1.9, 0.10, 0.70, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.595, 1.4, 0.03, 0.80, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.690, 1.8, 0.12, 0.66, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.785, 1.6, 0.05, 0.84, wt, sc, fxk, strip_cream, strip_red);
         }
         // 2) 雪天：像素积雪带 + 阶梯像素冰挂 + 像素雪花结霜
         if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
