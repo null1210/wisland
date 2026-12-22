@@ -1513,36 +1513,58 @@ impl Ui {
                 }
             }
         } else {
-            // 暂存小箱子 / 消息预览打开期间不触发悬停展开，避免打断查看与拖出操作
-            let box_blocking = self.stash_box_show
-                || self.stash_box_active
-                || self.box_open.x > 0.02
-                || self.msg.is_some();
-            let zone = if box_blocking {
-                Rect::new(-1.0e6, -1.0e6, 1.0, 1.0)
-            } else {
-                self.body_rect().inflate(8.0)
-            };
-            let raw_inside = cursor_local.map(|(x, y)| zone.contains(x, y)).unwrap_or(false);
-            if self.hover_lock && !raw_inside {
-                self.hover_lock = false;
-            }
-            let inside = raw_inside && !self.drag_hold && !self.hover_lock;
-            if inside {
-                self.poke.to(0.26, 430.0, 0.77);
+            // 收起态音乐胶囊：悬停在播放/暂停键上时不触发展开（与旧版一致），保证能直接点按
+            let box_vis = self.box_open.x > 0.04;
+            let stash_box_mode = !self.drag_hover
+                && (self.stash_box_show || self.stash_box_active)
+                && box_vis;
+            let drag_box_mode =
+                self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
+            let compact_music_mode = !drag_box_mode
+                && !stash_box_mode
+                && self.msg.is_none()
+                && !active_downloads
+                && self.compact_view == CompactView::Music;
+            let on_play_btn = compact_music_mode
+                && cursor_local
+                    .map(|(x, y)| Self::compact_play_zone(self.body_rect()).contains(x, y))
+                    .unwrap_or(false);
+            if on_play_btn {
+                self.hover_since = None;
                 self.leave_since = None;
-                match self.hover_since {
-                    None => self.hover_since = Some(now),
-                    Some(t) => {
-                        // 短暂停留再展开：既防误触，也给收起态滚轮切换视图留出操作窗口
-                        if now.duration_since(t).as_secs_f32() >= 0.22 {
-                            self.begin_expand(now);
+                self.poke.to(0.0, 430.0, 0.95);
+            } else {
+                // 暂存小箱子 / 消息预览打开期间不触发悬停展开，避免打断查看与拖出操作
+                let box_blocking = self.stash_box_show
+                    || self.stash_box_active
+                    || self.box_open.x > 0.02
+                    || self.msg.is_some();
+                let zone = if box_blocking {
+                    Rect::new(-1.0e6, -1.0e6, 1.0, 1.0)
+                } else {
+                    self.body_rect().inflate(8.0)
+                };
+                let raw_inside = cursor_local.map(|(x, y)| zone.contains(x, y)).unwrap_or(false);
+                if self.hover_lock && !raw_inside {
+                    self.hover_lock = false;
+                }
+                let inside = raw_inside && !self.drag_hold && !self.hover_lock;
+                if inside {
+                    self.poke.to(0.26, 430.0, 0.77);
+                    self.leave_since = None;
+                    match self.hover_since {
+                        None => self.hover_since = Some(now),
+                        Some(t) => {
+                            // 短暂停留再展开：既防误触，也给收起态滚轮切换视图留出操作窗口
+                            if now.duration_since(t).as_secs_f32() >= 0.22 {
+                                self.begin_expand(now);
+                            }
                         }
                     }
+                } else {
+                    self.hover_since = None;
+                    self.poke.to(0.0, 430.0, 0.95);
                 }
-            } else {
-                self.hover_since = None;
-                self.poke.to(0.0, 430.0, 0.95);
             }
         }
 
@@ -2443,6 +2465,11 @@ impl Ui {
 
     // ─────────────── 收起态音乐视图 ───────────────
 
+    /// 收起态音乐胶囊右侧播放/暂停键的可点按区（比图标略宽，和旧版热区一致）
+    fn compact_play_zone(body: Rect) -> Rect {
+        Rect::new(body.x + body.w - 42.0, body.y, 40.0, body.h)
+    }
+
     fn paint_compact_music(
         &self,
         p: &mut Painter,
@@ -2476,7 +2503,7 @@ impl Ui {
         } else {
             draw_triangle(p, pr.cx() - 4.5, cy, 10.0, 13.0, 1, [246, 250, 255, 245]);
         }
-        p.hit(pr, Action::MediaPlayPause);
+        p.hit(Self::compact_play_zone(*body), Action::MediaPlayPause);
 
         // 音频律动条（4 根）
         let bars_w = 26.0f32;
@@ -4515,5 +4542,74 @@ mod tests {
         assert!(w >= MUSIC_MIN_W && w <= MUSIC_MAX_W);
         let tw = w - MUSIC_TEXT_CHROME;
         assert!(inflated(line, font) <= tw);
+    }
+
+    #[test]
+    fn compact_music_pause_stays_clickable_without_hover_expand() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        ui.set_compact_view(CompactView::Music);
+        let media = MediaSnapshot {
+            has_session: true,
+            title: "测试歌曲".into(),
+            artist: "测试歌手".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        ui.tick(0.016, t0, None, &[], 0, &media, None, 0.0, &controls);
+        let zone = Ui::compact_play_zone(ui.body_rect());
+        let on_btn = (zone.x + zone.w * 0.5, zone.y + zone.h * 0.5);
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(10),
+            Some(on_btn),
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(500),
+            Some(on_btn),
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        assert!(!ui.expanded_target, "悬停在暂停键上不应触发面板展开");
+
+        let b = ui.body_rect();
+        let on_lyrics = (b.x + b.w * 0.35, b.cy());
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(510),
+            Some(on_lyrics),
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(800),
+            Some(on_lyrics),
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        assert!(ui.expanded_target, "移回歌词区域停留后应正常展开");
     }
 }
