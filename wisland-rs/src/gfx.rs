@@ -225,7 +225,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, cream, inner_line);
         // 主描边：右侧灵动岛取存根的紫铜红；存根保持原来的黑色外框。
         let primary = select(copper, dark, in_stub);
-        let edge_w = select(2.0, 1.15, in_stub);
+        let edge_w = select(2.6, 1.15, in_stub);
         let edge = clamp(edge_w - d, 0.0, 1.0);
         col = mix(col, primary, edge);
         // 右侧灵动岛最外沿保留一圈细黑边，与存根的黑色外轮廓对齐高度。
