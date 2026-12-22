@@ -209,6 +209,7 @@ pub enum Action {
     ToggleBt,
     ToggleSysProxy,
     ToggleTun,
+    ToggleAutostart,
     ClashMode(u8),
     ClashOpenApp,
     ClashNodeMenu,
@@ -386,20 +387,22 @@ fn controls_node_rect(controls: &ControlsState) -> Rect {
     )
 }
 
-/// 右侧磁贴 2×2 网格：顺序与旧版 `(WLAN, 蓝牙, 系统代理, TUN 模式)` 一致。
-fn controls_tile_rects() -> (Rect, Rect, Rect, Rect) {
+/// 右侧磁贴网格：前两行顺序与旧版 `(WLAN, 蓝牙, 系统代理, TUN 模式)` 一致，第三行为整行「开机自启动」开关。
+fn controls_tile_rects() -> (Rect, Rect, Rect, Rect, Rect) {
     let c = controls_content_rect();
     let grid_x = c.x + c.w - CTRL_TILE_W;
     let tw = (CTRL_TILE_W - CTRL_TILE_GAP) * 0.5;
-    let total_h = CTRL_TILE_H * 2.0 + CTRL_TILE_GAP;
+    let total_h = CTRL_TILE_H * 3.0 + CTRL_TILE_GAP * 2.0;
     let y0 = c.y + (c.h - total_h) * 0.5;
     let x1 = grid_x + tw + CTRL_TILE_GAP;
     let y1 = y0 + CTRL_TILE_H + CTRL_TILE_GAP;
+    let y2 = y1 + CTRL_TILE_H + CTRL_TILE_GAP;
     (
         Rect::new(grid_x, y0, tw, CTRL_TILE_H),
         Rect::new(x1, y0, tw, CTRL_TILE_H),
         Rect::new(grid_x, y1, tw, CTRL_TILE_H),
         Rect::new(x1, y1, tw, CTRL_TILE_H),
+        Rect::new(grid_x, y2, CTRL_TILE_W, CTRL_TILE_H),
     )
 }
 
@@ -886,6 +889,7 @@ pub struct Ui {
     ctrl_bt: Spring,
     ctrl_proxy: Spring,
     ctrl_tun: Spring,
+    ctrl_startup: Spring,
     ctrl_mode: Spring,
     /// 节点选择浮层开关与滚动位置
     pub node_menu_open: bool,
@@ -930,6 +934,8 @@ pub struct Ui {
 
     // 展开状态机
     pub pinned: bool,
+    /// 当前用户是否已开启开机自启动（由 main 从注册表 Run 键读取）
+    pub autostart: bool,
     /// 液态玻璃折射固定开启（设置页不再提供开关）
     pub refraction: bool,
     pub theme: ThemeKind,
@@ -1013,6 +1019,7 @@ impl Ui {
             ctrl_bt: Spring::new(0.0, 380.0, 0.85),
             ctrl_proxy: Spring::new(0.0, 380.0, 0.85),
             ctrl_tun: Spring::new(0.0, 380.0, 0.85),
+            ctrl_startup: Spring::new(0.0, 380.0, 0.85),
             ctrl_mode: Spring::new(0.0, 520.0, 0.72),
             node_menu_open: false,
             node_menu_scroll: 0,
@@ -1043,6 +1050,7 @@ impl Ui {
             home_lyr_scroll: Spring::new(0.0, 230.0, 0.86),
             home_lyr_rows: Vec::new(),
             pinned,
+            autostart: false,
             refraction: true,
             theme,
             update_status: String::new(),
@@ -1958,6 +1966,7 @@ impl Ui {
         self.ctrl_bt.to(if controls.bt_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_proxy.to(if controls.sysproxy_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_tun.to(if controls.clash_tun { 1.0 } else { 0.0 }, 380.0, 0.85);
+        self.ctrl_startup.to(if self.autostart { 1.0 } else { 0.0 }, 380.0, 0.85);
         let mode_idx = match controls.clash_mode.as_str() {
             "global" => 1.0,
             "direct" => 2.0,
@@ -1994,6 +2003,7 @@ impl Ui {
         self.ctrl_bt.step(dt);
         self.ctrl_proxy.step(dt);
         self.ctrl_tun.step(dt);
+        self.ctrl_startup.step(dt);
         self.ctrl_mode.step(dt);
         self.home_lyr_scroll.step(dt);
         self.split_clock.step(dt);
@@ -2030,6 +2040,7 @@ impl Ui {
             || self.ctrl_bt.active()
             || self.ctrl_proxy.active()
             || self.ctrl_tun.active()
+            || self.ctrl_startup.active()
             || self.ctrl_mode.active()
             || self.home_lyr_scroll.active()
             || self.split_clock.active()
@@ -4826,8 +4837,8 @@ fn paint_home(
         );
         p.hit(bri_r, Action::BrightnessSlider);
 
-        // 右侧：2×2 磁贴（旧版顺序：WLAN / 蓝牙 / 系统代理 / TUN 模式）
-        let (wifi_r, bt_r, proxy_r, tun_r) = controls_tile_rects();
+        // 右侧：2×2 磁贴（旧版顺序：WLAN / 蓝牙 / 系统代理 / TUN 模式）+ 第三行开机自启动
+        let (wifi_r, bt_r, proxy_r, tun_r, startup_r) = controls_tile_rects();
         let wifi_sub = if controls.wifi_available {
             if controls.wifi_on {
                 if !controls.wifi_ssid.is_empty() {
@@ -4915,6 +4926,18 @@ fn paint_home(
                 Action::ToggleTun,
             );
         }
+
+        // 开机自启动：整行磁贴，开启后写入当前用户 Run 键，关闭时移除
+        draw_control_tile(
+            p,
+            startup_r,
+            "\u{E7E8}",
+            "开机自启动",
+            if self.autostart { "已开启" } else { "已关闭" },
+            self.ctrl_startup.x,
+            true,
+            Action::ToggleAutostart,
+        );
 
         // 左侧下方：Clash 状态卡（客户端 / 实时速率 / 模式分段 / 当前加速地区节点与延迟）
         if controls.clash_running {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod autostart;
 mod controls;
 mod drag;
 mod gfx;
@@ -148,8 +149,16 @@ impl App {
                 st.ui.set_page(page);
                 if page == ui::Page::Controls {
                     st.controls.refresh();
+                    st.ui.autostart = autostart::is_enabled();
                 }
                 st.wants_redraw = true;
+            }
+            Action::ToggleAutostart => {
+                let target = !st.ui.autostart;
+                if autostart::set_enabled(target) {
+                    st.ui.autostart = target;
+                    st.wants_redraw = true;
+                }
             }
             Action::TogglePin => {
                 st.ui.pinned = !st.ui.pinned;
@@ -1586,6 +1595,7 @@ impl ApplicationHandler for App {
         platform::keep_topmost(hwnd);
 
         let mut ui = Ui::new(config.pinned, config.refraction, config.theme);
+        ui.autostart = autostart::is_enabled();
         ui.edge = edge;
         {
             let origin_along = window_along_origin((wx, wy), edge) as f32;
