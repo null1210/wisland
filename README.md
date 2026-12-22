@@ -1,5 +1,7 @@
 # Wisland · Windows 液态灵动岛
 
+> **安装 Rust 原生版 / 给 AI Agent 的一键安装说明**：如果要把 **Rust 原生版（`wisland-rs/`）** 安装到指定目录并创建桌面快捷方式，请直接按 [INSTALL.md](INSTALL.md) 执行：在仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Destination "D:\目标目录"`。脚本优先下载最新 Release 预编译包，无需 Rust / Python 环境；下方根目录内容为旧 Python 完整版说明，**不要对 Rust 版运行 `setup.bat`**。
+
 贴在屏幕边缘的液态毛玻璃胶囊，悬停弹性展开。Windows 10 / 11，Python + PySide6。
 
 > **二改声明**：本项目是基于 [AsamiAkito/wisland](https://github.com/AsamiAkito/wisland)（MIT License）修改的版本，原项目作者为 [AsamiAkito](https://github.com/AsamiAkito) 及 wisland contributors。当前仓库为 [null1210/wisland](https://github.com/null1210/wisland)，二改内容与完整声明见 [NOTICE.md](NOTICE.md) 和文末「来源与致谢」。
