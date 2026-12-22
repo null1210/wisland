@@ -198,10 +198,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     if (u.extra.y > 0.5) {
         let line_a = clamp(1.25 - abs(sd), 0.0, 1.0) * (245.0 / 255.0);
         let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
-        if (sd >= 1.0) {
-            return vec4<f32>(dark * line_a, line_a);
-        }
-        let d = max(-sd, 0.0);
+        let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0; // 奶油 / 奶茶色描边
         // 车票存根区域：与控制页亮度条填充同色（CR_COPPER_LIGHT #875a4d）
         var in_stub = false;
         if (u.seam.z > 0.3) {
@@ -211,6 +208,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                 in_stub = select(p.y > u.seam.y, p.y < u.seam.y, u.seam.y < 0.0);
             }
         }
+        // 存根保留深色外框 + 奶油内线；右侧主岛的外框与描边改成和存根一样的奶油色。
+        let frame = select(cream, dark, in_stub);
+        if (sd >= 1.0) {
+            return vec4<f32>(frame * line_a, line_a);
+        }
+        let d = max(-sd, 0.0);
         var col = select(
             vec3<f32>(228.0, 204.0, 169.0) / 255.0, // 羊皮纸 #e4cca9
             vec3<f32>(135.0, 90.0, 77.0) / 255.0,   // 紫铜红 #875a4d
@@ -218,12 +221,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         );
         // 内侧 1px 奶油细线（距边 3.5px），构成极细双线框
         let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
-        col = mix(col, vec3<f32>(251.0, 243.0, 223.0) / 255.0, inner_line);
-        // 1px 深色外框压在边界内侧
+        col = mix(col, cream, inner_line);
+        // 1px 外框压在边界内侧
         let edge = clamp(1.15 - d, 0.0, 1.0);
-        col = mix(col, dark, edge);
+        col = mix(col, frame, edge);
         let body = vec4<f32>(col, 1.0);
-        let outside = vec4<f32>(dark * line_a, line_a);
+        let outside = vec4<f32>(frame * line_a, line_a);
         return mix(outside, body, mask);
     }
 
