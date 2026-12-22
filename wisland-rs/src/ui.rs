@@ -2908,14 +2908,6 @@ impl Ui {
                     max_w,
                     1,
                 );
-                if self.unread_wechat > 0 {
-                    // 微信未读：主岛左侧小绿点（避开右侧天气图标）
-                    p.rect(
-                        Rect::new(base_row.x + 7.0, base_cy - 8.0, 6.0, 6.0),
-                        WECHAT,
-                        3.0,
-                    );
-                }
                 if self.stash_count > 0 {
                     // 暂存架有内容：主岛左侧小状态点
                     p.rect(
@@ -3407,21 +3399,9 @@ impl Ui {
             body.w - 6.0,
             1,
         );
-        // 底部状态小点：微信未读（绿）/ 暂存有内容（强调色）
-        let mut dots: Vec<[u8; 4]> = Vec::new();
-        if self.unread_wechat > 0 {
-            dots.push(WECHAT);
-        }
+        // 底部状态小点：暂存有内容（强调色）
         if self.stash_count > 0 {
-            dots.push(ACCENT_SOFT);
-        }
-        if !dots.is_empty() {
-            let total_w = dots.len() as f32 * 6.0 + (dots.len().saturating_sub(1)) as f32 * 5.0;
-            let mut dx = cx - total_w * 0.5;
-            for c in dots {
-                p.rect(Rect::new(dx, body.y + body.h - 15.0, 6.0, 6.0), c, 3.0);
-                dx += 11.0;
-            }
+            p.rect(Rect::new(cx - 3.0, body.y + body.h - 15.0, 6.0, 6.0), ACCENT_SOFT, 3.0);
         }
     }
 
