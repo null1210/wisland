@@ -109,13 +109,12 @@ pub fn media_key(song_id: &str, title: &str, artist: &str, album: &str, duration
     if !song_id.is_empty() {
         format!("id:{song_id}")
     } else {
-        format!(
-            "q:{:?}|{:?}|{:?}|{}",
-            title,
-            artist,
-            album,
+        let dur_tag = if valid_duration(duration) {
             duration.round() as i64
-        )
+        } else {
+            0
+        };
+        format!("q:{:?}|{:?}|{:?}|{}", title, artist, album, dur_tag)
     }
 }
 
@@ -213,14 +212,43 @@ fn worker(media: Arc<Mutex<MediaShared>>, shared: Arc<Mutex<LyricsShared>>) {
 }
 
 fn fetch(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option<Lyrics>, ()> {
-    let ne = match netease(agent, m) {
-        Ok(v) => v,
-        Err(()) => None,
-    };
-    if ne.is_some() {
-        return Ok(ne);
+    let kugou_app = is_kugou(m);
+    let mut any_err = false;
+    // 酷狗播放优先用酷狗自己的歌词库：歌名/歌手和曲库完全同源，命中率最高。
+    if kugou_app {
+        match kugou(agent, m) {
+            Ok(Some(l)) => return Ok(Some(l)),
+            Err(()) => any_err = true,
+            _ => {}
+        }
     }
-    lrclib(agent, m)
+    match netease(agent, m) {
+        Ok(Some(l)) => return Ok(Some(l)),
+        Err(()) => any_err = true,
+        _ => {}
+    }
+    match lrclib(agent, m) {
+        Ok(Some(l)) => return Ok(Some(l)),
+        Err(()) => any_err = true,
+        _ => {}
+    }
+    if !kugou_app {
+        match kugou(agent, m) {
+            Ok(Some(l)) => return Ok(Some(l)),
+            Err(()) => any_err = true,
+            _ => {}
+        }
+    }
+    if any_err {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_kugou(m: &crate::media::MediaSnapshot) -> bool {
+    let s = format!("{} {}", m.app_id, m.app_name).to_lowercase();
+    s.contains("kugou") || s.contains("酷狗")
 }
 
 fn get_json(agent: &ureq::Agent, url: &str, params: &[(&str, String)], referer: &str) -> Result<Value, ()> {
@@ -273,38 +301,51 @@ fn netease(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Optio
 }
 
 fn netease_search(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<String, ()> {
-    let dur = m.duration;
-    if !(30.0..=900.0).contains(&dur) {
-        return Ok(String::new());
-    }
     let cleaned = strip_brackets(&m.title);
     let title = if cleaned.is_empty() { m.title.clone() } else { cleaned };
     let q = format!("{} {}", title, m.artist).trim().to_string();
     let j = get_json(
         agent,
         &format!("{API}/search/get/web"),
-        &[("s", q), ("type", "1".into()), ("limit", "8".into())],
+        &[("s", q), ("type", "1".into()), ("limit", "20".into())],
         "https://music.163.com/",
     )?;
     let songs = j
         .get("result")
         .and_then(|r| r.get("songs"))
         .and_then(|s| s.as_array());
-    let mut best: Option<(f64, String)> = None;
+    // 分数：(标题不是去掉括注后的精确匹配, 时长差, id)
+    let mut best: Option<(bool, f64, String)> = None;
     let want_title = normalize_name(&title);
     let want_full = normalize_name(&m.title);
+    let want_artist = m.artist.trim();
     if let Some(list) = songs {
         for song in list {
             let name = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let n = normalize_name(name);
-            if n != want_title && n != want_full {
+            if !title_matches(&m.title, &title, name) {
                 continue;
+            }
+            let exact_title = n == want_title || n == want_full;
+            if !want_artist.is_empty() {
+                let names = song
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_default();
+                if names.is_empty() || !artist_matches(want_artist, &names) {
+                    continue;
+                }
             }
             let sdur = song.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-            let delta = (sdur - dur).abs();
-            if delta > 8.0 {
+            let Some(delta) = duration_penalty(m.duration, sdur) else {
                 continue;
-            }
+            };
             let id = song
                 .get("id")
                 .map(|v| {
@@ -318,19 +359,26 @@ fn netease_search(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Resul
             if id.is_empty() {
                 continue;
             }
-            if best.as_ref().map(|b| delta < b.0).unwrap_or(true) {
-                best = Some((delta, id));
+            let title_penalty = !exact_title;
+            let better = match &best {
+                Some((bp, bd, _)) => {
+                    (!title_penalty, delta) < (*bp, *bd)
+                }
+                None => true,
+            };
+            if better {
+                best = Some((title_penalty, delta, id));
             }
         }
     }
-    Ok(best.map(|b| b.1).unwrap_or_default())
+    Ok(best.map(|b| b.2).unwrap_or_default())
 }
 
 fn lrclib(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option<Lyrics>, ()> {
-    let dur = m.duration;
-    if m.artist.trim().is_empty() || !(30.0..=900.0).contains(&dur) {
+    if m.artist.trim().is_empty() || m.title.trim().is_empty() {
         return Ok(None);
     }
+    let dur = m.duration;
     let req = agent
         .get("https://lrclib.net/api/search")
         .set("User-Agent", "Wisland (https://github.com/AsamiAkito/wisland)")
@@ -343,21 +391,19 @@ fn lrclib(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option
     }
     let list = resp.into_json::<Value>().map_err(|_| ())?;
     let records = list.as_array().ok_or(())?;
-    let want_title = normalize_name(&m.title);
-    let want_artist = normalize_name(&m.artist);
+    let cleaned = strip_brackets(&m.title);
     let want_album = normalize_name(&m.album);
     let mut matches: Vec<(bool, f64, &Value)> = Vec::new();
     for record in records {
         let track = record.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
         let artist = record.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
-        if normalize_name(track) != want_title || normalize_name(artist) != want_artist {
+        if !title_matches(&m.title, &cleaned, track) || !artist_matches(&m.artist, artist) {
             continue;
         }
         let rdur = record.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let delta = (rdur - dur).abs();
-        if delta > 8.0 {
+        let Some(delta) = duration_penalty(dur, rdur) else {
             continue;
-        }
+        };
         let album = record.get("albumName").and_then(|v| v.as_str()).unwrap_or("");
         let same_album = !want_album.is_empty() && normalize_name(album) == want_album;
         matches.push((!same_album, delta, record));
@@ -374,6 +420,324 @@ fn lrclib(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option
         }
     }
     Ok(None)
+}
+
+struct KugouSong {
+    hash: String,
+    album_audio_id: String,
+    duration_ms: i64,
+}
+
+/// 直接走酷狗自己的歌词接口：搜歌拿 hash → 找歌词候选 → 下载 LRC。
+fn kugou(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option<Lyrics>, ()> {
+    if m.title.trim().is_empty() {
+        return Ok(None);
+    }
+    let cleaned = strip_brackets(&m.title);
+    let title = if cleaned.is_empty() { m.title.clone() } else { cleaned };
+    let keyword = format!("{} {}", title, m.artist).trim().to_string();
+    let j = get_json(
+        agent,
+        "http://mobilecdn.kugou.com/api/v3/search/song",
+        &[
+            ("format", "json".into()),
+            ("keyword", keyword.clone()),
+            ("page", "1".into()),
+            ("pagesize", "10".into()),
+        ],
+        "https://www.kugou.com/",
+    )?;
+    let list = j
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(|v| v.as_array());
+    let mut best: Option<(bool, f64, KugouSong)> = None;
+    if let Some(list) = list {
+        for item in list {
+            let songname = item
+                .get("songname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let singername = item
+                .get("singername")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !title_matches(&m.title, &title, &songname) {
+                continue;
+            }
+            if !m.artist.trim().is_empty() && !artist_matches(&m.artist, &singername) {
+                continue;
+            }
+            let hash = item
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if hash.is_empty() {
+                continue;
+            }
+            let sec = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let Some(delta) = duration_penalty(m.duration, sec) else {
+                continue;
+            };
+            let exact = normalize_name(&songname) == normalize_name(&m.title)
+                || normalize_name(&songname) == normalize_name(&title);
+            let penalty = !exact;
+            let better = match &best {
+                Some((bp, bd, _)) => (!penalty, delta) < (*bp, *bd),
+                None => true,
+            };
+            if better {
+                let album_audio_id = value_to_string(item.get("album_audio_id"));
+                best = Some((
+                    penalty,
+                    delta,
+                    KugouSong {
+                        hash,
+                        album_audio_id,
+                        duration_ms: (sec * 1000.0).round() as i64,
+                    },
+                ));
+            }
+        }
+    }
+    let Some((_, _, song)) = best else {
+        return Ok(None);
+    };
+
+    let j = get_json(
+        agent,
+        "https://krcs.kugou.com/search",
+        &[
+            ("ver", "1".into()),
+            ("man", "yes".into()),
+            ("client", "mobi".into()),
+            ("keyword", keyword),
+            ("duration", song.duration_ms.max(0).to_string()),
+            ("hash", song.hash.clone()),
+            ("album_audio_id", song.album_audio_id.clone()),
+        ],
+        "https://www.kugou.com/",
+    )?;
+    let candidates = j.get("candidates").and_then(|v| v.as_array());
+    let mut best_c: Option<(f64, String, String)> = None;
+    if let Some(cands) = candidates {
+        for c in cands {
+            let id = value_to_string(c.get("id"));
+            let key = value_to_string(c.get("accesskey"));
+            if id.is_empty() || key.is_empty() {
+                continue;
+            }
+            let cdur = c.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if valid_duration(m.duration) && !valid_duration(cdur / 1000.0) {
+                continue;
+            }
+            let target = if valid_duration(m.duration) {
+                m.duration * 1000.0
+            } else {
+                song.duration_ms as f64
+            };
+            let delta = if cdur > 0.0 {
+                (cdur - target).abs()
+            } else {
+                0.0
+            };
+            let better = match &best_c {
+                Some((bd, _, _)) => delta < *bd,
+                None => true,
+            };
+            if better {
+                best_c = Some((delta, id, key));
+            }
+        }
+    }
+    let Some((_, id, key)) = best_c else {
+        return Ok(None);
+    };
+
+    let dl = get_json(
+        agent,
+        "https://lyrics.kugou.com/download",
+        &[
+            ("ver", "1".into()),
+            ("client", "pc".into()),
+            ("fmt", "lrc".into()),
+            ("charset", "utf8".into()),
+            ("id", id),
+            ("accesskey", key),
+        ],
+        "https://www.kugou.com/",
+    )?;
+    let content = dl
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if content.is_empty() {
+        return Ok(None);
+    }
+    let Some(bytes) = decode_base64(content) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines = parse_lrc(text.trim_start_matches('\u{feff}'));
+    Ok(Lyrics::new(lines, Vec::new()))
+}
+
+fn value_to_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1)
+                .min(cur[j] + 1)
+                .min(prev[j] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn title_close_norm(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let maxlen = ac.len().max(bc.len());
+    if maxlen < 5 {
+        return false;
+    }
+    let limit = maxlen / 6;
+    if limit == 0 {
+        return false;
+    }
+    levenshtein(&ac, &bc) <= limit
+}
+
+/// 允许播放器歌名与曲库有一两个字的版本差异（如“在下着暴雨”对“在下暴雨”）。
+fn title_matches(raw: &str, cleaned: &str, cand: &str) -> bool {
+    let n = normalize_name(cand);
+    if n.is_empty() {
+        return false;
+    }
+    let r = normalize_name(raw);
+    let c = normalize_name(cleaned);
+    if n == r || (!c.is_empty() && n == c) {
+        return true;
+    }
+    title_close_norm(&r, &n) || (!c.is_empty() && title_close_norm(&c, &n))
+}
+
+/// 播放器（如酷狗 SMTC）经常拿不到时长；未知时长时不按时长筛歌，只按歌名和歌手匹配。
+fn valid_duration(d: f64) -> bool {
+    (30.0..=900.0).contains(&d)
+}
+
+/// 时长可信时要求相差不超过 8 秒；任一未知时返回 0（仅表示不扣分）。
+fn duration_penalty(want: f64, cand: f64) -> Option<f64> {
+    if !valid_duration(want) {
+        return Some(0.0);
+    }
+    if !valid_duration(cand) {
+        return None;
+    }
+    let delta = (cand - want).abs();
+    if delta <= 8.0 {
+        Some(delta)
+    } else {
+        None
+    }
+}
+
+/// 支持多歌手写法：“A/B”“A、B”“A feat. B”只要有一方重合就算匹配。
+fn artist_tokens(s: &str) -> Vec<String> {
+    let lower = s.to_lowercase();
+    let mut cleaned = lower
+        .replace("featuring", "\u{1F}")
+        .replace("feat.", "\u{1F}")
+        .replace("ft.", "\u{1F}")
+        .replace(" feat ", "\u{1F}")
+        .replace(" ft ", "\u{1F}");
+    for sep in [',', '，', '、', '/', '／', '&', '＆', ';', '；', '|'] {
+        cleaned = cleaned.replace(sep, "\u{1F}");
+    }
+    cleaned
+        .split('\u{1F}')
+        .map(|p| normalize_name(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn artist_matches(want: &str, cand: &str) -> bool {
+    let w = normalize_name(want);
+    let c = normalize_name(cand);
+    if w.is_empty() || c.is_empty() {
+        return false;
+    }
+    if w == c {
+        return true;
+    }
+    let wt = artist_tokens(want);
+    let ct = artist_tokens(cand);
+    wt.iter().any(|a| ct.iter().any(|b| a == b))
+        || wt
+            .iter()
+            .any(|a| ct.iter().any(|b| artist_token_close(a, b)))
+}
+
+/// 容忍歌手名一两个字符的写法差异（如 SMTC 的 Hermes 与酷狗曲库的 Herme4）。
+fn artist_token_close(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let maxlen = ac.len().max(bc.len());
+    if maxlen < 4 {
+        return false;
+    }
+    let limit = if maxlen >= 9 { 2 } else { 1 };
+    levenshtein(&ac, &bc) <= limit
 }
 
 /// 去掉标题中的括号附加信息，例如 "晴天 (Live)" -> "晴天"
@@ -418,31 +782,31 @@ fn normalize_name(s: &str) -> String {
 }
 
 fn is_credit_line(s: &str) -> bool {
-    let t = s.trim_start();
+    let t = s.trim();
     if t.is_empty() {
         return false;
     }
-    let mut count = 0usize;
-    let mut chars = t.chars();
-    while let Some(c) = chars.next() {
-        if c == ':' || c == '：' {
-            return count >= 1 && count <= 12;
-        }
-        if c.is_whitespace() {
-            // 允许名字与冒号间有少量空白
-            let rest: String = chars.clone().collect();
-            let rest_t = rest.trim_start();
-            return count >= 1
-                && count <= 12
-                && rest_t.starts_with(':')
-                || rest_t.starts_with('：') && count >= 1 && count <= 12;
-        }
-        count += 1;
-        if count > 12 {
-            return false;
-        }
+    let Some((prefix, _)) = t.split_once(|c| c == ':' || c == '：') else {
+        return false;
+    };
+    let prefix = prefix.trim();
+    let plen = prefix.chars().count();
+    if plen == 0 || plen > 24 {
+        return false;
     }
-    false
+    let low = prefix.to_lowercase();
+    const KEYS: &[&str] = &[
+        "作词", "作曲", "编曲", "制作", "混音", "母带", "和声", "监制", "录音", "配唱",
+        "吉他", "贝斯", "弦乐", "出品", "发行", "策划", "统筹", "演唱", "原唱", "翻唱",
+        "lyrics", "composed", "arranged", "produced", "mixed", "mastered", "recorded",
+        "producer", "composer", "lyricist", "vocal", "guitar", "bass", "drum", "string",
+        "mixing", "mastering", "music",
+    ];
+    if KEYS.iter().any(|k| low.contains(k)) {
+        return true;
+    }
+    // “词：xxx”“曲：xxx”这种单字署名
+    matches!(prefix, "词" | "曲" | "编" | "唱")
 }
 
 fn parse_timestamp(s: &str) -> Option<f64> {
@@ -509,10 +873,83 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
     }
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut i = 0usize;
-    while i < out.len()
-        && (out[i].1.is_empty() || (out[i].0 < 40.0 && is_credit_line(&out[i].1)))
-    {
+    while i < out.len() {
+        let (t, s) = &out[i];
+        let title_line = *t < 3.0 && s.contains(" - ") && s.chars().count() <= 40;
+        let junk = s.is_empty() || title_line || (*t < 60.0 && is_credit_line(s));
+        if !junk {
+            break;
+        }
         i += 1;
     }
     out.split_off(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_unknown_player_skips_duration_filter() {
+        assert_eq!(duration_penalty(0.0, 239.05), Some(0.0));
+        assert_eq!(duration_penalty(239.0, 239.05).map(|d| d < 0.1), Some(true));
+        assert_eq!(duration_penalty(239.0, 260.0), None);
+    }
+
+    #[test]
+    fn artist_matching_supports_multiple_artists() {
+        assert!(artist_matches("飞轮海", "飞轮海"));
+        assert!(artist_matches("飞轮海/田馥甄", "飞轮海"));
+        assert!(artist_matches("飞轮海", "飞轮海、田馥甄"));
+        assert!(artist_matches("A feat. B", "B"));
+        assert!(artist_matches("Hermes", "Herme4、Zy"));
+        assert!(!artist_matches("飞轮海", "林俊杰"));
+        assert!(!artist_matches("周杰伦", "周杰"));
+    }
+
+    #[test]
+    fn unknown_duration_key_is_stable() {
+        assert_eq!(
+            media_key("", "只对你有感觉", "飞轮海", "", 0.0),
+            media_key("", "只对你有感觉", "飞轮海", "", 0.5)
+        );
+        assert_ne!(
+            media_key("", "只对你有感觉", "飞轮海", "", 239.0),
+            media_key("", "只对你有感觉", "飞轮海", "", 0.0)
+        );
+    }
+
+    #[test]
+    fn title_matching_tolerates_tiny_variant_but_not_covers() {
+        assert!(title_matches(
+            "我的心在下着暴雨",
+            "我的心在下着暴雨",
+            "我的心在下暴雨"
+        ));
+        assert!(!title_matches("只对你有感觉", "只对你有感觉", "只对你有感觉（伴奏）"));
+        assert!(!title_matches("只对你有感觉", "只对你有感觉", "只对你有感觉 (Remix)"));
+    }
+
+    #[test]
+    fn base64_decodes_utf8_lrc() {
+        let src = "[00:00.00]测试";
+        let encoded = "WzAwOjAwLjAwXea1i+ivlQ==";
+        let bytes = decode_base64(encoded).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), src);
+    }
+
+    #[test]
+    fn parse_lrc_skips_title_and_credit_lines() {
+        let raw = "[id:$1]\n[00:00.00]飞轮海、田馥甄 - 只对你有感觉\n[00:14.68]作词：张家玮\n[00:20.00]只对你有感觉\n[00:25.00]微笑再美再甜\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].1, "只对你有感觉");
+        assert_eq!(lines[1].1, "微笑再美再甜");
+
+        let raw2 = "[ti:最后的借口]\n[00:00.00]最后的借口 - h3R3/罗可Lorkin\n[00:02.50]曲 Composed：h3R3刘清云/罗可Lorkin\n[00:05.20]词 Lyrics：h3R3刘清云/罗可Lorkin\n[00:07.89]制作人 Produced：h3R3刘清云\n[00:12.50]是我的过错 没对你放手\n[00:15.00]我说：别走\n";
+        let lines2 = parse_lrc(raw2);
+        assert_eq!(lines2.len(), 2);
+        assert_eq!(lines2[0].1, "是我的过错 没对你放手");
+        assert_eq!(lines2[1].1, "我说：别走");
+    }
 }
