@@ -292,7 +292,7 @@ fn netease(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Optio
         .and_then(|v| v.get("lyric"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let lines = parse_lrc(lrc);
+    let lines = strip_leading_title(parse_lrc(lrc), &m.title);
     if lines.is_empty() {
         return Ok(None);
     }
@@ -414,7 +414,7 @@ fn lrclib(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option
     });
     for (_, _, record) in matches {
         let synced = record.get("syncedLyrics").and_then(|v| v.as_str()).unwrap_or("");
-        let lines = parse_lrc(synced);
+        let lines = strip_leading_title(parse_lrc(synced), &m.title);
         if let Some(l) = Lyrics::new(lines, Vec::new()) {
             return Ok(Some(l));
         }
@@ -584,7 +584,10 @@ fn kugou(agent: &ureq::Agent, m: &crate::media::MediaSnapshot) -> Result<Option<
         return Ok(None);
     };
     let text = String::from_utf8_lossy(&bytes);
-    let lines = parse_lrc(text.trim_start_matches('\u{feff}'));
+    let lines = strip_leading_title(
+        parse_lrc(text.trim_start_matches('\u{feff}')),
+        &m.title,
+    );
     Ok(Lyrics::new(lines, Vec::new()))
 }
 
@@ -795,9 +798,15 @@ fn is_credit_line(s: &str) -> bool {
         return false;
     }
     let low = prefix.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "op" | "sp" | "isrc" | "publisher" | "copyright" | "admin"
+    ) {
+        return true;
+    }
     const KEYS: &[&str] = &[
         "作词", "作曲", "编曲", "制作", "混音", "母带", "和声", "监制", "录音", "配唱",
-        "吉他", "贝斯", "弦乐", "出品", "发行", "策划", "统筹", "演唱", "原唱", "翻唱",
+        "吉他", "贝斯", "弦乐", "出品", "发行", "策划", "统筹", "演唱", "原唱", "翻唱", "授权",
         "lyrics", "composed", "arranged", "produced", "mixed", "mastered", "recorded",
         "producer", "composer", "lyricist", "vocal", "guitar", "bass", "drum", "string",
         "mixing", "mastering", "music",
@@ -807,6 +816,18 @@ fn is_credit_line(s: &str) -> bool {
     }
     // “词：xxx”“曲：xxx”这种单字署名
     matches!(prefix, "词" | "曲" | "编" | "唱")
+}
+
+/// 版权声明/免责声明（常见于酷狗歌词头部）不是歌词正文。
+fn is_legal_notice(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains("未经著作权人许可")
+        || t.contains("不得翻唱")
+        || t.contains("不得翻录")
+        || ((t.starts_with('【') || t.starts_with('[')) && t.contains("著作权"))
 }
 
 fn parse_timestamp(s: &str) -> Option<f64> {
@@ -872,17 +893,34 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
         }
     }
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // 制作信息 / 版权声明有时夹在开头几行之后（或歌曲结尾），一律不当作歌词展示
+    out.retain(|(_, s)| !is_credit_line(s) && !is_legal_notice(s));
     let mut i = 0usize;
     while i < out.len() {
         let (t, s) = &out[i];
         let title_line = *t < 3.0 && s.contains(" - ") && s.chars().count() <= 40;
-        let junk = s.is_empty() || title_line || (*t < 60.0 && is_credit_line(s));
+        let junk = s.is_empty() || title_line;
         if !junk {
             break;
         }
         i += 1;
     }
     out.split_off(i)
+}
+
+/// 有些曲库会把纯歌名放在 0 秒作为标题行（不带“歌手 - ”），结合当前歌曲名精确剔除。
+fn strip_leading_title(mut lines: Vec<(f64, String)>, title: &str) -> Vec<(f64, String)> {
+    if let Some((t, s)) = lines.first() {
+        if *t <= 3.0 {
+            let got = normalize_name(s);
+            let want_clean = normalize_name(&strip_brackets(title));
+            let want_full = normalize_name(title);
+            if !got.is_empty() && (got == want_clean || got == want_full) {
+                lines.remove(0);
+            }
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -951,5 +989,19 @@ mod tests {
         assert_eq!(lines2.len(), 2);
         assert_eq!(lines2[0].1, "是我的过错 没对你放手");
         assert_eq!(lines2[1].1, "我说：别走");
+
+        let raw3 = "[00:00.00]当果实成熟 - 菲菲公主\n[00:10.00]吹过你的晚风\n[00:12.00]制作人：周成\n[00:14.00]OP：花火音乐\n[00:16.00]【未经著作权人许可不得翻唱翻录或使用】\n[00:18.00]演唱：王宇宙Leto\n[00:20.00]是否也吹过我\n";
+        let lines3 = parse_lrc(raw3);
+        assert_eq!(lines3.len(), 2);
+        assert_eq!(lines3[0].1, "吹过你的晚风");
+        assert_eq!(lines3[1].1, "是否也吹过我");
+    }
+
+    #[test]
+    fn strips_bare_title_line_and_commercial_license() {
+        let raw = "[00:00.00]删除访问权限\n[00:01.34]作词：赵清河\n[00:10.76]商用授权：海葵聚音小程序\n[00:16.00]第一句歌词\n";
+        let lines = strip_leading_title(parse_lrc(raw), "删除访问权限（Live）");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, "第一句歌词");
     }
 }

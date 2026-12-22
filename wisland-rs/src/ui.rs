@@ -602,6 +602,174 @@ const MUSIC_MAX_W: f32 = 880.0;
 const MUSIC_FONT: f32 = 13.0;
 const MUSIC_TEXT_PAD: f32 = 24.0;
 
+// 主页展开态中部歌词区：夹在左侧媒体卡（342 结束）与右侧操作格（608 开始）之间
+const HOME_LYRIC_X: f32 = 354.0;
+const HOME_LYRIC_Y: f32 = 442.0;
+const HOME_LYRIC_W: f32 = 244.0;
+const HOME_LYRIC_H: f32 = 166.0;
+const HOME_LYRIC_TEXT_W: f32 = HOME_LYRIC_W - 14.0;
+const HOME_LYRIC_ANCHOR_FRAC: f32 = 0.47;
+const HOME_LYRIC_FONT: f32 = 14.5;
+const HOME_LYRIC_LINE_H: f32 = 20.5;
+const HOME_LYRIC_TRANS_FONT: f32 = 11.5;
+const HOME_LYRIC_TRANS_LINE_H: f32 = 16.0;
+const HOME_LYRIC_TRANS_GAP: f32 = 2.0;
+const HOME_LYRIC_ROW_GAP: f32 = 12.0;
+
+#[derive(Clone, Debug)]
+struct HomeLyricRow {
+    top: f32,
+    height: f32,
+    center: f32,
+    orig: Vec<String>,
+    trans: Vec<String>,
+}
+
+/// 歌词折行：中文按字断行，英文按单词断行，避免把 tonight 拆成 tonig / ht。
+fn wrap_lyric_display(text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let max_w = max_w.max(20.0);
+    let mut cur = String::new();
+    let mut cur_w = 0.0f32;
+    let mut truncated = false;
+
+    'paragraphs: for para in text.split('\n') {
+        if para.trim().is_empty() {
+            continue;
+        }
+        if out.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        let mut ascii = String::new();
+        for ch in para.chars() {
+            if ch.is_ascii() && !ch.is_whitespace() {
+                ascii.push(ch);
+            } else {
+                if !ascii.is_empty() {
+                    tokens.push(std::mem::take(&mut ascii));
+                }
+                if ch.is_whitespace() {
+                    if !tokens.last().map(|s| s == " ").unwrap_or(false) {
+                        tokens.push(" ".to_string());
+                    }
+                } else {
+                    tokens.push(ch.to_string());
+                }
+            }
+        }
+        if !ascii.is_empty() {
+            tokens.push(ascii);
+        }
+
+        for token in tokens {
+            if token == " " {
+                if !cur.is_empty() {
+                    let sw = char_estimate_width(' ', size);
+                    if cur_w + sw <= max_w {
+                        cur.push(' ');
+                        cur_w += sw;
+                    }
+                }
+                continue;
+            }
+            let tw = estimate_text_width(&token, size);
+            if tw <= max_w {
+                if cur_w + tw > max_w && !cur.trim().is_empty() {
+                    out.push(cur.trim_end().to_string());
+                    cur.clear();
+                    cur_w = 0.0;
+                    if out.len() >= max_lines {
+                        truncated = true;
+                        break 'paragraphs;
+                    }
+                }
+                cur.push_str(&token);
+                cur_w += tw;
+            } else {
+                // 超长英文单词 / 连续无空格串：退化为按字符断行
+                for c in token.chars() {
+                    let cw = char_estimate_width(c, size);
+                    if cur_w + cw > max_w && !cur.is_empty() {
+                        out.push(cur.trim_end().to_string());
+                        cur.clear();
+                        cur_w = 0.0;
+                        if out.len() >= max_lines {
+                            truncated = true;
+                            break 'paragraphs;
+                        }
+                    }
+                    cur.push(c);
+                    cur_w += cw;
+                }
+            }
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim_end().to_string());
+            cur.clear();
+            cur_w = 0.0;
+        }
+    }
+
+    if truncated {
+        if let Some(last) = out.last_mut() {
+            let with_ell = format!("{last}…");
+            if estimate_text_width(&with_ell, size) <= max_w {
+                *last = with_ell;
+            } else {
+                *last = append_ellipsis_to_fit(last, size, max_w);
+            }
+        }
+    }
+    out
+}
+
+fn home_lyric_rows(lyrics: &Lyrics) -> Vec<HomeLyricRow> {
+    let mut rows = Vec::with_capacity(lyrics.lines.len());
+    let mut y = 0.0f32;
+    for (i, raw) in lyrics.lines.iter().enumerate() {
+        let text = raw.trim();
+        let orig = if text.is_empty() {
+            vec!["♪".to_string()]
+        } else {
+            wrap_lyric_display(text, HOME_LYRIC_FONT, HOME_LYRIC_TEXT_W, 3)
+        };
+        let tr = lyrics.trans.get(i).map(|s| s.trim()).unwrap_or("");
+        let trans = if tr.is_empty() {
+            Vec::new()
+        } else {
+            wrap_lyric_display(tr, HOME_LYRIC_TRANS_FONT, HOME_LYRIC_TEXT_W, 2)
+        };
+        let trans_h = if trans.is_empty() {
+            0.0
+        } else {
+            HOME_LYRIC_TRANS_GAP + trans.len() as f32 * HOME_LYRIC_TRANS_LINE_H
+        };
+        let h = orig.len() as f32 * HOME_LYRIC_LINE_H + trans_h;
+        rows.push(HomeLyricRow {
+            top: y,
+            height: h,
+            center: y + h * 0.5,
+            orig,
+            trans,
+        });
+        y += h + HOME_LYRIC_ROW_GAP;
+    }
+    rows
+}
+
+fn home_lyric_scroll_target(rows: &[HomeLyricRow], idx: i32) -> f32 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let i = if idx < 0 { 0 } else { idx as usize };
+    rows[i.min(rows.len() - 1)].center
+}
+
 /// 给定歌词文本，返回 (胶囊目标宽度, 字号)。
 /// 常见句保持 13px 并让胶囊随句子长度伸缩；超过胶囊上限的长句整体缩小字号，保证整句完整显示不省略。
 fn music_lyric_layout(text: &str) -> (f32, f32) {
@@ -720,6 +888,11 @@ pub struct Ui {
     lyr_prev_center: bool,
     /// 收起态音乐歌词当前字号（长句会自动缩小以完整显示）
     lyr_font: f32,
+    /// 主页中部滚动歌词：当前曲目 key、是否已对齐到当前行、平滑滚动位移（像素）
+    home_lyr_song_key: String,
+    home_lyr_ready: bool,
+    home_lyr_scroll: Spring,
+    home_lyr_rows: Vec<HomeLyricRow>,
 
     // 展开状态机
     pub pinned: bool,
@@ -822,6 +995,10 @@ impl Ui {
             lyr_is_lyric: false,
             lyr_prev_center: false,
             lyr_font: 13.0,
+            home_lyr_song_key: String::new(),
+            home_lyr_ready: false,
+            home_lyr_scroll: Spring::new(0.0, 230.0, 0.86),
+            home_lyr_rows: Vec::new(),
             pinned,
             refraction,
             theme,
@@ -1395,6 +1572,7 @@ impl Ui {
 
         // 歌词换行动画状态 & 音乐视图宽度（宽度跟随当前歌词整句自适应）
         self.update_lyric_state(now_unix, media, lyrics);
+        self.update_home_lyric_scroll(now_unix, media, lyrics);
         self.compact_w = self.compact_music_width(media);
         // 主页播放卡片悬停弹簧（封面放大上浮、进度条加粗）
         let media_zone = self.home_media_rect_actual().inflate(4.0);
@@ -1661,6 +1839,7 @@ impl Ui {
         self.ctrl_proxy.step(dt);
         self.ctrl_tun.step(dt);
         self.ctrl_mode.step(dt);
+        self.home_lyr_scroll.step(dt);
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -1695,6 +1874,7 @@ impl Ui {
             || self.ctrl_proxy.active()
             || self.ctrl_tun.active()
             || self.ctrl_mode.active()
+            || self.home_lyr_scroll.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -1737,7 +1917,7 @@ impl Ui {
             return playing || transition;
         }
         if home_music {
-            return playing || transition || self.media_hover.active();
+            return playing || transition || self.media_hover.active() || self.home_lyr_scroll.active();
         }
         false
     }
@@ -1818,6 +1998,48 @@ impl Ui {
         self.lyr_cur = text;
     }
 
+    /// 主页展开态滚动歌词：按播放位置求出当前行，再用弹簧平滑滚到目标行中心。
+    fn update_home_lyric_scroll(&mut self, now: f64, media: &MediaSnapshot, lyrics: Option<&Lyrics>) {
+        let song_key = if media.has_session && !media.title.is_empty() {
+            media.track_key()
+        } else {
+            String::new()
+        };
+        if song_key != self.home_lyr_song_key {
+            self.home_lyr_song_key = song_key;
+            self.home_lyr_ready = false;
+            self.home_lyr_scroll.x = 0.0;
+            self.home_lyr_scroll.v = 0.0;
+            self.home_lyr_scroll.target = 0.0;
+            self.home_lyr_rows.clear();
+        }
+        let usable = lyrics.filter(|l| {
+            media.has_session && !media.title.is_empty() && !l.lines.is_empty()
+        });
+        let Some(l) = usable else {
+            self.home_lyr_ready = false;
+            self.home_lyr_rows.clear();
+            self.home_lyr_scroll.to(0.0, 230.0, 0.86);
+            return;
+        };
+        // 歌词折行只在换歌/歌词首次到达时做一次，之后每帧只查当前行，避免 60fps 反复分配。
+        if !self.home_lyr_ready || self.home_lyr_rows.is_empty() {
+            self.home_lyr_rows = home_lyric_rows(l);
+        }
+        let (idx, _, _) = l.at(media.position_at(now));
+        let target = home_lyric_scroll_target(&self.home_lyr_rows, idx);
+        if !self.home_lyr_ready {
+            self.home_lyr_scroll.x = target;
+            self.home_lyr_scroll.v = 0.0;
+            self.home_lyr_scroll.target = target;
+            self.home_lyr_scroll.k = 230.0;
+            self.home_lyr_scroll.zeta = 0.86;
+            self.home_lyr_ready = true;
+        } else if (self.home_lyr_scroll.target - target).abs() > 0.01 {
+            self.home_lyr_scroll.to(target, 230.0, 0.86);
+        }
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Action> {
         // 后加入的元素优先（例如删除按钮在行之上）
         for (r, a) in self.hits.iter().rev() {
@@ -1847,6 +2069,7 @@ impl Ui {
             .and_then(|(x, y)| self.hit_test(x, y));
         self.hits.clear();
         self.update_lyric_state(now, media, lyrics);
+        self.update_home_lyric_scroll(now, media, lyrics);
         self.compact_w = self.compact_music_width(media);
 
         let mut shapes: Vec<ShapeInstance> = Vec::with_capacity(96);
@@ -3028,6 +3251,130 @@ fn paint_home(
         }
         action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
         action_tile(p, tile(1, 1), "\u{E7E8}", "退出", Action::Quit, false);
+
+        // ── 中部：随播放进度平滑滚动的歌词（填充左右两栏之间的空区）──
+        self.paint_home_lyrics(p, now, media, lyrics);
+    }
+
+    fn paint_home_lyrics(
+        &self,
+        p: &mut Painter,
+        now: f64,
+        media: &MediaSnapshot,
+        lyrics: Option<&Lyrics>,
+    ) {
+        let create = p.theme == ThemeKind::Create;
+        let view = Rect::new(HOME_LYRIC_X, HOME_LYRIC_Y, HOME_LYRIC_W, HOME_LYRIC_H);
+        let cx = view.cx();
+        let has_media = media.has_session && !media.title.is_empty();
+        let usable = if has_media && !self.home_lyr_rows.is_empty() {
+            lyrics.filter(|l| !l.lines.is_empty())
+        } else {
+            None
+        };
+
+        let Some(l) = usable else {
+            let col = if create {
+                with_a(CR_INK2, 135)
+            } else {
+                with_a(TEXT, 120)
+            };
+            draw_note(p, cx, view.cy() - 14.0, 17.0, col);
+            p.text(
+                if has_media { "暂无歌词" } else { "等待播放" },
+                cx,
+                view.cy() + 8.0,
+                11.5,
+                17.0,
+                false,
+                col,
+                160.0,
+                1,
+            );
+            return;
+        };
+
+        let rows = &self.home_lyr_rows;
+        let (idx, _, _) = l.at(media.position_at(now));
+        let has_active = idx >= 0;
+        let active = if has_active {
+            (idx as usize).min(rows.len() - 1)
+        } else {
+            0
+        };
+        let anchor = view.y + view.h * HOME_LYRIC_ANCHOR_FRAC;
+        let base_y = anchor - self.home_lyr_scroll.x;
+        let clip = [view.x, view.y, view.w, view.h];
+        let (cur_col, trans_col, dim_col) = if create {
+            (CR_INK, CR_INK2, CR_INK3)
+        } else {
+            (TEXT, TEXT2, TEXT)
+        };
+
+        for (i, row) in rows.iter().enumerate() {
+            let row_y = base_y + row.top;
+            if row_y > view.y + view.h + 12.0 || row_y + row.height < view.y - 12.0 {
+                continue;
+            }
+            let d_idx = (i as i32 - active as i32).abs();
+            let is_current = has_active && i == active;
+            let row_center = base_y + row.center;
+            let top_fade = smoothstep(view.y, view.y + 30.0, row_center);
+            let bot_fade = 1.0 - smoothstep(view.y + view.h - 34.0, view.y + view.h + 6.0, row_center);
+            let edge_fade = top_fade.min(bot_fade).clamp(0.0, 1.0);
+            if edge_fade <= 0.02 {
+                continue;
+            }
+            let role = if !has_active {
+                0.72
+            } else if is_current {
+                1.0
+            } else {
+                match d_idx {
+                    1 => 0.56,
+                    2 => 0.30,
+                    _ => 0.15,
+                }
+            };
+            let a = (role * edge_fade).clamp(0.0, 1.0);
+            let orig_col = if is_current { cur_col } else { dim_col };
+            let orig_alpha = (255.0 * a).round().clamp(0.0, 255.0) as u8;
+            for (li, line) in row.orig.iter().enumerate() {
+                let ly = row_y + li as f32 * HOME_LYRIC_LINE_H;
+                p.text_clipped(
+                    line,
+                    cx,
+                    ly,
+                    HOME_LYRIC_FONT,
+                    HOME_LYRIC_LINE_H,
+                    is_current,
+                    with_a(orig_col, orig_alpha),
+                    HOME_LYRIC_TEXT_W,
+                    1,
+                    clip,
+                );
+            }
+            if !row.trans.is_empty() {
+                let ty = row_y + row.orig.len() as f32 * HOME_LYRIC_LINE_H + HOME_LYRIC_TRANS_GAP;
+                let tr_a = if is_current { 0.86 * edge_fade } else { a * 0.78 };
+                let tr_alpha = (255.0 * tr_a).round().clamp(0.0, 255.0) as u8;
+                for (li, line) in row.trans.iter().enumerate() {
+                    let ly = ty + li as f32 * HOME_LYRIC_TRANS_LINE_H;
+                    p.text_clipped(
+                        line,
+                        cx,
+                        ly,
+                        HOME_LYRIC_TRANS_FONT,
+                        HOME_LYRIC_TRANS_LINE_H,
+                        false,
+                        with_a(trans_col, tr_alpha),
+                        HOME_LYRIC_TEXT_W,
+                        1,
+                        clip,
+                    );
+                }
+            }
+        }
     }
 
     fn paint_downloads(&self, p: &mut Painter, panel: Rect, downloads: &[DownloadItem], now: f64) {
@@ -4636,5 +4983,64 @@ mod tests {
             &controls,
         );
         assert!(ui.expanded_target, "移回歌词区域停留后应正常展开");
+    }
+
+    #[test]
+    fn home_lyric_rows_wrap_translate_and_scroll_monotonically() {
+        let lyr = Lyrics::new(
+            vec![
+                (0.0, "第一句".into()),
+                (
+                    5.0,
+                    "这是一句足够长会被自动折成两行显示的歌词测试文本".into(),
+                ),
+                (10.0, "".into()),
+            ],
+            vec![
+                (0.0, "第一句翻译".into()),
+                (
+                    5.0,
+                    "a fairly long translation line that should wrap".into(),
+                ),
+            ],
+        )
+        .unwrap();
+        let rows = home_lyric_rows(&lyr);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].orig, vec!["第一句".to_string()]);
+        assert!(!rows[0].trans.is_empty());
+        assert!(rows[1].orig.len() >= 2, "长句应折行");
+        assert!(rows[1].height > rows[0].height);
+        for line in &rows[1].orig {
+            assert!(estimate_text_width(line, HOME_LYRIC_FONT) <= HOME_LYRIC_TEXT_W + 0.01);
+        }
+        assert_eq!(rows[2].orig, vec!["♪".to_string()]);
+        let t0 = home_lyric_scroll_target(&rows, 0);
+        let t1 = home_lyric_scroll_target(&rows, 1);
+        let t2 = home_lyric_scroll_target(&rows, 2);
+        assert!(t1 > t0 + 20.0);
+        assert!(t2 > t1 + 20.0);
+        assert_eq!(home_lyric_scroll_target(&rows, -1), t0);
+
+        let english = Lyrics::new(
+            vec![(0.0, "I have you all to myself tonight".into())],
+            Vec::new(),
+        )
+        .unwrap();
+        let erows = home_lyric_rows(&english);
+        assert!(erows[0].orig.len() <= 2);
+        let words: Vec<&str> = erows[0]
+            .orig
+            .iter()
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        assert_eq!(
+            words,
+            vec!["I", "have", "you", "all", "to", "myself", "tonight"],
+            "英文歌词不应把单词拦腰截断"
+        );
+        for line in &erows[0].orig {
+            assert!(estimate_text_width(line, HOME_LYRIC_FONT) <= HOME_LYRIC_TEXT_W + 0.01);
+        }
     }
 }
