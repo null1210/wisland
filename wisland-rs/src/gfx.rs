@@ -44,13 +44,16 @@ pub struct GlassParams {
     pub refraction: bool,
     /// Create 主题：不透明羊皮纸平涂面板 + 深色细双线框（不走液态玻璃/背景采样）。
     pub solid: bool,
-    /// 车票存根式拼接：在主玻璃拼接线处切出一排小圆孔（撕票虚线）。
+    /// 车票存根式拼接：在主玻璃拼接线处切出上下（或左右）两个较小的内凹半圆缺口，
+    /// 并在中间沿拼接线排布稀疏的撕票小圆孔。
     /// seam_x/seam_y 是拼接线相对玻璃中心的逻辑像素偏移，notch_r 为小圆孔半径，
-    /// seam_pitch 为相邻孔间距；seam_axis = 0 表示竖向拼接线，1 表示横向拼接线。
+    /// seam_pitch 为相邻孔间距，seam_notch 为边缘内凹缺口半径；
+    /// seam_axis = 0 表示竖向拼接线，1 表示横向拼接线。
     pub seam_x: f32,
     pub seam_y: f32,
     pub notch_r: f32,
     pub seam_pitch: f32,
+    pub seam_notch: f32,
     pub seam_axis: f32,
 }
 
@@ -109,7 +112,7 @@ struct GlassUniform {
     _pad: [f32; 2],
     radii: [f32; 4],
     params: [f32; 4], // scale, k, valid, lum
-    extra: [f32; 4],  // refraction, solid, seam_pitch（物理像素）, pad
+    extra: [f32; 4],  // refraction, solid, seam_pitch（物理像素）, seam_notch（物理像素）
     seam: [f32; 4],   // seam_x, seam_y, hole_r（物理像素）, axis(0=竖缝,1=横缝)
 }
 
@@ -158,12 +161,25 @@ fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
 }
 
-// 车票式轮廓：圆角矩形 + 拼接线上一排等距小圆孔（撕票虚线）。
-fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>, pitch: f32) -> f32 {
+// 车票式轮廓：圆角矩形 + 拼接线两端的小内凹缺口 + 中间稀疏的撕票小圆孔。
+fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>, pitch: f32, notch: f32) -> f32 {
     var sd = sd_rbox(p, b, r);
+    if (notch > 0.3) {
+        var cut = 1e9;
+        if (seam.w < 0.5) {
+            let d1 = length(p - vec2<f32>(seam.x, -b.y)) - notch;
+            let d2 = length(p - vec2<f32>(seam.x,  b.y)) - notch;
+            cut = min(d1, d2);
+        } else {
+            let d1 = length(p - vec2<f32>(-b.x, seam.y)) - notch;
+            let d2 = length(p - vec2<f32>( b.x, seam.y)) - notch;
+            cut = min(d1, d2);
+        }
+        sd = max(sd, -cut);
+    }
     if (seam.z > 0.35 && pitch > 0.5) {
         let rad = seam.z;
-        let margin = rad + 3.0 * max(pitch, 1.0) / 7.0;
+        let margin = rad + max(notch, 0.0) + 1.0;
         var cut = 1e9;
         if (seam.w < 0.5) {
             // 竖向拼接线：沿 y 等距排孔
@@ -201,7 +217,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     let valid = u.params.z;
     let lum = u.params.w;
     let p = in.frag - u.center;
-    let sd = sd_shape(p, u.half, u.radii, u.seam, u.extra.z);
+    let sd = sd_shape(p, u.half, u.radii, u.seam, u.extra.z, u.extra.w);
     let mask = clamp(0.5 - sd, 0.0, 1.0);
 
     // Create 主题：不透明羊皮纸大底 + 1px 深色描边 + 1px 内侧细线；无渐变/玻璃/柔光/厚投影。
@@ -226,7 +242,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 
     // 旧版三层半透明描边阴影：宽 24/14/6、alpha 4/7/12，整体下移 1.5px；逐层 SourceOver 叠加
     let sp = in.frag - (u.center + vec2<f32>(0.0, 1.5));
-    let sd_s = sd_shape(sp, u.half, u.radii, u.seam, u.extra.z);
+    let sd_s = sd_shape(sp, u.half, u.radii, u.seam, u.extra.z, u.extra.w);
     let sc1 = clamp(12.5 - sd_s, 0.0, 1.0) * (4.0 / 255.0);
     let sc2 = clamp(7.5 - sd_s, 0.0, 1.0) * (7.0 / 255.0);
     let sc3 = clamp(3.5 - sd_s, 0.0, 1.0) * (12.0 / 255.0);
@@ -579,7 +595,7 @@ fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_ba
             if g.refraction { 1.0 } else { 0.0 },
             if g.solid { 1.0 } else { 0.0 },
             g.seam_pitch * scale,
-            0.0,
+            g.seam_notch * scale,
         ],
         seam: [
             g.seam_x * scale,
