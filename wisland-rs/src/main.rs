@@ -58,6 +58,16 @@ struct SnapAnim {
     gap: Spring,
 }
 
+/// 设置里的「吸附到这条边中间」：整窗沿当前吸附边滑到该边正中，用欠阻尼弹簧做 Q 弹过冲。
+struct CenterSnap {
+    edge: Edge,
+    /// 岛体在窗口内的沿边中心（逻辑像素），滑行期间保持不变（面板/胶囊随窗口整体平移）
+    local_center: f32,
+    screen_len: f32,
+    along: Spring,
+    target_origin: i32,
+}
+
 struct State {
     _window: Arc<Window>,
     hwnd: HWND,
@@ -89,6 +99,7 @@ struct State {
     window_press: Option<WindowPress>,
     window_drag: Option<WindowDrag>,
     snap: Option<SnapAnim>,
+    center_anim: Option<CenterSnap>,
     clock_key: String,
     dl_sig: String,
     stash_sig: String,
@@ -162,6 +173,9 @@ impl App {
             }
             Action::GoHome => {
                 go_home(st);
+            }
+            Action::SnapEdgeCenter => {
+                snap_to_edge_center(st);
             }
             Action::Quit => {
                 st.config.save(&st.data_dir);
@@ -311,6 +325,34 @@ impl App {
             st.wants_redraw = true;
         }
 
+        // 设置「吸附到这条边中间」：整窗沿吸附边弹簧滑到该边正中（带 Q 弹过冲）
+        if let Some(mut anim) = st.center_anim.take() {
+            anim.along.step(dt);
+            let horiz = anim.edge.horizontal();
+            let x = if horiz { anim.along.x.round() as i32 } else { st.window_pos.0 };
+            let y = if horiz { st.window_pos.1 } else { anim.along.x.round() as i32 };
+            move_window_to(st, x, y);
+            st.ui.edge = anim.edge;
+            st.ui.body_free = false;
+            st.ui.body_gap = 0.0;
+            st.ui.drag_hold = true;
+            if anim.along.active() {
+                st.center_anim = Some(anim);
+            } else {
+                let fx = if horiz { anim.target_origin } else { st.window_pos.0 };
+                let fy = if horiz { st.window_pos.1 } else { anim.target_origin };
+                move_window_to(st, fx, fy);
+                st.ui.drag_hold = false;
+                let actual_global =
+                    anim.target_origin as f32 + anim.local_center * st.scale.max(0.25);
+                st.config.pos =
+                    (actual_global as f64 / anim.screen_len.max(1.0) as f64).clamp(0.0, 1.0);
+                st.config.edge = anim.edge.as_str().to_string();
+                st.config.save(&st.data_dir);
+            }
+            st.wants_redraw = true;
+        }
+
         // 拖动本体：按住并移动超过阈值后窗口跟随光标自由移动，松手后吸附到最近边缘
         if let Some(mut drag) = st.window_drag.take() {
             if !platform::left_button_down() {
@@ -335,6 +377,7 @@ impl App {
                 if d2 >= thresh * thresh {
                     st.window_press = None;
                     st.snap = None;
+                    st.center_anim = None;
                     let was_expanded = st.ui.expanded_target;
                     let (grab_dx, grab_dy) = if was_expanded {
                         // 展开态开始拖动：保持常驻设置不变，先收起为胶囊；胶囊直接以光标为中心跟随
@@ -670,7 +713,8 @@ impl App {
             && !st.mouse_down
             && st.window_drag.is_none()
             && st.window_press.is_none()
-            && st.snap.is_none();
+            && st.snap.is_none()
+            && st.center_anim.is_none();
         if should_through != st.click_through {
             platform::set_click_through(st.hwnd, should_through);
             st.click_through = should_through;
@@ -692,6 +736,7 @@ impl App {
             || st.ui.box_open.active()
             || st.ui.msg_preview_active()
             || st.snap.is_some()
+            || st.center_anim.is_some()
             || st.window_drag.is_some();
         let cap_ms = if st.ui.theme == ThemeKind::Create {
             2000
@@ -753,6 +798,7 @@ impl App {
                 .music_animating(now_unix, st.media_snapshot.playing)
             || st.drag_out_at.is_some()
             || st.snap.is_some()
+            || st.center_anim.is_some()
             || st.window_press.is_some()
             || st.window_drag.is_some()
         {
@@ -997,7 +1043,64 @@ fn finish_window_drag(st: &mut State, drag: WindowDrag) {
     st.wants_redraw = true;
 }
 
+fn screen_along_max_origin(st: &State, edge: Edge) -> i32 {
+    if edge.horizontal() {
+        (st.screen_w - st.window_size.0).max(0)
+    } else {
+        (st.screen_h - st.window_size.1).max(0)
+    }
+}
+
+/// 把灵动岛沿当前吸附边平滑滑到这条边的正中间：移动整个窗口，岛体在窗口内位置不变，
+/// 结束后把新的 pos 写回配置（不改动「回原点」的 home_pos/home_edge）。
+fn snap_to_edge_center(st: &mut State) {
+    let edge = st.ui.edge;
+    let scale = st.scale.max(0.25);
+    let br = st.ui.body_rect();
+    let local_center = if edge.horizontal() { br.cx() } else { br.cy() };
+    let len = screen_along_len(st, edge).max(1.0);
+    let target_global = len * 0.5;
+    let max_origin = screen_along_max_origin(st, edge);
+    let target_origin =
+        ((target_global - local_center * scale).round() as i32).clamp(0, max_origin);
+    let cur_origin = window_along_origin(st.window_pos, edge);
+
+    st.window_press = None;
+    st.window_drag = None;
+    st.snap = None;
+    st.center_anim = None;
+    st.ui.dismiss_stash_box();
+    st.ui.close_node_menu();
+    st.ui.edge = edge;
+    st.ui.body_free = false;
+    st.ui.body_gap = 0.0;
+    st.ui.drag_hold = true;
+    st.ui.lock_hover_until_leave();
+    st.wants_redraw = true;
+
+    if (cur_origin - target_origin).abs() <= 1 {
+        // 已经在正中间：直接落定并保存
+        st.ui.drag_hold = false;
+        let actual_global = target_origin as f32 + local_center * scale;
+        st.config.pos = (actual_global as f64 / len as f64).clamp(0.0, 1.0);
+        st.config.edge = edge.as_str().to_string();
+        st.config.save(&st.data_dir);
+        return;
+    }
+
+    let mut along = Spring::new(cur_origin as f32, 220.0, 0.70);
+    along.to(target_origin as f32, 220.0, 0.70);
+    st.center_anim = Some(CenterSnap {
+        edge,
+        local_center,
+        screen_len: len,
+        along,
+        target_origin,
+    });
+}
+
 fn go_home(st: &mut State) {
+    st.center_anim = None;
     if st.ui.pinned {
         st.ui.pinned = false;
         st.config.pinned = false;
@@ -1463,6 +1566,7 @@ impl ApplicationHandler for App {
             window_press: None,
             window_drag: None,
             snap: None,
+            center_anim: None,
             clock_key: format!("{:02}:{:02}", hh, mm),
             dl_sig: String::new(),
             stash_sig: String::new(),

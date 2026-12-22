@@ -170,6 +170,7 @@ pub enum Action {
     ToggleRefraction,
     SetTheme(ThemeKind),
     GoHome,
+    SnapEdgeCenter,
     Quit,
     OpenDataDir,
     RemoveStash(u64),
@@ -3770,6 +3771,13 @@ fn paint_home(
             Action::TogglePin,
             self.pinned,
         ));
+        rows.push((
+            "吸附到这条边中间",
+            "把灵动岛平滑吸到当前贴靠边缘的正中间",
+            "吸附居中",
+            Action::SnapEdgeCenter,
+            false,
+        ));
         let (theme_desc, theme_btn, theme_target) = if self.theme == ThemeKind::Create {
             (
                 "当前：Create · 羊皮纸 / 紫铜 / 黄铜",
@@ -3807,15 +3815,26 @@ fn paint_home(
             false,
         ));
 
-        let rows_y = c.y + 34.0;
-        let row_h = 48.0;
+        let start_y = c.y + 34.0;
         let gap = 6.0;
+        let n = rows.len() as f32;
+        // 液态主题多一行（折射），压缩行高保证 5 行也能完整放进固定高度面板
+        let row_h = (((c.h - 34.0 - gap * (n - 1.0)) / n).clamp(36.0, 48.0)).min(48.0);
+        let compact_row = row_h < 44.0;
         for (i, (title, desc, btn, act, on)) in rows.iter().enumerate() {
-            let r = Rect::new(c.x, rows_y + i as f32 * (row_h + gap), c.w, row_h);
+            let r = Rect::new(c.x, start_y + i as f32 * (row_h + gap), c.w, row_h);
             p.card_rect(r, false, 18.0);
-            p.text(*title, r.x + 18.0, r.y + 6.0, 12.5, 17.0, true, TEXT, 260.0, 0);
-            p.text(*desc, r.x + 18.0, r.y + 25.0, 10.5, 14.0, false, TEXT3, 400.0, 0);
-            let br = Rect::new(r.x + r.w - 128.0, r.cy() - 14.0, 112.0, 28.0);
+            let title_y = r.y + if compact_row { 3.0 } else { 6.0 };
+            let desc_y = r.y + if compact_row { 20.5 } else { 25.0 };
+            p.text(*title, r.x + 18.0, title_y, 12.5, 17.0, true, TEXT, 260.0, 0);
+            p.text(*desc, r.x + 18.0, desc_y, 10.5, 14.0, false, TEXT3, 400.0, 0);
+            let btn_h = if compact_row { 25.0 } else { 28.0 };
+            let br = Rect::new(
+                r.x + r.w - 128.0,
+                r.cy() - btn_h * 0.5,
+                112.0,
+                btn_h,
+            );
             p.button(br, btn, *act, *on);
         }
     }
