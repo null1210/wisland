@@ -38,6 +38,8 @@ enum SliderDrag {
 struct WindowPress {
     gx: i32,
     gy: i32,
+    /// 这次按下是否落在收起态消息预览区（松手未拖动时打开微信）
+    open_msg: bool,
 }
 
 /// 拖动窗口：grab_* 是按下点相对本体中心的偏移，vx/vy 为光标平滑速度（物理像素/秒）。
@@ -870,7 +872,7 @@ impl App {
                 }
             } else if st.ui.interactive_rect().contains(lx, ly) {
                 // 面板空白处按下并拖动：收起为胶囊后跟随光标移动，松手吸附到最近边缘
-                st.window_press = Some(WindowPress { gx, gy });
+                st.window_press = Some(WindowPress { gx, gy, open_msg: false });
                 st.ui.drag_hold = true;
                 st.wants_redraw = true;
             }
@@ -889,7 +891,11 @@ impl App {
             }
         } else if st.ui.body_rect().inflate(10.0).contains(lx, ly) {
             // 收起态胶囊：按下先记为待定拖动，松手未移动才算点击（展开或打开微信）
-            st.window_press = Some(WindowPress { gx, gy });
+            st.window_press = Some(WindowPress {
+                gx,
+                gy,
+                open_msg: st.ui.msg_clickable(lx, ly, &st.downloads),
+            });
             st.ui.drag_hold = true;
             st.wants_redraw = true;
         }
@@ -1654,10 +1660,10 @@ impl ApplicationHandler for App {
                 st.slider_drag = None;
                 if let Some(drag) = st.window_drag.take() {
                     finish_window_drag(st, drag);
-                } else if st.window_press.take().is_some() {
+                } else if let Some(wp) = st.window_press.take() {
                     st.ui.drag_hold = false;
-                    if st.ui.msg_preview_active() {
-                        // 点击微信消息预览：唤起微信并清掉未读提示，再收起预览
+                    if wp.open_msg {
+                        // 点击微信消息预览：唤起微信并清掉未读提示，再收起预览（底部音乐/下载内容保留）
                         wechat::open_wechat();
                         st.wechat.clear_unread();
                         st.ui.clear_wechat_unread();

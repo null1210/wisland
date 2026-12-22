@@ -876,7 +876,10 @@ pub struct Ui {
     pub unread_wechat: u32,
     pub msg: Option<WeChatMessage>,
     pub msg_hover: bool,
-    msg_prev_view: Option<CompactView>,
+    /// 消息预览是否叠在放歌/下载等内容上方（灵动岛纵向延长一倍）
+    pub msg_stacked: bool,
+    /// 下载任务是否有进行中的条目（用于判断收起态底部基础内容是否被占用）
+    pub downloads_active: bool,
     msg_until: Option<Instant>,
     msg_queued: Option<(WeChatMessage, Instant)>,
     lyr_song_key: String,
@@ -984,7 +987,8 @@ impl Ui {
             unread_wechat: 0,
             msg: None,
             msg_hover: false,
-            msg_prev_view: None,
+            msg_stacked: false,
+            downloads_active: false,
             msg_until: None,
             msg_queued: None,
             lyr_song_key: String::new(),
@@ -1458,30 +1462,37 @@ impl Ui {
     }
 
     fn start_msg_preview(&mut self, msg: WeChatMessage, now: Instant) {
-        if self.msg.is_none() {
-            self.msg_prev_view = Some(self.compact_view);
-        }
+        // 放歌 / 视频媒体胶囊或下载进度正占着收起态时，消息预览叠在上方，岛体向上延长一倍；
+        // 只有原本是空闲时钟态时才直接替换成单行消息卡片。
+        let stacked = self.msg_stacked
+            || self.downloads_active
+            || self.compact_view == CompactView::Music;
         self.msg = Some(msg);
+        self.msg_stacked = stacked;
         self.msg_hover = false;
         self.msg_until = Some(now + Duration::from_secs(8));
         self.msg_queued = None;
         self.hover_since = None;
         self.leave_since = None;
-        self.view_t.x = 0.0;
-        self.view_t.v = 0.0;
-        self.view_t.to(1.0, 680.0, 0.95);
+        if !stacked {
+            self.view_t.x = 0.0;
+            self.view_t.v = 0.0;
+            self.view_t.to(1.0, 680.0, 0.95);
+        }
     }
 
     pub fn dismiss_msg_preview(&mut self) {
         if self.msg.take().is_some() {
-            if let Some(prev) = self.msg_prev_view.take() {
-                self.compact_view = prev;
-            }
+            let stacked = self.msg_stacked;
+            self.msg_stacked = false;
             self.msg_hover = false;
             self.msg_until = None;
-            self.view_t.x = 0.0;
-            self.view_t.v = 0.0;
-            self.view_t.to(1.0, 680.0, 0.95);
+            if !stacked {
+                // 单行消息从空闲视图弹出时保留淡入过渡；叠层消息收起时不闪动底部内容
+                self.view_t.x = 0.0;
+                self.view_t.v = 0.0;
+                self.view_t.to(1.0, 680.0, 0.95);
+            }
         }
     }
 
@@ -1489,8 +1500,57 @@ impl Ui {
         self.unread_wechat = 0;
     }
 
+    /// 收起态底部基础行：消息堆叠或存在残余高度时保持贴边固定，不随岛体长高拉伸。
+    fn compact_base_row(&self, body: &Rect, stacked: bool) -> Rect {
+        let h = COMPACT_H.min(body.h.max(1.0));
+        if self.edge == Edge::Top {
+            // 顶边吸附：基础行贴着屏幕上沿
+            Rect::new(body.x, body.y, body.w, h)
+        } else if stacked || body.h > COMPACT_H + 0.2 {
+            // 底边/侧边：基础行贴着屏幕下沿（底边吸附时岛体向上长高）
+            Rect::new(body.x, body.y + body.h - h, body.w, h)
+        } else {
+            *body
+        }
+    }
+
+    /// 叠层模式下消息预览占用的区域（顶部预览行及其悬停展开的详情区，不含底部基础行）。
+    fn stacked_msg_zone(&self, body: &Rect) -> Rect {
+        if self.edge == Edge::Top {
+            Rect::new(
+                body.x,
+                body.y + COMPACT_H.min(body.h),
+                body.w,
+                (body.h - COMPACT_H).max(0.0),
+            )
+        } else {
+            Rect::new(body.x, body.y, body.w, (body.h - COMPACT_H).max(0.0))
+        }
+    }
+
     fn msg_zone(&self) -> Rect {
-        self.body_rect().inflate(2.0)
+        let base = self.body_rect();
+        if self.msg_stacked {
+            self.stacked_msg_zone(&base)
+        } else {
+            base
+        }
+        .inflate(2.0)
+    }
+
+    /// 按下收起态本体时判断这次点击是否落在消息预览上（叠层时只有上方预览区算，底部音乐/下载区仍可交互）。
+    pub fn msg_clickable(&self, x: f32, y: f32, downloads: &[DownloadItem]) -> bool {
+        if self.msg.is_none() || self.expanded_target {
+            return false;
+        }
+        let base = self.body_rect();
+        let has_dl = downloads.iter().any(|d| d.active);
+        let stacked = self.msg_stacked || has_dl || self.compact_view == CompactView::Music;
+        if stacked {
+            self.stacked_msg_zone(&base).inflate(2.0).contains(x, y)
+        } else {
+            base.inflate(2.0).contains(x, y)
+        }
     }
 
     /// 每帧逻辑更新：传入光标本地坐标（逻辑像素）
@@ -1518,6 +1578,10 @@ impl Ui {
             }
         }
         let active_downloads = downloads.iter().any(|d| d.active);
+        self.downloads_active = active_downloads;
+        // 当前是否有内容占着收起态底部：下载进行中，或停留在音乐/视频媒体视图
+        self.msg_stacked = self.msg.is_some()
+            && (active_downloads || self.compact_view == CompactView::Music);
 
         // 收起态微信新消息预览：展开中先压入队列，收起后 30 秒内再提示
         if self.drag_hover && self.msg.is_some() {
@@ -1573,7 +1637,7 @@ impl Ui {
         // 歌词换行动画状态 & 音乐视图宽度（宽度跟随当前歌词整句自适应）
         self.update_lyric_state(now_unix, media, lyrics);
         self.update_home_lyric_scroll(now_unix, media, lyrics);
-        self.compact_w = self.compact_music_width(media);
+        self.compact_w = self.compact_music_width(media, downloads);
         // 主页播放卡片悬停弹簧（封面放大上浮、进度条加粗）
         let media_zone = self.home_media_rect_actual().inflate(4.0);
         let over_media = self.expanded_target
@@ -1700,23 +1764,24 @@ impl Ui {
                 self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
             let compact_music_mode = !drag_box_mode
                 && !stash_box_mode
-                && self.msg.is_none()
                 && !active_downloads
                 && self.compact_view == CompactView::Music;
+            let base_row_now = self.compact_base_row(&self.body_rect(), self.msg_stacked);
             let on_play_btn = compact_music_mode
                 && cursor_local
-                    .map(|(x, y)| Self::compact_play_zone(self.body_rect()).contains(x, y))
+                    .map(|(x, y)| Self::compact_play_zone(base_row_now).contains(x, y))
                     .unwrap_or(false);
             if on_play_btn {
                 self.hover_since = None;
                 self.leave_since = None;
                 self.poke.to(0.0, 430.0, 0.95);
             } else {
-                // 暂存小箱子 / 消息预览打开期间不触发悬停展开，避免打断查看与拖出操作
+                // 暂存小箱子 / 消息预览打开期间不触发悬停展开，避免打断查看与拖出操作；
+                // 叠层消息只有悬停在消息预览区时才拦截，底部音乐/下载内容仍可正常展开。
                 let box_blocking = self.stash_box_show
                     || self.stash_box_active
                     || self.box_open.x > 0.02
-                    || self.msg.is_some();
+                    || (self.msg.is_some() && (!self.msg_stacked || self.msg_hover));
                 let zone = if box_blocking {
                     Rect::new(-1.0e6, -1.0e6, 1.0, 1.0)
                 } else {
@@ -1754,20 +1819,31 @@ impl Ui {
                 self.sw.to(base_w + 46.0 * self.box_open.x, 760.0, 0.80);
                 self.sh.to(COMPACT_H + 80.0 * self.box_open.x, 540.0, 0.72);
             } else if !self.perp_started {
-                // 收起胶囊：消息预览悬停时向下长高露出正文，其余保持紧凑尺寸
+                // 收起胶囊：底部被音乐/下载占用且消息预览到来时，岛体向上延长一倍（36 → 72），
+                // 上方多出的一行显示新预览；悬停消息区再继续增高展示正文。
                 let msg_active = self.msg.is_some();
-                let target_h = if msg_active && self.msg_hover {
-                    COMPACT_H + MSG_DETAIL_H
+                let base_h = if self.msg_stacked {
+                    COMPACT_H * 2.0
                 } else {
                     COMPACT_H
                 };
+                let target_h = base_h
+                    + if msg_active && self.msg_hover {
+                        MSG_DETAIL_H
+                    } else {
+                        0.0
+                    };
                 let target_w = self.compact_w;
                 if (self.sw.target - target_w).abs() > 0.1
                     || (self.sh.target - target_h).abs() > 0.1
                 {
+                    let growing = target_h > self.sh.target + 0.1;
                     self.sw.to(target_w, 560.0, 0.90);
                     if msg_active && self.msg_hover {
                         self.sh.to(target_h, 620.0, 0.80);
+                    } else if growing {
+                        // 新预览叠入：轻微欠阻尼 Q 弹向上延展
+                        self.sh.to(target_h, 500.0, 0.76);
                     } else {
                         self.sh.to(target_h, 820.0, 0.92);
                     }
@@ -1922,10 +1998,18 @@ impl Ui {
         false
     }
 
-    fn compact_music_width(&self, media: &MediaSnapshot) -> f32 {
-        if self.msg.is_some() {
-            return MSG_COMPACT_W;
+    /// 忽略消息预览/拖拽箱子后，收起态底部实际显示的基础内容。
+    fn base_compact_mode(&self, downloads: &[DownloadItem]) -> CompactMode {
+        if downloads.iter().any(|d| d.active) {
+            CompactMode::Download
+        } else if self.compact_view == CompactView::Music {
+            CompactMode::Music
+        } else {
+            CompactMode::Clock
         }
+    }
+
+    fn music_base_width(&self, media: &MediaSnapshot) -> f32 {
         if self.compact_view != CompactView::Music {
             return COMPACT_W;
         }
@@ -1939,6 +2023,26 @@ impl Ui {
             self.lyr_cur.as_str()
         };
         music_lyric_layout(text).0
+    }
+
+    fn compact_music_width(&self, media: &MediaSnapshot, downloads: &[DownloadItem]) -> f32 {
+        let base = self.base_compact_mode(downloads);
+        let base_w = if base == CompactMode::Music {
+            self.music_base_width(media)
+        } else {
+            COMPACT_W
+        };
+        if self.msg.is_some() {
+            if base == CompactMode::Clock {
+                // 只有时钟时空闲：消息作为单行卡片直接替换显示
+                MSG_COMPACT_W
+            } else {
+                // 底部已有音乐/视频胶囊或下载进度：宽度同时容纳底部内容与上方消息预览
+                base_w.max(MSG_COMPACT_W)
+            }
+        } else {
+            base_w
+        }
     }
 
     fn update_lyric_state(&mut self, now: f64, media: &MediaSnapshot, lyrics: Option<&Lyrics>) {
@@ -2070,7 +2174,10 @@ impl Ui {
         self.hits.clear();
         self.update_lyric_state(now, media, lyrics);
         self.update_home_lyric_scroll(now, media, lyrics);
-        self.compact_w = self.compact_music_width(media);
+        self.downloads_active = downloads.iter().any(|d| d.active);
+        let base_mode = self.base_compact_mode(downloads);
+        self.msg_stacked = self.msg.is_some() && base_mode != CompactMode::Clock;
+        self.compact_w = self.compact_music_width(media, downloads);
 
         let mut shapes: Vec<ShapeInstance> = Vec::with_capacity(96);
         let mut images: Vec<ImageInstance> = Vec::with_capacity(8);
@@ -2112,19 +2219,18 @@ impl Ui {
                 !self.drag_hover && (self.stash_box_show || self.stash_box_active) && box_vis;
             let drag_box_mode =
                 self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
+            let base_mode = self.base_compact_mode(downloads);
             let mode = if drag_box_mode {
                 // 开箱动画本身用 op 做淡入，去掉 0.25 阈值避免开箱中途内容跳变
                 CompactMode::DragOpen
             } else if stash_box_mode {
                 CompactMode::StashTease
-            } else if self.msg.is_some() {
+            } else if self.msg.is_some() && base_mode == CompactMode::Clock {
+                // 空闲时钟态：消息作为单行预览替换显示
                 CompactMode::Message
-            } else if downloads.iter().any(|d| d.active) {
-                CompactMode::Download
-            } else if self.compact_view == CompactView::Music {
-                CompactMode::Music
             } else {
-                CompactMode::Clock
+                // 放歌/视频媒体、下载进行中：底部内容继续显示，消息预览由 paint_compact 叠到上方
+                base_mode
             };
             self.paint_compact(
                 &mut shapes,
@@ -2249,22 +2355,28 @@ impl Ui {
         };
         let cx = body.cx();
         let cy = body.cy();
-        let left = cx - 78.0;
-        let right = cx + 78.0;
+        // 叠层消息：底部基础内容固定在基础行，消息预览画在上方新增的一行/详情区
+        let stacked_msg =
+            self.msg.is_some() && matches!(mode, CompactMode::Music | CompactMode::Download);
+        let base_row = self.compact_base_row(body, stacked_msg);
+        let base_cx = base_row.cx();
+        let base_cy = base_row.cy();
+        let base_left = base_cx - 78.0;
+        let base_right = base_cx + 78.0;
 
         match mode {
             CompactMode::Clock => {
                 let (hh, mm, _, _, wd) = local_time_parts();
                 let tstr = format!("{:02}:{:02}", hh, mm);
-                p.text(tstr, left, body.y + 7.5, 15.5, 22.0, true, TEXT, 74.0, 0);
+                p.text(tstr, base_left, base_row.y + 7.5, 15.5, 22.0, true, TEXT, 74.0, 0);
                 let (_, _, mo, day, _) = local_time_parts();
                 let wd_name = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
                     .get(wd as usize)
                     .unwrap_or(&"周六");
                 p.text(
                     format!("{}/{} {}", mo, day, wd_name),
-                    right - 10.0,
-                    body.y + 10.5,
+                    base_right - 10.0,
+                    base_row.y + 10.5,
                     11.5,
                     16.0,
                     false,
@@ -2274,12 +2386,12 @@ impl Ui {
                 );
                 if self.unread_wechat > 0 {
                     // 微信未读：小绿点（颜色与消息预览图标一致）
-                    p.rect(Rect::new(cx + 72.0, cy - 3.0, 6.0, 6.0), WECHAT, 3.0);
+                    p.rect(Rect::new(base_cx + 72.0, base_cy - 3.0, 6.0, 6.0), WECHAT, 3.0);
                 }
                 if self.stash_count > 0 {
                     // 收起的胶囊右侧小状态点，表示暂存架有内容
                     p.rect(
-                        Rect::new(cx + 84.0, cy - 2.5, 5.0, 5.0),
+                        Rect::new(base_cx + 84.0, base_cy - 2.5, 5.0, 5.0),
                         ACCENT_SOFT,
                         2.5,
                     );
@@ -2295,18 +2407,18 @@ impl Ui {
                     };
                     let name = truncate_chars(&d.name, 16);
                     // 左侧小圆点 + 文件名
-                    p.rect(Rect::new(body.x + 14.0, cy - 3.0, 6.0, 6.0), ACCENT, 3.0);
-                    p.text(name, body.x + 26.0, body.y + 9.0, 11.5, 16.0, false, TEXT, 98.0, 0);
+                    p.rect(Rect::new(base_row.x + 14.0, base_cy - 3.0, 6.0, 6.0), ACCENT, 3.0);
+                    p.text(name, base_row.x + 26.0, base_row.y + 9.0, 11.5, 16.0, false, TEXT, 98.0, 0);
                     let pct = if d.total > 0 {
                         format!("{:.0}%", frac * 100.0)
                     } else {
                         "下载中".to_string()
                     };
-                    p.text(pct, right, body.y + 9.0, 11.5, 16.0, true, TEXT, 48.0, 2);
+                    p.text(pct, base_right, base_row.y + 9.0, 11.5, 16.0, true, TEXT, 48.0, 2);
                     // 底部进度条
-                    let track_x = body.x + 14.0;
-                    let track_w = body.w - 28.0;
-                    let track_y = body.y + body.h - 8.0;
+                    let track_x = base_row.x + 14.0;
+                    let track_w = base_row.w - 28.0;
+                    let track_y = base_row.y + base_row.h - 8.0;
                     p.rect(Rect::new(track_x, track_y, track_w, 3.0), [255, 255, 255, 46], 1.5);
                     if d.total > 0 {
                         let fw = (track_w * frac).max(3.0);
@@ -2328,7 +2440,7 @@ impl Ui {
                 }
             }
             CompactMode::Music => {
-                self.paint_compact_music(&mut p, body, now, media, lyrics, cover);
+                self.paint_compact_music(&mut p, &base_row, now, media, lyrics, cover);
             }
             CompactMode::DragOpen => {
                 let op = self.box_open.x.clamp(0.0, 1.0);
@@ -2520,30 +2632,67 @@ impl Ui {
                 }
             }
             CompactMode::Message => {
-                self.paint_compact_message(&mut p, body, now);
+                self.paint_compact_message(&mut p, body, false, now);
             }
+        }
+        if stacked_msg {
+            // 向上多出的预览行：微信新消息（悬停时在消息区下方展开正文，底部基础行保持不动）
+            self.paint_compact_message(&mut p, body, true, now);
         }
     }
 
     // ─────────────── 收起态微信消息预览 ───────────────
 
-    fn paint_compact_message(&self, p: &mut Painter, body: &Rect, now: f64) {
+    fn paint_compact_message(&self, p: &mut Painter, body: &Rect, stacked: bool, now: f64) {
         let Some(msg) = self.msg.as_ref() else {
             return;
         };
-        let cy = body.y + COMPACT_H * 0.5;
+
+        // 布局：
+        // - 单行消息：头部占顶部 36px，悬停正文在下方，岛体向下/向上长出 MSG_DETAIL_H；
+        // - 叠层消息：底部基础行固定不动，新增的 36px 预览行贴在基础行上方（底边吸附时岛体向上延长一倍），
+        //   悬停时正文继续在预览行与基础行之间展开，岛体再向上长高。
+        let is_top_edge = self.edge == Edge::Top;
+        let mut header_cy = body.y + COMPACT_H * 0.5;
+        let mut reveal = 1.0f32;
+        let mut detail_top = body.y + COMPACT_H;
+        let detail_avail;
+        if stacked {
+            let open_extra = (body.h - COMPACT_H).clamp(0.0, COMPACT_H);
+            reveal = smoothstep(24.0, 36.0, open_extra);
+            if is_top_edge {
+                header_cy = body.y + COMPACT_H + open_extra * 0.5;
+                detail_top = body.y + COMPACT_H * 2.0;
+            } else {
+                header_cy = body.y + open_extra * 0.5;
+                detail_top = body.y + COMPACT_H;
+            }
+            let raw = (body.h - COMPACT_H * 2.0).clamp(0.0, MSG_DETAIL_H);
+            // 叠入时的弹簧轻微过冲不应误触发正文；悬停结束后的回缩保留正文随高度收起
+            detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
+        } else {
+            let raw = (body.h - COMPACT_H).clamp(0.0, MSG_DETAIL_H);
+            detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
+        }
+        if reveal <= 0.01 {
+            return;
+        }
+
+        let saved_alpha = p.alpha;
+        p.alpha = saved_alpha * reveal;
+
         let head_right = body.x + body.w - 12.0;
         let title_x = body.x + 42.0;
 
         // 左侧微信绿色圆形图标
-        let cr = Rect::new(body.x + 10.0, cy - 12.0, 24.0, 24.0);
+        let cr = Rect::new(body.x + 10.0, header_cy - 12.0, 24.0, 24.0);
         p.rect(cr, WECHAT, 12.0);
         let on_wechat = if p.theme == ThemeKind::Create {
             CR_CREAM
         } else {
             [255, 255, 255, 255]
         };
-        p.icon("\u{E8BD}", cr.cx(), cy - 0.5, 13.0, on_wechat);
+        p.icon("\u{E8BD}", cr.cx(), header_cy - 0.5, 13.0, on_wechat);
 
         // 右侧：时间 + 未读总数 pill
         let stamp = if msg.time > 0.0 { msg.time } else { now };
@@ -2551,7 +2700,7 @@ impl Ui {
         p.text(
             format!("{:02}:{:02}", hh, mm),
             head_right,
-            body.y + 10.0,
+            header_cy - 8.0,
             11.0,
             16.0,
             false,
@@ -2568,9 +2717,9 @@ impl Ui {
                 unread_total.to_string()
             };
             let pill_w = (estimate_text_width(&txt, 10.0) + 11.0).max(18.0);
-            let pill = Rect::new(cursor_right - pill_w, cy - 8.5, pill_w, 17.0);
+            let pill = Rect::new(cursor_right - pill_w, header_cy - 8.5, pill_w, 17.0);
             p.rect(pill, WECHAT, 8.5);
-            p.text(txt, pill.cx(), cy - 6.5, 10.0, 13.0, true, on_wechat, pill_w, 1);
+            p.text(txt, pill.cx(), header_cy - 6.5, 10.0, 13.0, true, on_wechat, pill_w, 1);
             cursor_right = pill.x - 7.0;
         }
 
@@ -2591,12 +2740,12 @@ impl Ui {
         };
         let shown = truncate_to_width(&title, 12.5, title_limit);
         let shown_w = estimate_text_width(&shown, 12.5);
-        p.text(&shown, title_x, body.y + 8.0, 12.5, 18.0, true, TEXT, title_limit, 0);
+        p.text(&shown, title_x, header_cy - 10.0, 12.5, 18.0, true, TEXT, title_limit, 0);
         if show_app {
             p.text(
                 " · 微信",
                 title_x + shown_w + 1.0,
-                body.y + 9.5,
+                header_cy - 8.5,
                 11.0,
                 16.0,
                 false,
@@ -2605,15 +2754,19 @@ impl Ui {
                 0,
             );
         }
+        p.alpha = saved_alpha;
 
-        // 悬停展开的正文块（高度弹簧长到 36 + MSG_DETAIL_H）
-        let op = ((body.h - COMPACT_H) / MSG_DETAIL_H).clamp(0.0, 1.0);
-        if op > 0.02 {
+        // 悬停展开的正文块
+        if detail_avail > 18.0 {
+            let op = smoothstep(0.0, 1.0, (detail_avail / MSG_DETAIL_H).clamp(0.0, 1.0));
+            if op <= 0.01 {
+                return;
+            }
             let box_r = Rect::new(
                 body.x + 10.0,
-                body.y + COMPACT_H + 4.0,
+                detail_top + 4.0,
                 body.w - 20.0,
-                (body.h - COMPACT_H - 11.0).max(24.0),
+                (detail_avail - 11.0).max(1.0),
             );
             if p.theme == ThemeKind::Create {
                 p.rect_border(
@@ -2630,12 +2783,13 @@ impl Ui {
                     12.0,
                 );
             }
+            let clip = [box_r.x + 1.0, box_r.y + 1.0, (box_r.w - 2.0).max(1.0), (box_r.h - 2.0).max(1.0)];
             let label_col = if p.theme == ThemeKind::Create {
                 with_a(CR_INK2, (255.0 * op).min(255.0) as u8)
             } else {
                 [246, 250, 255, (190.0 * op) as u8]
             };
-            p.text(
+            p.text_clipped(
                 "消息内容",
                 box_r.x + 10.0,
                 box_r.y + 6.0,
@@ -2645,13 +2799,14 @@ impl Ui {
                 label_col,
                 120.0,
                 0,
+                clip,
             );
             let link_col = if p.theme == ThemeKind::Create {
                 with_a(CR_COPPER, (255.0 * op).min(255.0) as u8)
             } else {
                 [121, 216, 255, (225.0 * op) as u8]
             };
-            p.text(
+            p.text_clipped(
                 "点击打开微信",
                 box_r.x + box_r.w - 10.0,
                 box_r.y + 6.0,
@@ -2661,6 +2816,7 @@ impl Ui {
                 link_col,
                 110.0,
                 2,
+                clip,
             );
             let detail = msg.detail_text();
             let text_w = box_r.w - 20.0;
@@ -2671,7 +2827,7 @@ impl Ui {
             };
             let lines = wrap_text_lines(&detail, 12.0, text_w, 4);
             for (i, line) in lines.iter().enumerate() {
-                p.text(
+                p.text_clipped(
                     line,
                     box_r.x + 10.0,
                     box_r.y + 25.0 + i as f32 * 18.0,
@@ -2681,6 +2837,7 @@ impl Ui {
                     body_col,
                     text_w,
                     0,
+                    clip,
                 );
             }
         }
@@ -4983,6 +5140,160 @@ mod tests {
             &controls,
         );
         assert!(ui.expanded_target, "移回歌词区域停留后应正常展开");
+    }
+
+    #[test]
+    fn stacked_message_doubles_height_above_playing_music() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        ui.set_compact_view(CompactView::Music);
+        let media = MediaSnapshot {
+            has_session: true,
+            title: "测试歌曲".into(),
+            artist: "测试歌手".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        ui.tick(0.016, t0, None, &[], 0, &media, None, 0.0, &controls);
+        let before = ui.body_rect();
+        assert!((before.h - COMPACT_H).abs() < 1.0);
+        let bottom_before = before.y + before.h;
+
+        let msg = WeChatMessage {
+            chat: "测试群".into(),
+            text: "新消息".into(),
+            unread: 2,
+            ..Default::default()
+        };
+        ui.on_wechat_message(msg, t0);
+        assert!(ui.msg_stacked, "放歌时的新消息应叠在音乐胶囊上方");
+        ui.tick(0.016, t0, None, &[], 0, &media, None, 0.0, &controls);
+        assert!(
+            (ui.sh.target - COMPACT_H * 2.0).abs() < 0.5,
+            "目标高度应向上延长一倍"
+        );
+        // 推进弹簧让岛体长到 72
+        for i in 1..=70 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let stacked = ui.body_rect();
+        assert!(stacked.h > COMPACT_H * 2.0 - 1.5 && stacked.h < COMPACT_H * 2.0 + 3.0);
+        assert!(
+            ((stacked.y + stacked.h) - bottom_before).abs() < 0.8,
+            "底边吸附时岛体应向上延长，底边保持不动"
+        );
+        // 上方预览行属于消息区，下方基础行仍属于音乐胶囊
+        let top_pt = (stacked.cx(), stacked.y + COMPACT_H * 0.5);
+        let base_row = ui.compact_base_row(&stacked, true);
+        let base_pt = (stacked.cx(), base_row.cy());
+        assert!(ui.msg_clickable(top_pt.0, top_pt.1, &[]));
+        assert!(!ui.msg_clickable(base_pt.0, base_pt.1, &[]));
+
+        // 悬停消息预览区：正文继续展开，悬停区稳定不抖动
+        for i in 0..45 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(1200 + i * 16),
+                Some(top_pt),
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        assert!(ui.msg_hover);
+        assert!(ui.sh.target > COMPACT_H * 2.0 + MSG_DETAIL_H - 0.5);
+        let hovered = ui.body_rect();
+        assert!(hovered.h > COMPACT_H * 2.0 + MSG_DETAIL_H - 4.0);
+        assert!((hovered.y + hovered.h - bottom_before).abs() < 0.8);
+
+        ui.dismiss_msg_preview();
+        for i in 0..80 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(2000 + i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let after = ui.body_rect();
+        assert!((after.h - COMPACT_H).abs() < 1.5, "消息收起后回到单行高度");
+        assert_eq!(ui.compact_view, CompactView::Music, "底部音乐视图保留");
+    }
+
+    #[test]
+    fn media_starting_during_single_message_stacks_into_extra_row() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        let media = MediaSnapshot {
+            has_session: true,
+            title: "视频标题".into(),
+            artist: "up主".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        ui.tick(0.016, t0, None, &[], 0, &media, None, 0.0, &controls);
+        ui.on_wechat_message(
+            WeChatMessage {
+                chat: "测试".into(),
+                text: "来了".into(),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert!(!ui.msg_stacked, "空闲时钟态下消息仍是单行卡片");
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(16),
+            None,
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        assert!(!ui.msg_stacked);
+        assert!((ui.sh.target - COMPACT_H).abs() < 0.5);
+
+        // 媒体开始播放：底部切到媒体胶囊，消息自动叠到上方
+        ui.set_compact_view(CompactView::Music);
+        ui.tick(
+            0.016,
+            t0 + Duration::from_millis(32),
+            None,
+            &[],
+            0,
+            &media,
+            None,
+            0.0,
+            &controls,
+        );
+        assert!(ui.msg_stacked, "新媒体预览到来后应与消息形成叠层");
+        assert!((ui.sh.target - COMPACT_H * 2.0).abs() < 0.5);
     }
 
     #[test]
