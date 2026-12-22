@@ -215,14 +215,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             return vec4<f32>(frame * line_a, line_a);
         }
         let d = max(-sd, 0.0);
-        var col = select(
-            vec3<f32>(228.0, 204.0, 169.0) / 255.0, // 羊皮纸 #e4cca9
-            copper,
-            in_stub,
-        );
-        // 内侧 1px 奶油细线（距边 3.5px），构成极细双线框
+        let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // 羊皮纸 #e4cca9
+        var col = select(paper, copper, in_stub);
+        // 内侧细线：存根保留奶油描边；右侧灵动岛/主面板改成和岛身一致的羊皮纸色（不再露出白线）
         let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
-        col = mix(col, cream, inner_line);
+        let inner_col = select(paper, cream, in_stub);
+        col = mix(col, inner_col, inner_line);
         // 主描边：右侧灵动岛取存根的紫铜红；存根保持原来的黑色外框。
         let primary = select(copper, dark, in_stub);
         let edge_w = select(2.6, 1.15, in_stub);
