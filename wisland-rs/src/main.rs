@@ -1839,36 +1839,85 @@ fn build_tray() -> Option<TrayIcon> {
 
 fn make_tray_icon() -> Option<tray_icon::Icon> {
     let n = 32usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let fx = (x as f32 + 0.5) / n as f32;
-            let fy = (y as f32 + 0.5) / n as f32;
-            // 圆角矩形 SDF
-            let px = (fx - 0.5) * 2.0;
-            let py = (fy - 0.5) * 2.0;
-            let half = 0.82f32;
-            let r = 0.42f32;
-            let qx = (px.abs() - half + r).max(0.0);
-            let qy = (py.abs() - half + r).max(0.0);
-            let sd = (qx * qx + qy * qy).sqrt() + (px.abs() - half + r).max(py.abs() - half + r).min(0.0) - r;
-            let a = (0.5 - sd * 10.0).clamp(0.0, 1.0);
-            if a <= 0.0 {
-                continue;
+    let rgba = ticket_icon_rgba(n);
+    tray_icon::Icon::from_rgba(rgba, n as u32, n as u32).ok()
+}
+
+/// 托盘 / 任务栏图标：收起态灵动岛（车票）色块版，无文字。
+/// 与 `assets/wisland.ico` 使用同一套几何和 Create 色板：
+/// 深色外沿 + 紫铜存根（奶油内线）+ 羊皮纸主岛（铜边、奶油内线），拼接线上下各一个小凹口。
+fn ticket_icon_rgba(n: usize) -> Vec<u8> {
+    const BLACK: [f32; 3] = [16.0, 12.0, 10.0];
+    const COPPER: [f32; 3] = [135.0, 90.0, 77.0];
+    const CREAM: [f32; 3] = [251.0, 243.0, 223.0];
+    const PAPER: [f32; 3] = [228.0, 204.0, 169.0];
+    // 256 单位画布上的车票几何
+    let (x0, x1, y0, y1) = (10.0f32, 246.0f32, 74.0f32, 182.0f32);
+    let seam = 82.0f32;
+    let rn = 11.0f32;
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hw = (x1 - x0) * 0.5;
+    let hh = (y1 - y0) * 0.5;
+    let rr = 27.0f32;
+    let round_rect_sdf = |x: f32, y: f32| -> f32 {
+        let qx = (x - cx).abs() - (hw - rr);
+        let qy = (y - cy).abs() - (hh - rr);
+        let ax = qx.max(0.0);
+        let ay = qy.max(0.0);
+        (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rr
+    };
+    let ss = 4usize;
+    let sn = n * ss;
+    let mut out = vec![0u8; n * n * 4];
+    for py in 0..n {
+        for px in 0..n {
+            let mut sum = [0.0f32; 3];
+            let mut count = 0u32;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let x = ((px * ss + sx) as f32 + 0.5) * (256.0 / sn as f32);
+                    let y = ((py * ss + sy) as f32 + 0.5) * (256.0 / sn as f32);
+                    let mut d = round_rect_sdf(x, y);
+                    // 拼接线上下两个内凹小圆缺口
+                    d = d.max(-((x - seam).hypot(y - y0) - rn));
+                    d = d.max(-((x - seam).hypot(y - y1) - rn));
+                    if d > 0.0 {
+                        continue;
+                    }
+                    let depth = -d;
+                    let col = if depth < 6.0 {
+                        BLACK
+                    } else if x < seam {
+                        if (11.0..14.0).contains(&depth) {
+                            CREAM
+                        } else {
+                            COPPER
+                        }
+                    } else if depth < 11.0 {
+                        COPPER
+                    } else if depth < 14.0 {
+                        CREAM
+                    } else {
+                        PAPER
+                    };
+                    sum[0] += col[0];
+                    sum[1] += col[1];
+                    sum[2] += col[2];
+                    count += 1;
+                }
             }
-            // 蓝青渐变 + 顶部高光
-            let t = (fy * 0.75 + fx * 0.25).clamp(0.0, 1.0);
-            let rr = (118.0 * (1.0 - t) + 54.0 * t) as u8;
-            let gg = (218.0 * (1.0 - t) + 124.0 * t) as u8;
-            let bb = 255u8;
-            let i = (y * n + x) * 4;
-            rgba[i] = rr;
-            rgba[i + 1] = gg;
-            rgba[i + 2] = bb;
-            rgba[i + 3] = (a * 255.0) as u8;
+            let i = (py * n + px) * 4;
+            if count > 0 {
+                let f = count as f32;
+                out[i] = (sum[0] / f).round() as u8;
+                out[i + 1] = (sum[1] / f).round() as u8;
+                out[i + 2] = (sum[2] / f).round() as u8;
+                out[i + 3] = ((count as f32 / (ss * ss) as f32) * 255.0).round() as u8;
+            }
         }
     }
-    tray_icon::Icon::from_rgba(rgba, n as u32, n as u32).ok()
+    out
 }
 
 fn copy_to_clipboard(text: &str) {
@@ -1900,5 +1949,23 @@ fn main() {
     let mut app = App { state: None };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[wisland] 事件循环异常退出: {e}");
+    }
+}
+#[cfg(test)]
+mod tray_icon_tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_is_textless_ticket_blocks() {
+        let rgba = ticket_icon_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let px = |x: usize, y: usize| {
+            let i = (y * 32 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(px(0, 0)[3], 0, "画布外应透明，不再有旧版深色方底");
+        assert_eq!(px(5, 16), [135, 90, 77, 255], "左侧应为紫铜存根色块");
+        assert_eq!(px(21, 16), [228, 204, 169, 255], "右侧应为羊皮纸主岛色块");
+        assert_eq!(px(10, 9)[3], 0, "拼接线顶部应留出内凹缺口");
     }
 }
