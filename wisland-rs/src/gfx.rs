@@ -207,23 +207,30 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                 in_stub = select(p.y > u.seam.y, p.y < u.seam.y, u.seam.y < 0.0);
             }
         }
-        // 灵动岛与存根统一使用黑色外描边（内侧保留 1px 奶油细线），两者轮廓高度完全一致。
-        let frame = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // 紫铜红 #875a4d（存根底色）
+        // 最外沿统一黑色描边：灵动岛与存根的外轮廓高度保持一致。
+        let frame = dark;
         if (sd >= 1.0) {
             return vec4<f32>(frame * line_a, line_a);
         }
         let d = max(-sd, 0.0);
         var col = select(
             vec3<f32>(228.0, 204.0, 169.0) / 255.0, // 羊皮纸 #e4cca9
-            vec3<f32>(135.0, 90.0, 77.0) / 255.0,   // 紫铜红 #875a4d
+            copper,
             in_stub,
         );
         // 内侧 1px 奶油细线（距边 3.5px），构成极细双线框
         let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
         col = mix(col, cream, inner_line);
-        // 1px 外框压在边界内侧
-        let edge = clamp(1.15 - d, 0.0, 1.0);
-        col = mix(col, frame, edge);
+        // 主描边：右侧灵动岛取存根的紫铜红；存根保持原来的黑色外框。
+        let primary = select(copper, dark, in_stub);
+        let edge_w = select(2.0, 1.15, in_stub);
+        let edge = clamp(edge_w - d, 0.0, 1.0);
+        col = mix(col, primary, edge);
+        // 右侧灵动岛最外沿保留一圈细黑边，与存根的黑色外轮廓对齐高度。
+        let hair = select(clamp(0.55 - d, 0.0, 1.0), 0.0, in_stub);
+        col = mix(col, dark, hair);
         let body = vec4<f32>(col, 1.0);
         let outside = vec4<f32>(frame * line_a, line_a);
         return mix(outside, body, mask);
