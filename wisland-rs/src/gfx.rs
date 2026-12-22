@@ -185,13 +185,21 @@ fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>) -> f32 {
     return sd;
 }
 
-// 炎热天气：右上角烧掉一块的纸片缺口（几个圆并集形成不规则焦边，保持硬边平涂）。
+// 平滑并集：让烧毁缺口由几块圆弧自然融合成一条连续柔和的不规则焦边
+fn smin_fx(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// 炎热天气：右上角烧掉一块的纸片缺口（多圆平滑并集，边缘没有生硬折角）
 fn fx_burn_sdf(p: vec2<f32>, b: vec2<f32>, sc: f32) -> f32 {
     let c1 = length(p - vec2<f32>(b.x - 19.0 * sc, -b.y + 4.0 * sc)) - 18.0 * sc;
-    let c2 = length(p - vec2<f32>(b.x - 31.0 * sc, -b.y + 4.0 * sc)) - 8.0 * sc;
-    let c3 = length(p - vec2<f32>(b.x - 5.0 * sc,  -b.y + 21.0 * sc)) - 9.0 * sc;
-    let c4 = length(p - vec2<f32>(b.x - 27.0 * sc, -b.y + 15.0 * sc)) - 7.5 * sc;
-    return min(min(c1, c2), min(c3, c4));
+    let c2 = length(p - vec2<f32>(b.x - 32.0 * sc, -b.y + 5.0 * sc)) - 9.0 * sc;
+    let c3 = length(p - vec2<f32>(b.x - 5.0 * sc,  -b.y + 21.0 * sc)) - 9.5 * sc;
+    let c4 = length(p - vec2<f32>(b.x - 26.0 * sc, -b.y + 15.0 * sc)) - 8.0 * sc;
+    let m1 = smin_fx(c1, c2, 9.0 * sc);
+    let m2 = smin_fx(m1, c3, 8.0 * sc);
+    return smin_fx(m2, c4, 7.0 * sc);
 }
 
 // 天气特效辅助：确定性伪随机
@@ -411,6 +419,155 @@ fn box_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, aa: f32) -> f32
     return cx * cy;
 }
 
+// 烧焦渐变：从焦黑 → 焦褐 → 余烬暖红 → 烤黄 → 羊皮纸，连续柔和衔接
+fn heat_scorch_palette(t: f32, glow: f32) -> vec3<f32> {
+    let c0 = vec3<f32>(18.0, 13.0, 11.0) / 255.0;
+    let c1 = vec3<f32>(50.0, 31.0, 28.0) / 255.0;
+    let c2 = vec3<f32>(103.0, 56.0, 44.0) / 255.0;
+    let c3 = mix(
+        vec3<f32>(134.0, 58.0, 47.0) / 255.0,
+        vec3<f32>(214.0, 112.0, 64.0) / 255.0,
+        glow,
+    );
+    let c4 = vec3<f32>(194.0, 142.0, 86.0) / 255.0;
+    let c5 = vec3<f32>(228.0, 200.0, 156.0) / 255.0;
+    let tt = clamp(t, 0.0, 1.0);
+    if (tt < 0.16) {
+        return mix(c0, c1, smoothstep(0.0, 0.16, tt));
+    }
+    if (tt < 0.34) {
+        return mix(c1, c2, smoothstep(0.16, 0.34, tt));
+    }
+    if (tt < 0.54) {
+        return mix(c2, c3, smoothstep(0.34, 0.54, tt));
+    }
+    if (tt < 0.75) {
+        return mix(c3, c4, smoothstep(0.54, 0.75, tt));
+    }
+    return mix(c4, c5, smoothstep(0.75, 1.0, tt));
+}
+
+// 非预乘颜色盖到预乘底色上
+fn premul_over(bg: vec4<f32>, col: vec3<f32>, a: f32) -> vec4<f32> {
+    let aa = clamp(a, 0.0, 1.0);
+    return vec4<f32>(col * aa + bg.rgb * (1.0 - aa), aa + bg.a * (1.0 - aa));
+}
+
+// 灰烬碎片：一端略窄、两角带缺口的斜方小片，随旋转角翻飞
+fn ash_flake_cov(dx: f32, dy: f32, rot: f32, half_len: f32, half_wid: f32, aa: f32) -> f32 {
+    let c = cos(rot);
+    let s = sin(rot);
+    let lx = dx * c + dy * s;
+    let ly = -dx * s + dy * c;
+    let ux = clamp(lx / max(half_len, 0.001), -1.0, 1.0);
+    let taper = 1.0 - 0.34 * ux;
+    let chip = 0.26 * half_wid * smoothstep(0.18, 0.95, abs(ux));
+    let wl = max(half_wid * taper - chip, 0.16 * half_wid);
+    let d = max(abs(lx) - half_len, abs(ly) - wl);
+    return clamp(0.5 - d / aa, 0.0, 1.0);
+}
+
+// 烧毁区的灰烬：从焦边不断升起/飘散的深灰纸灰与少量暖橙余烬，可飘出缺口到透明区域
+fn heat_ash_over(
+    bg_in: vec4<f32>,
+    p: vec2<f32>,
+    b: vec2<f32>,
+    sc: f32,
+    wt: f32,
+    fxk: f32,
+) -> vec4<f32> {
+    let px = p.x + b.x;
+    let py = p.y + b.y;
+    let w = 2.0 * b.x;
+    var bg = bg_in;
+    if (px < w - 88.0 * sc || py > 72.0 * sc) {
+        return bg;
+    }
+    let tau = 6.2831853;
+    let cyc = wt * 0.15915494; // 1 单位 = 30 秒；3600 秒 = 120，整循环无缝
+    for (var i = 0; i < 18; i = i + 1) {
+        let fi = f32(i);
+        let seed = fract(fi * 0.6180339 + 0.17 + 0.31 * hash11(fi * 1.73 + 0.4));
+        let spd = 6.0 + floor(hash11(fi * 2.17 + 0.9) * 4.999);
+        let age = fract(cyc * spd + seed);
+        let t = age * (30.0 / spd);
+        // 起火点沿右上角烧毁边缘的曲线分布
+        let u = fract(fi * 0.7548777 + 0.11 + 0.23 * hash11(fi * 4.11 + 0.7));
+        let b0 = vec2<f32>(w - 37.0 * sc, 0.0);
+        let b1 = vec2<f32>(w - 16.0 * sc, 3.0 * sc);
+        let b2 = vec2<f32>(w - 1.5 * sc, 27.0 * sc);
+        let rim = mix(mix(b0, b1, u), mix(b1, b2, u), u);
+        let jx = (hash11(fi * 6.31 + 1.7) - 0.5) * 4.6 * sc;
+        let jy = (hash11(fi * 8.17 + 2.3) - 0.5) * 3.6 * sc;
+        let base = rim + vec2<f32>(jx, jy);
+        let is_ember = hash11(fi * 17.3 + 2.7) > 0.78;
+        let wind_mul = select(4.8, 3.1, is_ember);
+        let rise_mul = select(1.0, 1.12, is_ember);
+        let wind_x = (hash11(fi * 9.37 + 0.2) - 0.35) * wind_mul;
+        let rise_v = -(2.4 + 3.0 * hash11(fi * 11.1 + 0.9)) * rise_mul;
+        let turb_f = 1.3 + 2.2 * hash11(fi * 12.7 + 0.4);
+        let phase = seed * tau * 3.0;
+        let flutter = (2.0 + 1.6 * hash11(fi * 14.3 + 1.1)) * sc
+            * (0.25 + 0.75 * age) * sin(t * turb_f + phase);
+        let x = base.x + wind_x * t * sc + flutter;
+        let y = base.y + rise_v * t * sc
+            + 1.0 * sc * (0.3 + 0.7 * age) * cos(t * turb_f * 0.8 + phase * 1.3);
+        let dx = px - x;
+        let dy = py - y;
+        if (abs(dx) > 10.0 * sc || abs(dy) > 10.0 * sc) {
+            continue;
+        }
+        let fade_in = smoothstep(0.0, 0.14, age);
+        let fade_out = 1.0 - smoothstep(0.68, 1.0, age);
+        let life_a = fade_in * fade_out;
+        if (life_a <= 0.001) {
+            continue;
+        }
+        let scale = (0.62 + 0.38 * smoothstep(0.0, 0.18, age))
+            * (1.0 - 0.30 * smoothstep(0.72, 1.0, age));
+        let rot0 = hash11(fi * 13.1 + 0.8) * tau;
+        let spin = (hash11(fi * 15.3 + 0.5) - 0.5) * 2.8;
+        let rot = rot0 + t * spin + 0.55 * sin(t * turb_f * 1.2 + phase);
+        let aa = 0.8 * sc;
+        if (is_ember) {
+            let cov = ash_flake_cov(dx, dy, rot, 1.15 * sc * scale, 0.72 * sc * scale, aa);
+            if (cov > 0.0) {
+                let glow = 0.55 + 0.45 * sin(t * 6.0 + phase);
+                let ecol = mix(
+                    vec3<f32>(168.0, 68.0, 42.0) / 255.0,
+                    vec3<f32>(255.0, 188.0, 102.0) / 255.0,
+                    glow,
+                );
+                bg = premul_over(bg, ecol, cov * life_a * 0.92 * fxk);
+            }
+        } else {
+            let cov = ash_flake_cov(
+                dx,
+                dy,
+                rot,
+                (1.9 + 2.7 * hash11(fi * 15.7 + 0.3)) * sc * scale,
+                (0.9 + 1.1 * hash11(fi * 16.9 + 1.9)) * sc * scale,
+                aa,
+            );
+            if (cov > 0.0) {
+                let ash_light = hash11(fi * 18.1 + 3.1);
+                let ash_base = mix(
+                    vec3<f32>(44.0, 40.0, 38.0) / 255.0,
+                    vec3<f32>(168.0, 158.0, 146.0) / 255.0,
+                    ash_light * 0.85,
+                );
+                let ash_dim = ash_base * (0.72 + 0.20 * sin(t * 2.2 + phase));
+                bg = premul_over(
+                    bg,
+                    ash_dim,
+                    cov * life_a * (0.70 + 0.18 * ash_light) * fxk,
+                );
+            }
+        }
+    }
+    return bg;
+}
+
 fn grad3(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
     if (t < 0.3) { return mix(a, b, t / 0.3); }
     if (t < 0.7) { return mix(b, c, (t - 0.3) / 0.4); }
@@ -452,8 +609,14 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // 紫铜红 #875a4d（存根底色）
         // 最外沿统一黑色描边：灵动岛与存根的外轮廓高度保持一致。
         let frame = dark;
+        let wt = u.fx_time.x * 0.20943951; // 30 秒一个基准周期，3600 秒整循环无缝
         if (sd >= 1.0) {
-            return vec4<f32>(frame * line_a, line_a);
+            let early = vec4<f32>(frame * line_a, line_a);
+            if (is_heat) {
+                // 缺口/面板外的透明区域也要能接住飘出来的灰烬
+                return heat_ash_over(early, p, u.half, sc, wt, fxk);
+            }
+            return early;
         }
         let d = max(-sd, 0.0);
         let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // 羊皮纸 #e4cca9
@@ -472,7 +635,6 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, dark, hair);
 
         // ── 天气特效（仅收起态时钟车票启用；全部按时间平滑动画）──
-        let wt = u.fx_time.x * 0.20943951; // 30 秒一个基准周期，3600 秒整循环无缝
         // 1) 雨天：几条奶油色 → 存根紫铜红的竖向渐变窄条
         if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
@@ -547,34 +709,24 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             col = snow_flake_anim(col, px, py, w, h, 0.70, 0.15, 2.8, 6.3, wt, sc, fxk, flake_hi, flake_mid);
             col = snow_flake_anim(col, px, py, w, h, 0.80, 0.78, 3.4, 4.2, wt, sc, fxk, flake_hi, flake_mid);
         }
-        // 3) 炎热：右上角烧成缺口，沿缺口留焦黑/焦褐/余烬/烤黄硬边，余烬缓慢呼吸发亮
+        // 3) 炎热：右上角烧成平滑缺口，沿缺口向纸面铺开连续焦黑→焦褐→余烬→烤黄渐变
         if (is_heat) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
-            if (px > 2.0 * u.half.x - 48.0 * sc && py < 40.0 * sc) {
-                let pulse = 0.5 + 0.5 * sin(wt * 8.0);
-                let ember_w = 5.3 + 0.35 * sin(wt * 8.0);
-                if (d < 2.4 * sc) {
-                    col = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
-                } else if (d < 4.2 * sc) {
-                    col = mix(
-                        vec3<f32>(74.0, 45.0, 49.0) / 255.0,
-                        vec3<f32>(92.0, 54.0, 50.0) / 255.0,
-                        pulse * 0.55,
-                    );
-                } else if (d < ember_w * sc) {
-                    col = mix(
-                        vec3<f32>(148.0, 62.0, 54.0) / 255.0,
-                        vec3<f32>(192.0, 96.0, 64.0) / 255.0,
-                        pulse,
-                    );
-                } else if (d < (ember_w + 1.7) * sc) {
-                    col = mix(
-                        vec3<f32>(200.0, 146.0, 86.0) / 255.0,
-                        vec3<f32>(226.0, 180.0, 106.0) / 255.0,
-                        pulse * 0.6,
-                    );
-                }
+            if (px > 2.0 * u.half.x - 72.0 * sc && py < 58.0 * sc) {
+                let bd = max(burn, 0.0);
+                // 焦痕宽度随位置轻微起伏，避免机械等宽
+                let char_w = (14.5
+                    + 1.9 * sin(px / sc * 0.11 + py / sc * 0.17 - 1.1)
+                    + 0.8 * sin(px / sc * 0.27 - py / sc * 0.13 + 2.3)) * sc;
+                let t = clamp(bd / max(char_w, 1.0), 0.0, 1.0);
+                // 余烬亮带沿焦边缓缓流动 + 整体轻微呼吸
+                let flow = 0.5 + 0.5 * sin(px / sc * 0.16 + py / sc * 0.10 - wt * 10.0);
+                let breath = 0.82 + 0.18 * sin(wt * 8.0);
+                let glow = clamp((0.28 + 0.72 * flow) * breath, 0.0, 1.0);
+                let scorch = heat_scorch_palette(t, glow);
+                let fade = 1.0 - smoothstep(0.84, 1.0, t);
+                col = mix(col, scorch, fade);
             }
         }
         // 4) 阴天/多云：底部几朵更大更圆润的半透明灰云，灰度各不相同，缓慢漂移浮动
@@ -647,7 +799,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 
         let body = vec4<f32>(col, 1.0);
         let outside = vec4<f32>(frame * line_a, line_a);
-        return mix(outside, body, mask);
+        var result = mix(outside, body, mask);
+        if (is_heat) {
+            // 烧毁区灰烬飘在纸面、缺口与面板外侧之上
+            result = heat_ash_over(result, p, u.half, sc, wt, fxk);
+        }
+        return result;
     }
 
     // 旧版三层半透明描边阴影：宽 24/14/6、alpha 4/7/12，整体下移 1.5px；逐层 SourceOver 叠加
