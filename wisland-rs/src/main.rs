@@ -650,9 +650,15 @@ impl App {
 
         // 天气快照：后台线程获取当前区县与天气状态，变化时写入 UI
         let wx = st.weather_service.snapshot();
-        if wx.place != st.ui.weather_place || wx.desc != st.ui.weather_desc {
+        if wx.place != st.ui.weather_place
+            || wx.desc != st.ui.weather_desc
+            || Some(wx.code) != st.ui.weather_code
+            || wx.temp_c != st.ui.weather_temp
+        {
             st.ui.weather_place = wx.place;
             st.ui.weather_desc = wx.desc;
+            st.ui.weather_code = Some(wx.code);
+            st.ui.weather_temp = wx.temp_c;
             st.wants_redraw = true;
         }
 

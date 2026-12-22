@@ -10,10 +10,14 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 const REFRESH_SECS: u64 = 900;
 const RETRY_SECS: u64 = 45;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WeatherSnapshot {
     pub place: String,
     pub desc: String,
+    /// WMO weather_code，用于选择天气图标与雨雪效果
+    pub code: i64,
+    /// 当前气温（摄氏度），用于判断炎热烧角效果
+    pub temp_c: Option<f32>,
 }
 
 pub struct WeatherService {
@@ -23,6 +27,13 @@ pub struct WeatherService {
 impl WeatherService {
     pub fn start(lat: Option<f64>, lon: Option<f64>, place: Option<String>) -> Self {
         let shared = Arc::new(Mutex::new(WeatherSnapshot::default()));
+        // 视觉验收用的隐藏开关：WISLAND_WEATHER_DEMO=rain|snow|hot|cloud|clear
+        if let Some(snap) = demo_snapshot() {
+            if let Ok(mut g) = shared.lock() {
+                *g = snap;
+            }
+            return Self { shared };
+        }
         let shared2 = shared.clone();
         let place_hint = place
             .map(|s| s.trim().to_string())
@@ -102,7 +113,35 @@ fn fetch(
     let cur = j.get("current").ok_or(())?;
     let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(3);
     let desc = wmo_desc(code).to_string();
-    Ok(WeatherSnapshot { place, desc })
+    let temp_c = cur
+        .get("temperature_2m")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    Ok(WeatherSnapshot {
+        place,
+        desc,
+        code,
+        temp_c,
+    })
+}
+
+fn demo_snapshot() -> Option<WeatherSnapshot> {
+    let mode = std::env::var("WISLAND_WEATHER_DEMO").ok()?;
+    let (desc, code, temp_c) = match mode.trim().to_ascii_lowercase().as_str() {
+        "rain" => ("小雨", 61, Some(12.0)),
+        "snow" => ("小雪", 71, Some(-4.0)),
+        "hot" => ("晴", 0, Some(36.0)),
+        "cloud" => ("阴", 3, Some(18.0)),
+        "fog" => ("雾", 45, Some(8.0)),
+        "clear" => ("晴", 0, Some(22.0)),
+        _ => return None,
+    };
+    Some(WeatherSnapshot {
+        place: "测试区".into(),
+        desc: desc.into(),
+        code,
+        temp_c,
+    })
 }
 
 fn ip_location(agent: &ureq::Agent) -> Result<(f64, f64), ()> {
