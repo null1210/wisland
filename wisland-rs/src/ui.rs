@@ -5364,26 +5364,6 @@ fn paint_home(
             Action::SnapEdgeCenter,
             false,
         ));
-        let (theme_desc, theme_btn, theme_target) = if self.theme == ThemeKind::Create {
-            (
-                "当前：Create · 羊皮纸 / 紫铜 / 黄铜",
-                "切回液态",
-                ThemeKind::Liquid,
-            )
-        } else {
-            (
-                "当前：液态玻璃 · 背景折射",
-                "切换到 Create",
-                ThemeKind::Create,
-            )
-        };
-        rows.push((
-            "界面主题",
-            theme_desc,
-            theme_btn,
-            Action::SetTheme(theme_target),
-            false,
-        ));
         rows.push((
             "检查更新",
             if self.update_status.is_empty() {
@@ -5406,7 +5386,7 @@ fn paint_home(
         let start_y = c.y + 34.0;
         let gap = 6.0;
         let n = rows.len() as f32;
-        // 5 行设置项压缩行高，保证完整放进固定高度面板
+        // 主题切换只在主页提供；设置页保持 4 项，按剩余高度自适应行高
         let row_h = (((c.h - 34.0 - gap * (n - 1.0)) / n).clamp(36.0, 48.0)).min(48.0);
         let compact_row = row_h < 44.0;
         for (i, (title, desc, btn, act, on)) in rows.iter().enumerate() {
