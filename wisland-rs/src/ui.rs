@@ -188,12 +188,15 @@ enum WeatherIconKind {
     Partly,
     Cloudy,
     Fog,
+    Haze,
     Rain,
+    Sleet,
     Snow,
+    Hail,
     Thunder,
 }
 
-/// 车票天气特效（同一时间只启用一种，优先级：雪 > 雨 > 炎热 > 雾 > 阴天）
+/// 车票天气特效（同一时间只启用一种，优先级：雪/雨雪/冰雹/雷暴/雨 > 炎热 > 雾/霾 > 阴天）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeatherFxKind {
     None,
@@ -202,6 +205,10 @@ enum WeatherFxKind {
     Heat,
     Cloudy,
     Fog,
+    Thunder,
+    Hail,
+    Sleet,
+    Haze,
 }
 
 impl WeatherFxKind {
@@ -213,6 +220,10 @@ impl WeatherFxKind {
             WeatherFxKind::Heat => 3.0,
             WeatherFxKind::Cloudy => 4.0,
             WeatherFxKind::Fog => 5.0,
+            WeatherFxKind::Thunder => 6.0,
+            WeatherFxKind::Hail => 7.0,
+            WeatherFxKind::Sleet => 8.0,
+            WeatherFxKind::Haze => 9.0,
         }
     }
 }
@@ -3222,6 +3233,20 @@ impl Ui {
     fn weather_icon_kind(&self) -> WeatherIconKind {
         let desc = self.weather_desc.trim();
         let code = self.weather_code.unwrap_or(-1);
+        // 雨夹雪 / 冻雨 / 冻毛毛雨：先于「雪」「雨」判断，避免被单边吞掉
+        let sleet = desc.contains("雨夹雪")
+            || desc.contains("雨雪")
+            || desc.contains("冻雨")
+            || desc.contains("冻毛毛雨")
+            || matches!(code, 56 | 57 | 66 | 67);
+        if sleet {
+            return WeatherIconKind::Sleet;
+        }
+        // 冰雹（含雷暴伴冰雹）：先于「雪」「雷」判断
+        let hail = desc.contains("雹") || matches!(code, 96 | 99);
+        if hail {
+            return WeatherIconKind::Hail;
+        }
         let snow = desc.contains("雪")
             || matches!(code, 71..=77 | 85 | 86);
         if snow {
@@ -3237,7 +3262,16 @@ impl Ui {
         if rain {
             return WeatherIconKind::Rain;
         }
-        let fog = desc.contains("雾") || desc.contains("霾") || matches!(code, 45 | 48);
+        // 霾 / 浮尘 / 扬沙 / 沙尘暴：先于「雾」判断，单独走尘雾图标与特效
+        let haze = desc.contains("霾")
+            || desc.contains("沙尘")
+            || desc.contains("浮尘")
+            || desc.contains("扬沙")
+            || desc.contains("尘暴");
+        if haze {
+            return WeatherIconKind::Haze;
+        }
+        let fog = desc.contains("雾") || matches!(code, 45 | 48);
         if fog {
             return WeatherIconKind::Fog;
         }
@@ -3270,7 +3304,10 @@ impl Ui {
         let icon = self.weather_icon_kind();
         match icon {
             WeatherIconKind::Snow => return WeatherFxKind::Snow,
-            WeatherIconKind::Rain | WeatherIconKind::Thunder => return WeatherFxKind::Rain,
+            WeatherIconKind::Sleet => return WeatherFxKind::Sleet,
+            WeatherIconKind::Hail => return WeatherFxKind::Hail,
+            WeatherIconKind::Thunder => return WeatherFxKind::Thunder,
+            WeatherIconKind::Rain => return WeatherFxKind::Rain,
             _ => {}
         }
         if self.weather_temp.map(|t| t >= 30.0).unwrap_or(false) {
@@ -3278,7 +3315,8 @@ impl Ui {
         }
         match icon {
             WeatherIconKind::Fog => WeatherFxKind::Fog,
-            WeatherIconKind::Cloudy => WeatherFxKind::Cloudy,
+            WeatherIconKind::Haze => WeatherFxKind::Haze,
+            WeatherIconKind::Cloudy | WeatherIconKind::Partly => WeatherFxKind::Cloudy,
             _ => WeatherFxKind::None,
         }
     }
@@ -6052,6 +6090,36 @@ const ICON_THUNDER: [&str; 12] = [
     "..YYY.......",
 ];
 
+const ICON_HAIL: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "..BB..BB....",
+    "..BB..BB....",
+    "............",
+];
+
+const ICON_SLEET: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    ".B...W...B..",
+    ".B..WWW..B..",
+    ".B...W...B..",
+];
+
 const ICON_FOG: [&str; 12] = [
     "............",
     "....KKKK....",
@@ -6067,14 +6135,32 @@ const ICON_FOG: [&str; 12] = [
     "..BBBBBBBB..",
 ];
 
+const ICON_HAZE: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KYYYYK...",
+    "..KYYLLYYK..",
+    "..KYYYYYYK..",
+    "...KYYYYK...",
+    "....KKKK....",
+    ".GGGGGGGGGG.",
+    "GGGGGGGGGGGG",
+    "..GGGGGGGG..",
+    "............",
+    "............",
+];
+
 fn weather_icon_sprite(kind: WeatherIconKind) -> &'static [&'static str; 12] {
     match kind {
         WeatherIconKind::Clear => &ICON_SUN,
         WeatherIconKind::Partly => &ICON_PARTLY,
         WeatherIconKind::Cloudy => &ICON_CLOUDY,
         WeatherIconKind::Fog => &ICON_FOG,
+        WeatherIconKind::Haze => &ICON_HAZE,
         WeatherIconKind::Rain => &ICON_RAIN,
+        WeatherIconKind::Sleet => &ICON_SLEET,
         WeatherIconKind::Snow => &ICON_SNOW,
+        WeatherIconKind::Hail => &ICON_HAIL,
         WeatherIconKind::Thunder => &ICON_THUNDER,
     }
 }
@@ -6627,7 +6713,27 @@ mod tests {
         ui.weather_desc = "雷暴".into();
         ui.weather_code = Some(95);
         assert_eq!(ui.weather_icon_kind(), WeatherIconKind::Thunder);
-        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Rain);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Thunder);
+
+        ui.weather_desc = "雷暴伴冰雹".into();
+        ui.weather_code = Some(96);
+        assert_eq!(ui.weather_icon_kind(), WeatherIconKind::Hail);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Hail);
+
+        ui.weather_desc = "雨夹雪".into();
+        ui.weather_code = Some(66);
+        assert_eq!(ui.weather_icon_kind(), WeatherIconKind::Sleet);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Sleet);
+
+        ui.weather_desc = "霾".into();
+        ui.weather_code = Some(45);
+        assert_eq!(ui.weather_icon_kind(), WeatherIconKind::Haze);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Haze);
+
+        ui.weather_desc = "晴间多云".into();
+        ui.weather_code = Some(1);
+        assert_eq!(ui.weather_icon_kind(), WeatherIconKind::Partly);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Cloudy);
 
         ui.weather_desc = "晴".into();
         ui.weather_code = Some(0);
@@ -6715,8 +6821,11 @@ mod tests {
             WeatherIconKind::Partly,
             WeatherIconKind::Cloudy,
             WeatherIconKind::Fog,
+            WeatherIconKind::Haze,
             WeatherIconKind::Rain,
+            WeatherIconKind::Sleet,
             WeatherIconKind::Snow,
+            WeatherIconKind::Hail,
             WeatherIconKind::Thunder,
         ] {
             let sprite = weather_icon_sprite(kind);

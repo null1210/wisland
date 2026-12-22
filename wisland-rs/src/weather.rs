@@ -27,7 +27,7 @@ pub struct WeatherService {
 impl WeatherService {
     pub fn start(lat: Option<f64>, lon: Option<f64>, place: Option<String>) -> Self {
         let shared = Arc::new(Mutex::new(WeatherSnapshot::default()));
-        // 视觉验收用的隐藏开关：WISLAND_WEATHER_DEMO=rain|snow|hot|cloud|clear
+        // 视觉验收用的隐藏开关：WISLAND_WEATHER_DEMO=rain|snow|hot|cloud|clear|fog|thunder|hail|sleet|haze|dust|partly
         if let Some(snap) = demo_snapshot() {
             if let Ok(mut g) = shared.lock() {
                 *g = snap;
@@ -134,6 +134,12 @@ fn demo_snapshot() -> Option<WeatherSnapshot> {
         "cloud" => ("阴", 3, Some(18.0)),
         "fog" => ("雾", 45, Some(8.0)),
         "clear" => ("晴", 0, Some(22.0)),
+        "thunder" => ("雷暴", 95, Some(19.0)),
+        "hail" => ("雷暴伴冰雹", 96, Some(15.0)),
+        "sleet" => ("雨夹雪", 66, Some(0.5)),
+        "haze" => ("霾", 45, Some(21.0)),
+        "dust" => ("扬沙", 45, Some(24.0)),
+        "partly" => ("晴间多云", 1, Some(21.0)),
         _ => return None,
     };
     Some(WeatherSnapshot {

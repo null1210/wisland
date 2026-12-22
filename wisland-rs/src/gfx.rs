@@ -334,6 +334,94 @@ fn rain_strip(
     return mix(bg, strip, aa);
 }
 
+// 冰雹：3×3 像素格冰粒匀速下落；左上高光、右下冷影，出底后从顶部重新落入。
+fn hail_stone(
+    bg: vec3<f32>,
+    px: f32,
+    py: f32,
+    w: f32,
+    h: f32,
+    cx01: f32,
+    phase01: f32,
+    wt: f32,
+    sc: f32,
+    fxk: f32,
+    hi: vec3<f32>,
+    mid: vec3<f32>,
+    sh: vec3<f32>,
+) -> vec3<f32> {
+    let cell = 2.0 * sc;
+    let gc = floor(px / cell);
+    let gr = floor(py / cell);
+    let total_cols = w / cell;
+    let total_rows = h / cell;
+    let center = round(cx01 * total_cols);
+    let span = total_rows + 4.0;
+    let ts = wt * 4.7746483;
+    let speed = 9.0 + 4.0 * fract(cx01 * 5.77 + 0.31); // 每粒 9–13 格/秒，比雨滴更快
+    let raw = phase01 * span + speed * ts;
+    let pos = floor(raw - floor(raw / span) * span);
+    let top = pos - 3.0;
+    let dx = gc - center;
+    let dy = gr - top;
+    if (dx < 0.0 || dx > 2.0 || dy < 0.0 || dy > 2.0) {
+        return bg;
+    }
+    var pc = mid;
+    if (dx == 0.0 && dy == 0.0) {
+        pc = hi;
+    } else if (dy == 2.0 || dx == 2.0) {
+        pc = sh;
+    }
+    return mix(bg, pc, 0.94 * fxk);
+}
+
+// 霾 / 浮尘 / 扬沙：2px 像素格横向尘粒条，全部朝右匀速飘过并循环进场；两端切角避免死板矩形。
+fn dust_wisp(
+    bg: vec3<f32>,
+    px: f32,
+    py: f32,
+    w: f32,
+    h: f32,
+    row01: f32,
+    cx01: f32,
+    len01: f32,
+    speed: f32,
+    wt: f32,
+    sc: f32,
+    fxk: f32,
+    color: vec3<f32>,
+    light: vec3<f32>,
+    alpha: f32,
+) -> vec3<f32> {
+    let cell = 2.0 * sc;
+    let gc = floor(px / cell);
+    let gr = floor(py / cell);
+    let total_cols = w / cell;
+    let total_rows = h / cell;
+    let row = clamp(floor(row01 * (total_rows - 2.0)), 0.0, total_rows - 2.0);
+    if (gr < row || gr > row + 1.0) {
+        return bg;
+    }
+    let len_c = clamp(round(len01 * total_cols), 5.0, total_cols * 0.45);
+    let span = total_cols + len_c;
+    let ts = wt * 4.7746483;
+    let raw = cx01 * span + speed * ts;
+    let pos = floor(raw - floor(raw / span) * span);
+    let left = pos - len_c;
+    if (gc < left || gc >= left + len_c) {
+        return bg;
+    }
+    if ((gc == left || gc == left + len_c - 1.0) && gr == row) {
+        return bg;
+    }
+    var pc = color;
+    if (gr == row) {
+        pc = mix(color, light, 0.28);
+    }
+    return mix(bg, pc, alpha * fxk);
+}
+
 // 雪天顶部的像素积雪带 + 阶梯像素冰挂：全部在 2px 格上按整格宽高/偏斜生成。
 fn snow_pixel(
     bg: vec3<f32>,
@@ -796,7 +884,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             );
         }
         // 5) 大雾：右上角向下挂 Minecraft 像素小灯笼，整格摆动、3 档像素呼吸发光
-        if (fx > 4.5 && fxk > 0.01) {
+        if (fx > 4.5 && fx < 5.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
             let w = 2.0 * u.half.x;
@@ -853,6 +941,116 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                     col = mix(col, pc, fxk);
                 }
             }
+        }
+        // 6) 雷暴：冷蓝像素骤雨 + 每 3 秒两次锯齿像素闪电；闪电瞬间整张票面轻微提亮
+        if (fx > 5.5 && fx < 6.5 && fxk > 0.01) {
+            let px = p.x + u.half.x;
+            let py = p.y + u.half.y;
+            let w = 2.0 * u.half.x;
+            let h = 2.0 * u.half.y;
+            let storm_hi = vec3<f32>(190.0, 210.0, 220.0) / 255.0;
+            let storm_lo = vec3<f32>(64.0, 84.0, 104.0) / 255.0;
+            col = rain_strip(col, px, py, w, h, 0.055, 1.6, 0.12, 0.50, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.130, 1.2, 0.57, 0.42, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.210, 1.8, 0.29, 0.58, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.305, 1.4, 0.84, 0.46, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.400, 1.9, 0.16, 0.54, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.505, 1.6, 0.63, 0.50, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.605, 1.2, 0.38, 0.44, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.700, 1.8, 0.91, 0.60, wt, sc, fxk, storm_hi, storm_lo);
+            col = rain_strip(col, px, py, w, h, 0.780, 1.4, 0.22, 0.47, wt, sc, fxk, storm_hi, storm_lo);
+            let ts = wt * 4.7746483;
+            let cyc = ts - floor(ts / 3.0) * 3.0;
+            let flash = select(0.0, 1.0, cyc < 0.18 || (cyc > 0.28 && cyc < 0.42));
+            if (flash > 0.5) {
+                let flash_col = vec3<f32>(255.0, 248.0, 214.0) / 255.0;
+                col = mix(col, flash_col, 0.12 * fxk);
+                let cell = 2.0 * sc;
+                let gc = floor(px / cell);
+                let gr = floor(py / cell);
+                let total_cols = floor(w / cell);
+                let cx = round(0.34 * total_cols);
+                if (gr >= 1.0 && gr <= 11.0) {
+                    var off = 0.0;
+                    if (gr >= 3.0 && gr <= 4.0) {
+                        off = -1.0;
+                    } else if (gr >= 6.0 && gr <= 7.0) {
+                        off = 1.0;
+                    } else if (gr >= 9.0) {
+                        off = -1.0;
+                    }
+                    let wide = gr <= 1.0 || gr >= 10.0;
+                    let on_bolt = gc == cx + off || (wide && gc == cx + off + 1.0);
+                    if (on_bolt) {
+                        col = mix(col, flash_col, 0.96 * fxk);
+                    }
+                }
+            }
+        }
+        // 7) 冰雹：3×3 像素冰粒从顶部落下，冷白高光 + 冰蓝阴影，出底循环
+        if (fx > 6.5 && fx < 7.5 && fxk > 0.01) {
+            let px = p.x + u.half.x;
+            let py = p.y + u.half.y;
+            let w = 2.0 * u.half.x;
+            let h = 2.0 * u.half.y;
+            let hail_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
+            let hail_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
+            let hail_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
+            col = hail_stone(col, px, py, w, h, 0.040, 0.55, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.080, 0.18, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.120, 0.82, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.160, 0.36, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.200, 0.68, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.240, 0.08, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.280, 0.47, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.320, 0.90, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.360, 0.25, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.400, 0.62, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.440, 0.11, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.480, 0.73, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.520, 0.39, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.560, 0.95, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.600, 0.52, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.640, 0.20, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.680, 0.77, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.720, 0.43, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.760, 0.86, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+            col = hail_stone(col, px, py, w, h, 0.800, 0.30, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        }
+        // 8) 雨夹雪 / 冻雨：稀疏雨条 + 像素雪花同时出现，既有下落雨也有飘落雪
+        if (fx > 7.5 && fx < 8.5 && fxk > 0.01) {
+            let px = p.x + u.half.x;
+            let py = p.y + u.half.y;
+            let w = 2.0 * u.half.x;
+            let h = 2.0 * u.half.y;
+            col = rain_strip(col, px, py, w, h, 0.075, 1.6, 0.15, 0.46, wt, sc, fxk, cream, copper);
+            col = rain_strip(col, px, py, w, h, 0.215, 1.2, 0.68, 0.40, wt, sc, fxk, cream, copper);
+            col = rain_strip(col, px, py, w, h, 0.355, 1.8, 0.32, 0.54, wt, sc, fxk, cream, copper);
+            col = rain_strip(col, px, py, w, h, 0.500, 1.4, 0.87, 0.44, wt, sc, fxk, cream, copper);
+            col = rain_strip(col, px, py, w, h, 0.645, 1.6, 0.49, 0.50, wt, sc, fxk, cream, copper);
+            col = rain_strip(col, px, py, w, h, 0.775, 1.2, 0.20, 0.42, wt, sc, fxk, cream, copper);
+            let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
+            let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
+            col = snow_flake_anim(col, px, py, w, h, 0.14, 0.30, 3.6, 1.4, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.29, 0.72, 2.8, 3.6, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.44, 0.22, 3.2, 5.2, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.59, 0.78, 3.4, 2.1, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.73, 0.45, 2.7, 4.7, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.82, 0.14, 3.0, 6.1, wt, sc, fxk, flake_hi, flake_mid);
+        }
+        // 9) 霾 / 浮尘 / 扬沙：黄铜与紫铜像素尘带全部朝右匀速飘过并循环
+        if (fx > 8.5 && fx < 9.5 && fxk > 0.01) {
+            let px = p.x + u.half.x;
+            let py = p.y + u.half.y;
+            let w = 2.0 * u.half.x;
+            let h = 2.0 * u.half.y;
+            let dust_brass = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
+            let dust_copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
+            let dust_light = vec3<f32>(228.0, 204.0, 169.0) / 255.0;
+            col = dust_wisp(col, px, py, w, h, 0.20, 0.05, 0.26, 5.0, wt, sc, fxk, dust_brass, dust_light, 0.42);
+            col = dust_wisp(col, px, py, w, h, 0.48, 0.42, 0.34, 7.0, wt, sc, fxk, dust_copper, cream, 0.34);
+            col = dust_wisp(col, px, py, w, h, 0.72, 0.68, 0.30, 4.2, wt, sc, fxk, dust_brass, dust_light, 0.38);
+            col = dust_wisp(col, px, py, w, h, 0.34, 0.86, 0.20, 8.0, wt, sc, fxk, dust_copper, paper, 0.26);
         }
 
         let body = vec4<f32>(col, 1.0);
