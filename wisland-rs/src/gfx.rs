@@ -225,20 +225,18 @@ fn bayer4(cx: u32, cy: u32) -> f32 {
     return (m[(cy & 3u) * 4u + (cx & 3u)] + 0.5) / 16.0;
 }
 
-// 阴天底部大云朵：多个圆并集 + 底边横条，SDF 负值为云内。
+// 阴天底部大云朵：多个圆并集 + 底边横条，SDF 负值为云内。cx 为已做循环包裹的云朵中心。
 fn fx_cloud_big_sdf(
     p: vec2<f32>,
     b: vec2<f32>,
-    cx01: f32,
+    cx: f32,
     w: f32,
     h: f32,
     sc: f32,
-    dx: f32,
     dy: f32,
 ) -> f32 {
     let px = p.x + b.x;
     let bottom = b.y - 0.5 * sc - dy;
-    let cx = cx01 * 2.0 * b.x + dx;
     let c1 = length(vec2<f32>(px - (cx - w * 0.34), p.y - (bottom - h * 0.27))) - h * 0.46;
     let c2 = length(vec2<f32>(px - (cx - w * 0.12), p.y - (bottom - h * 0.58))) - h * 0.66;
     let c3 = length(vec2<f32>(px - (cx + w * 0.16), p.y - (bottom - h * 0.50))) - h * 0.60;
@@ -247,7 +245,8 @@ fn fx_cloud_big_sdf(
     return min(min(c1, c2), min(c3, min(c4, bar)));
 }
 
-// 单朵半透明双色灰云：按 2px 像素格取整，硬边像素阶梯轮廓 + 上下两档平涂灰度
+// 单朵半透明双色灰云：按 2px 像素格取整，硬边像素阶梯轮廓 + 上下两档平涂灰度。
+// 云朵沿单一方向（向右）匀速漂移，完全移出右侧后从左侧外重新进入，循环无缝。
 fn cloud_layer(
     col: vec3<f32>,
     p: vec2<f32>,
@@ -256,7 +255,8 @@ fn cloud_layer(
     w: f32,
     h: f32,
     sc: f32,
-    dx: f32,
+    speed: f32,
+    wt: f32,
     dy: f32,
     alpha: f32,
     dark_g: f32,
@@ -265,7 +265,13 @@ fn cloud_layer(
 ) -> vec3<f32> {
     let cell = 2.0 * sc;
     let q = fx_cell_center(p, b, cell);
-    let sd = fx_cloud_big_sdf(q, b, cx01, w, h, sc, dx, dy);
+    let total_w = 2.0 * b.x;
+    let loop_w = total_w + w * 1.6;
+    let ts = wt * 4.7746483; // wt 换算成秒
+    let raw = cx01 * total_w + speed * sc * ts + w * 0.8;
+    let u = raw - floor(raw / loop_w) * loop_w;
+    let cx = u - w * 0.8;
+    let sd = fx_cloud_big_sdf(q, b, cx, w, h, sc, dy);
     if (sd >= 0.0) {
         return col;
     }
@@ -276,7 +282,8 @@ fn cloud_layer(
     return mix(col, c, alpha * fxk);
 }
 
-// 雨天：2px 像素格竖向窄条，颜色按 6 档平涂色阶从奶油色逐格过渡到存根紫铜红，缓慢摆动呼吸。
+// 雨天：2px 像素格像素雨滴，整格匀速向下落；落出底边后新的雨滴从顶部重新落入。
+// 颜色按 6 档平涂色阶从尾部奶油色逐格过渡到滴头存根紫铜红。
 fn rain_strip(
     bg: vec3<f32>,
     px: f32,
@@ -285,7 +292,7 @@ fn rain_strip(
     h: f32,
     cx01: f32,
     hw: f32,
-    top01: f32,
+    phase01: f32,
     len01: f32,
     wt: f32,
     sc: f32,
@@ -298,21 +305,19 @@ fn rain_strip(
     let gr = floor(py / cell);
     let total_cols = w / cell;
     let total_rows = h / cell;
-    let phase = cx01 * 23.0;
-    // 整格摆动（±2 格），避免亚像素柔边；缩短周期让雨条明显左右晃
-    let sway = round(1.7 * sin(wt * 5.0 + phase));
-    let center = round(cx01 * total_cols + sway);
+    let center = round(cx01 * total_cols);
     let cw = clamp(round(hw), 1.0, 2.0);
     let left = center - floor(cw * 0.5);
     if (gc < left || gc >= left + cw) {
         return bg;
     }
-    let len_c = max(3.0, round(len01 * total_rows + 1.9 * sin(wt * 4.0 + phase * 1.3)));
-    let top_c = clamp(
-        floor((top01 + 0.04 * (0.5 + 0.5 * sin(wt * 3.0 + phase * 0.7))) * total_rows + 0.5),
-        0.0,
-        3.0,
-    );
+    let len_c = clamp(round(len01 * total_rows), 4.0, total_rows - 2.0);
+    let span = total_rows + len_c;
+    let ts = wt * 4.7746483; // wt 换算成秒
+    let speed = 7.0 + 3.0 * fract(cx01 * 7.31 + 0.17); // 每滴 7–10 格/秒
+    let raw = phase01 * span + speed * ts;
+    let pos = floor(raw - floor(raw / span) * span);
+    let top_c = pos - len_c;
     let r = gr - top_c;
     if (r < 0.0 || r >= len_c) {
         return bg;
@@ -701,7 +706,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, dark, hair);
 
         // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
-        // 1) 雨天：几条奶油色 → 存根紫铜红的竖向渐变窄条
+        // 1) 雨天：20 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
         if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
@@ -709,15 +714,26 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             let h = 2.0 * u.half.y;
             let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
             let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
-            col = rain_strip(col, px, py, w, h, 0.055, 1.6, 0.02, 0.72, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.145, 1.9, 0.11, 0.82, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.225, 1.2, 0.04, 0.64, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.320, 1.8, 0.14, 0.78, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.410, 1.3, 0.06, 0.86, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.505, 1.9, 0.10, 0.70, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.595, 1.4, 0.03, 0.80, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.690, 1.8, 0.12, 0.66, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.785, 1.6, 0.05, 0.84, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.040, 1.6, 0.03, 0.52, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.080, 1.2, 0.58, 0.40, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.120, 1.8, 0.27, 0.60, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.165, 1.4, 0.81, 0.46, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.205, 1.9, 0.12, 0.55, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.245, 1.2, 0.66, 0.42, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.290, 1.6, 0.38, 0.58, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.330, 1.5, 0.92, 0.48, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.370, 1.2, 0.21, 0.61, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.410, 1.8, 0.73, 0.44, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.455, 1.6, 0.47, 0.54, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.495, 1.3, 0.09, 0.39, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.535, 1.9, 0.62, 0.57, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.575, 1.5, 0.30, 0.50, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.620, 1.2, 0.85, 0.45, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.660, 1.8, 0.17, 0.62, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.700, 1.4, 0.54, 0.47, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.745, 1.6, 0.91, 0.56, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.785, 1.2, 0.36, 0.41, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.815, 1.5, 0.70, 0.53, wt, sc, fxk, strip_cream, strip_red);
         }
         // 2) 雪天：像素积雪带 + 阶梯像素冰挂 + 像素雪花结霜
         if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
@@ -764,30 +780,26 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                 }
             }
         }
-        // 4) 阴天/多云：底部几朵更大更圆润的半透明像素灰云，灰度各不相同，左右漂移 + 上下浮动幅度加大
+        // 4) 阴天/多云：底部几朵半透明像素灰云，灰度各不相同，全部朝右匀速移动并循环进场
         if (fx > 3.5 && fx < 4.5 && fxk > 0.01) {
             col = cloud_layer(
                 col, p, u.half, 0.085, 42.0 * sc, 9.5 * sc, sc,
-                3.6 * sc * sin(wt * 2.5 + 0.4),
-                1.8 * sc * sin(wt * 3.5 + 1.1),
+                6.0, wt, 0.0,
                 0.66, 0.68, 0.84, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.27, 58.0 * sc, 11.5 * sc, sc,
-                4.2 * sc * sin(wt * 2.2 + 2.0),
-                2.0 * sc * sin(wt * 3.0 + 0.3),
+                4.6, wt, 0.8 * sc,
                 0.56, 0.60, 0.78, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.54, 64.0 * sc, 12.5 * sc, sc,
-                4.8 * sc * sin(wt * 2.0 + 4.1),
-                2.2 * sc * sin(wt * 3.3 + 2.2),
+                7.2, wt, -0.5 * sc,
                 0.48, 0.56, 0.74, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.84, 52.0 * sc, 10.5 * sc, sc,
-                3.8 * sc * sin(wt * 2.6 + 5.3),
-                1.8 * sc * sin(wt * 3.8 + 3.4),
+                5.4, wt, 0.4 * sc,
                 0.62, 0.64, 0.81, fxk,
             );
         }
