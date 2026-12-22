@@ -54,6 +54,8 @@ pub struct GlassParams {
     /// 收起态天气特效：0 无 / 1 雨 / 2 雪 / 3 炎热烧角 / 4 阴天云朵 / 5 大雾灯笼
     pub fx: f32,
     pub fx_k: f32,
+    /// 天气特效动画时间（秒，模 3600，保证动画无缝循环）
+    pub time: f32,
 }
 
 #[repr(C)]
@@ -120,6 +122,8 @@ struct U {
     window: vec2<f32>,
     center: vec2<f32>,
     half: vec2<f32>,
+    /// x = 天气特效动画时间（秒），y 预留
+    fx_time: vec2<f32>,
     radii: vec4<f32>,
     params: vec4<f32>,
     extra: vec4<f32>,
@@ -190,16 +194,214 @@ fn fx_burn_sdf(p: vec2<f32>, b: vec2<f32>, sc: f32) -> f32 {
     return min(min(c1, c2), min(c3, c4));
 }
 
-// 阴天底部云朵：底部贴边的一串圆润云包，SDF 负值为云内。
-fn fx_cloud_sdf(p: vec2<f32>, b: vec2<f32>, cx01: f32, w: f32, h: f32, sc: f32) -> f32 {
+// 天气特效辅助：确定性伪随机
+fn hash11(n: f32) -> f32 {
+    return fract(sin(n * 127.1 + 311.7) * 43758.5453);
+}
+
+// 阴天底部大云朵：多个圆并集 + 底边横条，SDF 负值为云内。
+fn fx_cloud_big_sdf(
+    p: vec2<f32>,
+    b: vec2<f32>,
+    cx01: f32,
+    w: f32,
+    h: f32,
+    sc: f32,
+    dx: f32,
+    dy: f32,
+) -> f32 {
     let px = p.x + b.x;
-    let bottom = b.y - 0.5 * sc;
-    let cx = cx01 * 2.0 * b.x;
-    let c1 = length(vec2<f32>(px - (cx - w * 0.30), p.y - (bottom - h * 0.35))) - h * 0.52;
-    let c2 = length(vec2<f32>(px - (cx + w * 0.02), p.y - (bottom - h * 0.72))) - h * 0.74;
-    let c3 = length(vec2<f32>(px - (cx + w * 0.32), p.y - (bottom - h * 0.32))) - h * 0.46;
-    let bar = max(abs(px - cx) - w * 0.58, max((bottom - h * 0.32) - p.y, p.y - bottom));
-    return min(min(c1, c2), min(c3, bar));
+    let bottom = b.y - 0.5 * sc - dy;
+    let cx = cx01 * 2.0 * b.x + dx;
+    let c1 = length(vec2<f32>(px - (cx - w * 0.34), p.y - (bottom - h * 0.27))) - h * 0.46;
+    let c2 = length(vec2<f32>(px - (cx - w * 0.12), p.y - (bottom - h * 0.58))) - h * 0.66;
+    let c3 = length(vec2<f32>(px - (cx + w * 0.16), p.y - (bottom - h * 0.50))) - h * 0.60;
+    let c4 = length(vec2<f32>(px - (cx + w * 0.36), p.y - (bottom - h * 0.26))) - h * 0.40;
+    let bar = max(abs(px - cx) - w * 0.50, max((bottom - h * 0.26) - p.y, p.y - bottom));
+    return min(min(c1, c2), min(c3, min(c4, bar)));
+}
+
+// 单朵半透明双色灰云：上部偏亮、下部偏暗，硬边平涂 + 平滑漂移。
+fn cloud_layer(
+    col: vec3<f32>,
+    p: vec2<f32>,
+    b: vec2<f32>,
+    cx01: f32,
+    w: f32,
+    h: f32,
+    sc: f32,
+    dx: f32,
+    dy: f32,
+    alpha: f32,
+    dark_g: f32,
+    light_g: f32,
+    fxk: f32,
+) -> vec3<f32> {
+    let sd = fx_cloud_big_sdf(p, b, cx01, w, h, sc, dx, dy);
+    let aa = 1.0 * sc;
+    let cov = clamp(0.5 - sd / aa, 0.0, 1.0);
+    if (cov <= 0.0) {
+        return col;
+    }
+    let bottom = b.y - 0.5 * sc - dy;
+    let top_light = p.y < bottom - h * 0.42;
+    let gg = select(dark_g, light_g, top_light);
+    let c = vec3<f32>(gg, gg * 0.985, gg * 0.96);
+    return mix(col, c, cov * alpha * fxk);
+}
+
+// 雨天：一条竖向窄条，颜色从上到下由奶油色渐变到存根紫铜红；缓慢摆动呼吸。
+fn rain_strip(
+    col: vec3<f32>,
+    px: f32,
+    py: f32,
+    w: f32,
+    h: f32,
+    cx01: f32,
+    hw: f32,
+    top01: f32,
+    len01: f32,
+    wt: f32,
+    sc: f32,
+    fxk: f32,
+    cream: vec3<f32>,
+    copper: vec3<f32>,
+) -> vec3<f32> {
+    let phase = cx01 * 23.0;
+    let cx = (cx01 + 0.011 * sin(wt * 0.5 + phase)) * w;
+    let len = len01 * h * (0.90 + 0.10 * sin(wt * 0.25 + phase * 1.3));
+    let top = (top01 + 0.04 * (0.5 + 0.5 * sin(wt * 0.25 + phase * 0.7))) * h;
+    let yy = py - top;
+    if (yy < 0.0 || yy > len) {
+        return col;
+    }
+    let dx = abs(px - cx);
+    let hwp = hw * sc;
+    let edge = clamp((hwp - dx) / (1.1 * sc) + 0.5, 0.0, 1.0);
+    let cap = clamp(yy / (2.2 * sc), 0.0, 1.0)
+        * clamp((len - yy) / (2.2 * sc), 0.0, 1.0);
+    let gt = clamp(yy / max(len, 0.001), 0.0, 1.0);
+    let strip = mix(cream, copper, gt);
+    // 顶部奶油色轻、底部存根红更实，让渐变窄条从浅到深更清楚
+    let aa = mix(0.24, 0.84, gt) * (1.0 + 0.08 * sin(wt * 0.5 + phase * 1.7));
+    return mix(col, strip, edge * cap * clamp(aa, 0.0, 1.0) * fxk);
+}
+
+// 雪天：不规则冰挂（长短/粗细/偏斜/弯曲都不同），带缓慢的冰面闪烁。
+fn snow_icicle(
+    col: vec3<f32>,
+    px: f32,
+    depth: f32,
+    cx: f32,
+    len: f32,
+    halfw: f32,
+    lean: f32,
+    wave: f32,
+    wt: f32,
+    sc: f32,
+    fxk: f32,
+    hi: vec3<f32>,
+    mid: vec3<f32>,
+    sh: vec3<f32>,
+) -> vec3<f32> {
+    if (depth < 0.0 || depth > len) {
+        return col;
+    }
+    let t = clamp(depth / max(len, 0.001), 0.0, 1.0);
+    let center = cx + lean * t * t + wave * sin(t * 3.2) * 0.5;
+    let dx = px - center;
+    let wdt = halfw
+        * pow(max(1.0 - t, 0.0), 0.82)
+        * (0.86 + 0.14 * sin(t * 9.0 + cx * 0.11));
+    let aa = 0.75 * sc;
+    let cov = clamp((wdt - abs(dx)) / aa + 0.5, 0.0, 1.0)
+        * clamp((len - depth) / aa + 0.5, 0.0, 1.0);
+    if (cov <= 0.0) {
+        return col;
+    }
+    var ic = mid;
+    if (dx < 0.0 && abs(dx) > wdt * 0.30) {
+        ic = hi;
+    } else if (dx > 0.0 && abs(dx) > wdt * 0.46) {
+        ic = sh;
+    }
+    let glint = 0.88 + 0.12 * sin(wt * 1.0 + cx * 0.09);
+    return mix(col, ic, cov * glint * 0.95 * fxk);
+}
+
+// 六角雪花结霜：3 条过中心直线叠成 6 臂，中心菱形高光。
+fn snow_flake(
+    col: vec3<f32>,
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thick: f32,
+    rot: f32,
+    alpha: f32,
+    aa: f32,
+    col_hi: vec3<f32>,
+    col_mid: vec3<f32>,
+) -> vec3<f32> {
+    let dx = px - cx;
+    let dy = py - cy;
+    if (abs(dx) > radius * 1.15 || abs(dy) > radius * 1.15) {
+        return col;
+    }
+    var cov = 0.0;
+    for (var k = 0; k < 3; k = k + 1) {
+        let a = rot + f32(k) * 1.0471976;
+        let lx = dx * cos(a) + dy * sin(a);
+        let ly = -dx * sin(a) + dy * cos(a);
+        let c1 = clamp((radius - abs(lx)) / aa + 0.5, 0.0, 1.0)
+            * clamp((thick * 0.5 - abs(ly)) / aa + 0.5, 0.0, 1.0);
+        cov = max(cov, c1);
+    }
+    if (cov <= 0.0) {
+        return col;
+    }
+    let cc = select(col_mid, col_hi, abs(dx) + abs(dy) < radius * 0.42);
+    return mix(col, cc, cov * alpha);
+}
+
+// 雪花缓慢旋转、漂浮与明暗呼吸。
+fn snow_flake_anim(
+    col: vec3<f32>,
+    px: f32,
+    py: f32,
+    w: f32,
+    h: f32,
+    x01: f32,
+    y01: f32,
+    radius: f32,
+    seed: f32,
+    wt: f32,
+    sc: f32,
+    fxk: f32,
+    hi: vec3<f32>,
+    mid: vec3<f32>,
+) -> vec3<f32> {
+    let cx = x01 * w + 1.7 * sc * sin(wt * 0.5 + seed * 2.1);
+    let cy = y01 * h + 1.0 * sc * sin(wt * 0.75 + seed * 1.3);
+    let twinkle = 0.64 + 0.28 * sin(wt * 0.75 + seed * 3.7);
+    let rr = radius * sc * (0.92 + 0.10 * sin(wt * 0.5 + seed * 1.7));
+    let dir = select(-1.0, 1.0, seed > 2.5);
+    let rot = wt * 0.25 * dir + seed * 1.2;
+    return snow_flake(
+        col,
+        px,
+        py,
+        cx,
+        cy,
+        rr,
+        1.5 * sc,
+        rot,
+        twinkle * fxk,
+        0.75 * sc,
+        hi,
+        mid,
+    );
 }
 
 // 抗锯齿矩形覆盖（像素硬边色块，灯笼/窗格用）
@@ -207,14 +409,6 @@ fn box_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, aa: f32) -> f32
     let cx = clamp((px - x0) / aa + 0.5, 0.0, 1.0) * clamp((x1 - px) / aa + 0.5, 0.0, 1.0);
     let cy = clamp((py - y0) / aa + 0.5, 0.0, 1.0) * clamp((y1 - py) / aa + 0.5, 0.0, 1.0);
     return cx * cy;
-}
-
-// 雨天冲掉的纵向褪色带
-fn rain_band(px: f32, py: f32, cx: f32, hw: f32, y1: f32, sc: f32) -> f32 {
-    let aa = 0.8 * sc;
-    let covx = clamp((hw - abs(px - cx)) / aa + 0.5, 0.0, 1.0);
-    let covy = clamp((y1 - py) / aa + 0.5, 0.0, 1.0) * step(0.0, py);
-    return covx * covy;
 }
 
 fn grad3(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
@@ -277,114 +471,163 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         let hair = select(clamp(0.55 - d, 0.0, 1.0), 0.0, in_stub);
         col = mix(col, dark, hair);
 
-        // ── 天气特效（仅收起态时钟车票启用）──
-        // 1) 雨天：整张车票掉色泛灰，纵向雨痕把颜色冲淡
+        // ── 天气特效（仅收起态时钟车票启用；全部按时间平滑动画）──
+        let wt = u.fx_time.x * 0.20943951; // 30 秒一个基准周期，3600 秒整循环无缝
+        // 1) 雨天：几条奶油色 → 存根紫铜红的竖向渐变窄条
         if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
-            let wash_col = vec3<f32>(0.849, 0.886, 0.878);
-            let gray = dot(col, vec3<f32>(0.299, 0.587, 0.114));
-            let faded = mix(vec3<f32>(gray, gray, gray), wash_col, 0.32);
-            col = mix(col, faded, 0.55 * fxk);
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
             let w = 2.0 * u.half.x;
             let h = 2.0 * u.half.y;
-            var wc = 0.0;
-            wc = max(wc, rain_band(px, py, w * 0.085, 3.2 * sc, h * 0.72, sc));
-            wc = max(wc, rain_band(px, py, w * 0.225, 4.2 * sc, h * 0.94, sc));
-            wc = max(wc, rain_band(px, py, w * 0.38, 2.6 * sc, h * 0.58, sc));
-            wc = max(wc, rain_band(px, py, w * 0.54, 3.6 * sc, h * 0.84, sc));
-            wc = max(wc, rain_band(px, py, w * 0.72, 2.4 * sc, h * 0.63, sc));
-            wc = max(wc, rain_band(px, py, w * 0.88, 3.8 * sc, h * 0.90, sc));
-            col = mix(col, vec3<f32>(0.898, 0.925, 0.914), wc * 0.45 * fxk);
-            let drop1 = length(vec2<f32>(px - w * 0.225, py - h * 0.94)) - 1.6 * sc;
-            let drop2 = length(vec2<f32>(px - w * 0.54, py - h * 0.84)) - 1.5 * sc;
-            let drop3 = length(vec2<f32>(px - w * 0.88, py - h * 0.90)) - 1.6 * sc;
-            let drop_sd = min(drop1, min(drop2, drop3));
-            let drop_cov = clamp(0.5 - drop_sd / (0.7 * sc), 0.0, 1.0);
-            col = mix(col, vec3<f32>(0.408, 0.518, 0.624), drop_cov * 0.9 * fxk);
+            let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
+            let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
+            col = rain_strip(col, px, py, w, h, 0.095, 3.0, 0.02, 0.74, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.285, 4.0, 0.10, 0.84, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.475, 2.7, 0.03, 0.66, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.665, 3.6, 0.13, 0.80, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.865, 3.1, 0.05, 0.86, wt, sc, fxk, strip_cream, strip_red);
         }
-        // 2) 雪天：顶部积雪薄条 + 从顶部向下挂的冰凌
+        // 2) 雪天：不规则积雪带 + 错落冰挂 + 六角雪花结霜
         if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
-            let depth = p.y + u.half.y;
-            let ice_hi = vec3<f32>(0.976, 0.957, 0.918);
-            let ice_mid = vec3<f32>(0.859, 0.914, 0.902);
-            let ice_sh = vec3<f32>(0.561, 0.690, 0.741);
-            if (depth >= 0.0 && depth <= 2.4 * sc) {
-                col = mix(col, ice_hi, 0.92 * fxk);
-            } else if (depth > 2.4 * sc && depth <= 3.2 * sc) {
-                col = mix(col, ice_sh, 0.85 * fxk);
+            let py = p.y + u.half.y;
+            let w = 2.0 * u.half.x;
+            let h = 2.0 * u.half.y;
+            let depth = py;
+            let ice_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
+            let ice_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
+            let ice_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
+            // 不规则顶部积雪带（厚度随位置缓慢起伏）
+            let cap = (2.1
+                + 0.55 * sin(px / sc * 0.075 + wt * 0.5)
+                + 0.28 * sin(px / sc * 0.21 - wt * 0.25)) * sc;
+            if (depth >= 0.0 && depth <= cap) {
+                col = mix(col, ice_hi, 0.94 * fxk);
+            } else if (depth > cap && depth <= cap + 0.9 * sc) {
+                col = mix(col, ice_sh, 0.82 * fxk);
             }
-            for (var i = 0; i < 8; i = i + 1) {
+            // 不规则冰挂：12 根，位置/长短/粗细/弯折全部错落
+            for (var i = 0; i < 12; i = i + 1) {
                 let fi = f32(i);
-                let cx01 = 0.055 + fi * 0.122 + 0.012 * sin(fi * 2.1 + 0.4);
-                let len = (6.5 + 5.5 * abs(sin(fi * 1.7 + 0.6))) * sc;
-                let halfw = (1.9 + 0.9 * abs(cos(fi * 1.3 + 0.2))) * sc;
-                let cx = cx01 * 2.0 * u.half.x;
-                if (depth >= 0.0 && depth <= len) {
-                    let dx = abs(px - cx);
-                    let t = depth / max(len, 0.001);
-                    let wdt = halfw * (1.0 - t) * (0.92 + 0.08 * (1.0 - t));
-                    let aa = 0.75 * sc;
-                    let cov = clamp((wdt - dx) / aa + 0.5, 0.0, 1.0)
-                        * clamp((len - depth) / aa + 0.5, 0.0, 1.0);
-                    var ic = ice_mid;
-                    if (px < cx && dx > wdt * 0.30) {
-                        ic = ice_hi;
-                    } else if (px > cx && dx > wdt * 0.48) {
-                        ic = ice_sh;
-                    }
-                    col = mix(col, ic, cov * 0.95 * fxk);
-                }
+                let r1 = hash11(fi * 3.17 + 1.3);
+                let r2 = hash11(fi * 5.71 + 2.1);
+                let r3 = hash11(fi * 7.39 + 4.7);
+                let r4 = hash11(fi * 9.13 + 0.6);
+                let cx01 = 0.03 + 0.94 * fract(fi * 0.6180339 + 0.07);
+                let len = (4.2 + 11.0 * r1 * r1 + 1.8 * r2) * sc;
+                let halfw = (1.25 + 2.5 * r3 * r3) * sc;
+                let lean = (r4 - 0.5) * 4.2 * sc;
+                let wave = (hash11(fi * 11.7 + 3.3) - 0.5) * 3.2 * sc;
+                col = snow_icicle(
+                    col,
+                    px,
+                    depth,
+                    cx01 * w,
+                    len,
+                    halfw,
+                    lean,
+                    wave,
+                    wt,
+                    sc,
+                    fxk,
+                    ice_hi,
+                    ice_mid,
+                    ice_sh,
+                );
             }
+            // 雪花结霜：8 枚缓慢旋转/漂浮/闪烁的六角雪花
+            let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
+            let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
+            col = snow_flake_anim(col, px, py, w, h, 0.045, 0.30, 3.7, 1.2, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.16, 0.74, 3.0, 2.4, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.23, 0.55, 2.6, 5.1, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.31, 0.23, 3.2, 3.1, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.46, 0.79, 3.5, 1.8, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.61, 0.35, 3.0, 2.9, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.70, 0.15, 2.8, 6.3, wt, sc, fxk, flake_hi, flake_mid);
+            col = snow_flake_anim(col, px, py, w, h, 0.80, 0.78, 3.4, 4.2, wt, sc, fxk, flake_hi, flake_mid);
         }
-        // 3) 炎热：右上角烧成缺口，沿缺口留一圈焦黑/焦褐/余烬/烤黄硬边色块
+        // 3) 炎热：右上角烧成缺口，沿缺口留焦黑/焦褐/余烬/烤黄硬边，余烬缓慢呼吸发亮
         if (is_heat) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
             if (px > 2.0 * u.half.x - 48.0 * sc && py < 40.0 * sc) {
+                let pulse = 0.5 + 0.5 * sin(wt * 8.0);
+                let ember_w = 5.3 + 0.35 * sin(wt * 8.0);
                 if (d < 2.4 * sc) {
                     col = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
                 } else if (d < 4.2 * sc) {
-                    col = vec3<f32>(74.0, 45.0, 49.0) / 255.0;
-                } else if (d < 5.6 * sc) {
-                    col = vec3<f32>(162.0, 75.0, 63.0) / 255.0;
-                } else if (d < 7.2 * sc) {
-                    col = vec3<f32>(215.0, 165.0, 95.0) / 255.0;
+                    col = mix(
+                        vec3<f32>(74.0, 45.0, 49.0) / 255.0,
+                        vec3<f32>(92.0, 54.0, 50.0) / 255.0,
+                        pulse * 0.55,
+                    );
+                } else if (d < ember_w * sc) {
+                    col = mix(
+                        vec3<f32>(148.0, 62.0, 54.0) / 255.0,
+                        vec3<f32>(192.0, 96.0, 64.0) / 255.0,
+                        pulse,
+                    );
+                } else if (d < (ember_w + 1.7) * sc) {
+                    col = mix(
+                        vec3<f32>(200.0, 146.0, 86.0) / 255.0,
+                        vec3<f32>(226.0, 180.0, 106.0) / 255.0,
+                        pulse * 0.6,
+                    );
                 }
             }
         }
-        // 4) 阴天/多云：底部贴边几朵硬边云朵
+        // 4) 阴天/多云：底部几朵更大更圆润的半透明灰云，灰度各不相同，缓慢漂移浮动
         if (fx > 3.5 && fx < 4.5 && fxk > 0.01) {
-            let csd = min(
-                fx_cloud_sdf(p, u.half, 0.07, 28.0 * sc, 5.8 * sc, sc),
-                min(
-                    fx_cloud_sdf(p, u.half, 0.345, 36.0 * sc, 7.2 * sc, sc),
-                    fx_cloud_sdf(p, u.half, 0.91, 30.0 * sc, 6.2 * sc, sc),
-                ),
+            col = cloud_layer(
+                col, p, u.half, 0.085, 42.0 * sc, 9.5 * sc, sc,
+                2.3 * sc * sin(wt * 0.5 + 0.4),
+                0.4 * sc * sin(wt * 0.25 + 1.1),
+                0.66, 0.68, 0.84, fxk,
             );
-            let aa = 0.75 * sc;
-            let ccov = clamp(0.5 - csd / aa, 0.0, 1.0);
-            if (ccov > 0.0) {
-                let cloud_fill = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
-                let cloud_line = vec3<f32>(113.0, 74.0, 64.0) / 255.0;
-                let cloud_tone = select(cloud_fill, cloud_line, csd > -1.4 * sc);
-                col = mix(col, cloud_tone, ccov * fxk);
-            }
+            col = cloud_layer(
+                col, p, u.half, 0.27, 58.0 * sc, 11.5 * sc, sc,
+                2.8 * sc * sin(wt * 0.25 + 2.0),
+                0.55 * sc * sin(wt * 0.5 + 0.3),
+                0.56, 0.60, 0.78, fxk,
+            );
+            col = cloud_layer(
+                col, p, u.half, 0.54, 64.0 * sc, 12.5 * sc, sc,
+                3.0 * sc * sin(wt * 0.25 + 4.1),
+                0.55 * sc * sin(wt * 0.5 + 2.2),
+                0.48, 0.56, 0.74, fxk,
+            );
+            col = cloud_layer(
+                col, p, u.half, 0.84, 52.0 * sc, 10.5 * sc, sc,
+                2.4 * sc * sin(wt * 0.5 + 5.3),
+                0.4 * sc * sin(wt * 0.25 + 3.4),
+                0.62, 0.64, 0.81, fxk,
+            );
         }
-        // 5) 大雾：灵动岛内右上角向下挂一只 Minecraft 风格小灯笼（像素硬边色块）
+        // 5) 大雾：灵动岛内右上角向下挂 Minecraft 风格像素小灯笼，缓慢摆动、窗芯呼吸发光
         if (fx > 4.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
-            let ax = 2.0 * u.half.x - 14.0 * sc;
+            let anchor_x = 2.0 * u.half.x - 13.2 * sc;
+            let sway = 2.4 * sc * sin(wt * 12.0);
+            let ax = anchor_x + sway;
             let aa = 0.75 * sc;
             let iron = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
             let slate = vec3<f32>(64.0, 64.0, 64.0) / 255.0;
             let iron_mid = vec3<f32>(48.0, 48.0, 48.0) / 255.0;
             let amber = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
             let ember = vec3<f32>(162.0, 75.0, 63.0) / 255.0;
-            // 吊链
-            col = mix(col, iron, box_cov(px, py, ax - 0.9 * sc, 0.0, ax + 0.9 * sc, 3.5 * sc, aa) * fxk);
+            let glow = 0.5 + 0.5 * sin(wt * 8.0);
+            let amber_lit = mix(amber, vec3<f32>(232.0, 190.0, 102.0) / 255.0, glow * 0.7);
+            let core_lit = mix(cream, vec3<f32>(255.0, 232.0, 174.0) / 255.0, glow * 0.5);
+            let ember_lit = mix(ember, amber, glow * 0.35);
+            // 吊链（随摆动逐段偏移，保持像素方块）
+            let c1x = anchor_x + sway * 0.18;
+            let c2x = anchor_x + sway * 0.52;
+            let c3x = anchor_x + sway * 0.82;
+            col = mix(col, iron, box_cov(px, py, c1x - 0.9 * sc, 0.0, c1x + 0.9 * sc, 1.3 * sc, aa) * fxk);
+            col = mix(col, iron, box_cov(px, py, c2x - 0.9 * sc, 1.15 * sc, c2x + 0.9 * sc, 2.45 * sc, aa) * fxk);
+            col = mix(col, iron, box_cov(px, py, c3x - 0.9 * sc, 2.3 * sc, c3x + 0.9 * sc, 3.6 * sc, aa) * fxk);
             // 顶盖
             col = mix(col, iron_mid, box_cov(px, py, ax - 4.2 * sc, 2.8 * sc, ax + 4.2 * sc, 5.6 * sc, aa) * fxk);
             col = mix(col, slate, box_cov(px, py, ax - 3.4 * sc, 2.8 * sc, ax + 3.4 * sc, 3.9 * sc, aa) * fxk);
@@ -397,9 +640,9 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             // 左柱高光
             col = mix(col, slate, box_cov(px, py, ax - 4.6 * sc, 7.4 * sc, ax - 3.6 * sc, 14.2 * sc, aa) * fxk);
             // 暖光窗芯
-            col = mix(col, amber, box_cov(px, py, ax - 2.4 * sc, 7.4 * sc, ax + 2.4 * sc, 14.2 * sc, aa) * fxk);
-            col = mix(col, cream, box_cov(px, py, ax - 1.2 * sc, 9.0 * sc, ax + 1.2 * sc, 13.2 * sc, aa) * fxk);
-            col = mix(col, ember, box_cov(px, py, ax - 2.4 * sc, 13.3 * sc, ax + 2.4 * sc, 14.2 * sc, aa) * fxk);
+            col = mix(col, amber_lit, box_cov(px, py, ax - 2.4 * sc, 7.4 * sc, ax + 2.4 * sc, 14.2 * sc, aa) * fxk);
+            col = mix(col, core_lit, box_cov(px, py, ax - 1.2 * sc, 9.0 * sc, ax + 1.2 * sc, 13.2 * sc, aa) * fxk);
+            col = mix(col, ember_lit, box_cov(px, py, ax - 2.4 * sc, 13.3 * sc, ax + 2.4 * sc, 14.2 * sc, aa) * fxk);
         }
 
         let body = vec4<f32>(col, 1.0);
@@ -750,7 +993,7 @@ fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_ba
         window: [win_w, win_h],
         center: [g.cx * scale, g.cy * scale],
         half: [g.half_w * scale, g.half_h * scale],
-        _pad: [0.0, 0.0],
+        _pad: [g.time, 0.0],
         radii: [
             g.radii[0] * scale,
             g.radii[1] * scale,

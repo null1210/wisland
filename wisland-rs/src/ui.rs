@@ -986,6 +986,8 @@ pub struct Ui {
     pub weather_desc: String,
     pub weather_code: Option<i64>,
     pub weather_temp: Option<f32>,
+    /// 上一帧是否启用了需要持续重绘的天气特效动画（由 build_scene 写入）
+    weather_fx_anim: bool,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
     pub edge: Edge,
     /// 沿吸附边方向的胶囊中心（窗口逻辑坐标）；主线程按屏幕比例换算后写入
@@ -1103,6 +1105,7 @@ impl Ui {
             weather_desc: String::new(),
             weather_code: None,
             weather_temp: None,
+            weather_fx_anim: false,
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
             body_gap: 0.0,
@@ -2604,6 +2607,7 @@ impl Ui {
             WeatherFxKind::None
         };
         let fx_id = weather_fx.shader_id();
+        self.weather_fx_anim = fx_id > 0.5;
         let glass = GlassParams {
             win_w: WIN_W,
             cx: gcx,
@@ -2621,6 +2625,7 @@ impl Ui {
             seam_axis,
             fx: fx_id,
             fx_k: if fx_id > 0.5 { 1.0 } else { 0.0 },
+            time: now.rem_euclid(3600.0) as f32,
         };
         let aux_glass = None;
 
@@ -2822,96 +2827,79 @@ impl Ui {
 
         match mode {
             CompactMode::Clock => {
-                // 时间已在左侧车票存根里绘制；右侧主岛放天气图标 + 两行文案（天气 / 日期星期）
+                // 时间已在左侧车票存根里绘制；右侧主岛放两行文案（天气 / 日期星期），天气图标靠右
                 let weather = self.weather_display_text();
                 let (_, _, mo, day, wd) = local_time_parts();
                 let yy = local_year_short();
                 let date = compact_date_label(yy, mo, day, wd);
-                let wsize = if estimate_text_width(&weather, 12.5) > base_row.w - 44.0 {
+                let wx_fx = self.weather_fx_kind();
+                let icon_shift = if self.theme == ThemeKind::Create {
+                    match wx_fx {
+                        // 右上角烧缺：图标左移避开缺口与焦边
+                        WeatherFxKind::Heat => 43.0,
+                        // 右上角吊灯笼：图标左移给灯笼让位
+                        WeatherFxKind::Fog => 21.0,
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                let icon_size = 24.0;
+                let icon_x = base_row.x + base_row.w - icon_size - 7.0 - icon_shift;
+                let icon_y = base_row.y + (base_row.h - icon_size) * 0.5;
+                paint_weather_icon(
+                    &mut p,
+                    icon_x,
+                    icon_y,
+                    icon_size,
+                    self.weather_icon_kind(),
+                );
+                let text_left = base_row.x + 9.0;
+                let text_right = icon_x - 4.0;
+                let text_cx = (text_left + text_right) * 0.5;
+                let max_w = (text_right - text_left).max(24.0);
+                let wsize = if estimate_text_width(&weather, 12.5) > max_w {
                     10.0
                 } else {
                     12.5
                 };
-                let icon_size = 22.0;
-                let icon_gap = 5.0;
-                let text_w = estimate_text_width(&weather, wsize)
-                    .max(estimate_text_width(&date, 9.6));
-                let group_w = icon_size + icon_gap + text_w;
-                let left = base_row.x + ((base_row.w - group_w) * 0.5).max(7.0);
-                paint_weather_icon(
-                    &mut p,
-                    left + icon_size * 0.5,
-                    base_row.y + base_row.h * 0.5 - 0.5,
-                    icon_size,
-                    self.weather_icon_kind(),
-                );
-                let text_x = left + icon_size + icon_gap;
-                let max_w = (base_row.x + base_row.w - 8.0 - text_x).max(24.0);
                 p.text(
                     weather,
-                    text_x,
+                    text_cx,
                     base_row.y + 2.0,
                     wsize,
                     16.0,
                     true,
                     TEXT,
                     max_w,
-                    0,
+                    1,
                 );
                 p.text(
                     date,
-                    text_x,
+                    text_cx,
                     base_row.y + 17.0,
                     9.6,
                     13.0,
                     false,
                     TEXT2,
                     max_w,
-                    0,
+                    1,
                 );
-                let lantern_mode = self.theme == ThemeKind::Create
-                    && self.weather_fx_kind() == WeatherFxKind::Fog;
                 if self.unread_wechat > 0 {
-                    // 微信未读：小绿点（颜色与消息预览图标一致）
-                    if lantern_mode {
-                        p.rect(
-                            Rect::new(
-                                base_row.x + base_row.w - 32.0,
-                                base_row.y + base_row.h - 12.0,
-                                6.0,
-                                6.0,
-                            ),
-                            WECHAT,
-                            3.0,
-                        );
-                    } else {
-                        p.rect(
-                            Rect::new(base_cx + 72.0, base_cy - 3.0, 6.0, 6.0),
-                            WECHAT,
-                            3.0,
-                        );
-                    }
+                    // 微信未读：主岛左侧小绿点（避开右侧天气图标）
+                    p.rect(
+                        Rect::new(base_row.x + 7.0, base_cy - 8.0, 6.0, 6.0),
+                        WECHAT,
+                        3.0,
+                    );
                 }
                 if self.stash_count > 0 {
-                    // 收起的胶囊右侧小状态点，表示暂存架有内容
-                    if lantern_mode {
-                        p.rect(
-                            Rect::new(
-                                base_row.x + base_row.w - 20.0,
-                                base_row.y + base_row.h - 11.5,
-                                5.0,
-                                5.0,
-                            ),
-                            ACCENT_SOFT,
-                            2.5,
-                        );
-                    } else {
-                        p.rect(
-                            Rect::new(base_cx + 84.0, base_cy - 2.5, 5.0, 5.0),
-                            ACCENT_SOFT,
-                            2.5,
-                        );
-                    }
+                    // 暂存架有内容：主岛左侧小状态点
+                    p.rect(
+                        Rect::new(base_row.x + 7.5, base_cy + 1.0, 5.0, 5.0),
+                        ACCENT_SOFT,
+                        2.5,
+                    );
                 }
             }
             CompactMode::Download => {
@@ -3213,6 +3201,11 @@ impl Ui {
         }
     }
 
+    /// 收起态车票天气特效是否需要持续 60fps 动画重绘
+    pub fn weather_fx_animating(&self) -> bool {
+        self.weather_fx_anim
+    }
+
     fn weather_icon_kind(&self) -> WeatherIconKind {
         let desc = self.weather_desc.trim();
         let code = self.weather_code.unwrap_or(-1);
@@ -3277,7 +3270,7 @@ impl Ui {
     fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
         let cx = body.cx();
         let (_, _, mo, day, wd) = local_time_parts();
-        paint_weather_icon(p, cx, body.y + 16.0, 22.0, self.weather_icon_kind());
+        paint_weather_icon(p, cx - 12.0, body.y + 4.0, 24.0, self.weather_icon_kind());
         let weather = self.weather_display_text();
         let wsize = if estimate_text_width(&weather, 11.5) > body.w - 8.0 {
             9.5
@@ -5906,231 +5899,184 @@ pub struct Painter<'a> {
     pub theme: ThemeKind,
 }
 
-fn paint_sun_icon(
-    p: &mut Painter,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    disk: f32,
-    ray_in: f32,
-    ray_len: f32,
-    sun: [u8; 4],
-    outline: [u8; 4],
-    ray_col: [u8; 4],
-) {
-    let r = disk;
-    p.rect_border(
-        Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
-        sun,
-        r,
-        outline,
-        1.0 * s,
-    );
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        let mid = ray_in + ray_len * 0.5;
-        p.line(
-            cx + a.cos() * mid,
-            cy + a.sin() * mid,
-            ray_len,
-            1.6 * s,
-            a,
-            ray_col,
-        );
+const ICON_SUN: [&str; 12] = [
+    "............",
+    ".....KK.....",
+    ".....YY.....",
+    ".K...YY...K.",
+    "..K.KYYK.K..",
+    "...KYYYYK...",
+    "..KYLLYYYK..",
+    "...KYYYYK...",
+    "..K.KYYK.K..",
+    ".K...YY...K.",
+    ".....YY.....",
+    ".....KK.....",
+];
+
+const ICON_PARTLY: [&str; 12] = [
+    "............",
+    ".....KK.....",
+    "....KYYK....",
+    "..K.KYYK.K..",
+    "...KYYYYK...",
+    "..YYYLLYYY..",
+    "..KYYYYYYK..",
+    ".KKKKKKKKKK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+];
+
+const ICON_CLOUDY: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWWGGGGWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "............",
+    "............",
+];
+
+const ICON_RAIN: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "..B..B..B...",
+    "..B..B..B...",
+    "............",
+];
+
+const ICON_SNOW: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "...B....B...",
+    "..BBB..BBB..",
+    "...B....B...",
+];
+
+const ICON_THUNDER: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "....YYY.....",
+    "...YYY......",
+    "..YYY.......",
+];
+
+const ICON_FOG: [&str; 12] = [
+    "............",
+    "....KKKK....",
+    "...KWWWWK...",
+    "..KWWWWWWK..",
+    ".KWWWWWWWWK.",
+    "KWWWWWWWWWWK",
+    "KWWGGGGGGWWK",
+    ".KGGGGGGGGK.",
+    "..KKKKKKKK..",
+    "BBBBBBBBBBBB",
+    ".BBBBBBBBBB.",
+    "..BBBBBBBB..",
+];
+
+fn weather_icon_sprite(kind: WeatherIconKind) -> &'static [&'static str; 12] {
+    match kind {
+        WeatherIconKind::Clear => &ICON_SUN,
+        WeatherIconKind::Partly => &ICON_PARTLY,
+        WeatherIconKind::Cloudy => &ICON_CLOUDY,
+        WeatherIconKind::Fog => &ICON_FOG,
+        WeatherIconKind::Rain => &ICON_RAIN,
+        WeatherIconKind::Snow => &ICON_SNOW,
+        WeatherIconKind::Thunder => &ICON_THUNDER,
     }
 }
 
-fn paint_cloud_icon(
-    p: &mut Painter,
-    cx: f32,
-    cy: f32,
-    k: f32,
-    fill: [u8; 4],
-    shade: [u8; 4],
-    outline: [u8; 4],
-    outline_w: f32,
-) {
-    if outline_w > 0.0 {
-        let e = outline_w;
-        p.rect(
-            Rect::new(cx - 9.0 * k - e, cy - 1.5 * k - e, 18.0 * k + 2.0 * e, 8.0 * k + 2.0 * e),
-            outline,
-            4.0 * k + e,
-        );
-        p.rect(
-            Rect::new(
-                cx - 8.5 * k - e,
-                cy - 8.0 * k - e,
-                9.0 * k + 2.0 * e,
-                9.0 * k + 2.0 * e,
-            ),
-            outline,
-            4.5 * k + e,
-        );
-        p.rect(
-            Rect::new(
-                cx - 1.0 * k - e,
-                cy - 6.5 * k - e,
-                8.0 * k + 2.0 * e,
-                8.0 * k + 2.0 * e,
-            ),
-            outline,
-            4.0 * k + e,
-        );
-    }
-    p.rect(
-        Rect::new(cx - 9.0 * k, cy - 1.5 * k, 18.0 * k, 8.0 * k),
-        fill,
-        4.0 * k,
-    );
-    p.rect(
-        Rect::new(cx - 8.5 * k, cy - 8.0 * k, 9.0 * k, 9.0 * k),
-        fill,
-        4.5 * k,
-    );
-    p.rect(
-        Rect::new(cx - 1.0 * k, cy - 6.5 * k, 8.0 * k, 8.0 * k),
-        fill,
-        4.0 * k,
-    );
-    p.rect(
-        Rect::new(cx - 7.2 * k, cy + 3.1 * k, 14.4 * k, 1.9 * k),
-        shade,
-        0.95 * k,
-    );
-}
-
-/// 收起态右侧的天气图标：Create 主题用紫铜/黄铜/奶油/冷青蓝硬边平涂色块，液态主题用白蓝亮色。
-fn paint_weather_icon(p: &mut Painter, cx: f32, cy: f32, size: f32, kind: WeatherIconKind) {
+/// 收起态天气图标：12×12 像素方块字模（Minecraft 风格），Create 主题用黄铜/奶油/冷钢/青蓝硬边色块。
+fn paint_weather_icon(p: &mut Painter, x: f32, y: f32, size: f32, kind: WeatherIconKind) {
     let create = p.theme == ThemeKind::Create;
-    let s = size / 22.0;
-    let (sun, cloud, cloud_sh, accent, outline, outline_w) = if create {
-        (
+    let colors: [[u8; 4]; 6] = if create {
+        [
+            CR_OUTLINE,
             CR_BRASS,
+            CR_CREAM,
             CR_CREAM,
             CR_STEEL,
             CR_WEATHER_BLUE,
-            CR_OUTLINE,
-            1.0 * s,
-        )
+        ]
     } else {
-        (
+        [
+            [10, 22, 38, 190],
             [245, 205, 110, 255],
-            [242, 249, 255, 238],
-            [166, 196, 224, 215],
+            [255, 240, 190, 255],
+            [242, 249, 255, 255],
+            [166, 196, 224, 255],
             [150, 210, 255, 255],
-            [10, 22, 38, 110],
-            0.0,
-        )
+        ]
     };
-    match kind {
-        WeatherIconKind::Clear => {
-            paint_sun_icon(p, cx, cy, s, 6.0 * s, 8.2 * s, 3.2 * s, sun, outline, sun);
-        }
-        WeatherIconKind::Partly => {
-            paint_sun_icon(
-                p,
-                cx + 2.6 * s,
-                cy - 2.8 * s,
-                s,
-                4.0 * s,
-                5.4 * s,
-                2.2 * s,
-                sun,
-                outline,
-                sun,
-            );
-            paint_cloud_icon(
-                p,
-                cx - 1.8 * s,
-                cy + 2.2 * s,
-                0.72 * s,
-                cloud,
-                cloud_sh,
-                outline,
-                outline_w,
-            );
-        }
-        WeatherIconKind::Cloudy => {
-            paint_cloud_icon(p, cx, cy, 1.0 * s, cloud, cloud_sh, outline, outline_w);
-        }
-        WeatherIconKind::Rain => {
-            paint_cloud_icon(
-                p,
-                cx,
-                cy - 3.6 * s,
-                0.86 * s,
-                cloud,
-                cloud_sh,
-                outline,
-                outline_w,
-            );
-            for (dx, dy) in [(-5.0, 6.2), (0.0, 7.4), (5.0, 6.0)] {
-                p.line(
-                    cx + dx * s,
-                    cy + dy * s,
-                    3.8 * s,
-                    1.8 * s,
-                    0.35,
-                    accent,
-                );
+    let rows = weather_icon_sprite(kind);
+    let cell = size / 12.0;
+    for (r, row) in rows.iter().enumerate() {
+        let chars: Vec<char> = row.chars().collect();
+        let mut c = 0usize;
+        while c < 12 {
+            let ch = chars.get(c).copied().unwrap_or('.');
+            if ch == '.' || ch == ' ' {
+                c += 1;
+                continue;
             }
-        }
-        WeatherIconKind::Snow => {
-            paint_cloud_icon(
-                p,
-                cx,
-                cy - 3.8 * s,
-                0.86 * s,
-                cloud,
-                cloud_sh,
-                outline,
-                outline_w,
-            );
-            let fy = cy + 6.4 * s;
-            for i in 0..3 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_3;
-                p.line(cx, fy, 5.6 * s, 1.25 * s, a, accent);
+            let start = c;
+            while c < 12 {
+                let cur = chars.get(c).copied().unwrap_or('.');
+                if cur != ch {
+                    break;
+                }
+                c += 1;
             }
+            let idx = match ch {
+                'K' => 0,
+                'Y' => 1,
+                'L' => 2,
+                'W' => 3,
+                'G' => 4,
+                'B' => 5,
+                _ => continue,
+            };
+            let run = (c - start) as f32;
             p.rect(
-                Rect::new(cx - 6.8 * s, cy + 5.3 * s, 1.8 * s, 1.8 * s),
-                accent,
-                0.9 * s,
+                Rect::new(
+                    x + start as f32 * cell,
+                    y + r as f32 * cell,
+                    run * cell,
+                    cell,
+                ),
+                colors[idx],
+                0.0,
             );
-            p.rect(
-                Rect::new(cx + 5.0 * s, cy + 5.0 * s, 1.8 * s, 1.8 * s),
-                accent,
-                0.9 * s,
-            );
-        }
-        WeatherIconKind::Thunder => {
-            paint_cloud_icon(
-                p,
-                cx,
-                cy - 4.8 * s,
-                0.84 * s,
-                cloud,
-                cloud_sh,
-                outline,
-                outline_w,
-            );
-            p.line(cx, cy + 5.5 * s, 4.8 * s, 2.2 * s, -1.0, sun);
-            p.line(cx - 0.1 * s, cy + 9.0 * s, 4.6 * s, 2.2 * s, 1.0, sun);
-        }
-        WeatherIconKind::Fog => {
-            paint_cloud_icon(
-                p,
-                cx,
-                cy - 4.4 * s,
-                0.78 * s,
-                cloud,
-                cloud_sh,
-                outline,
-                outline_w,
-            );
-            p.line(cx - 4.0 * s, cy + 4.2 * s, 11.0 * s, 1.5 * s, 0.0, accent);
-            p.line(cx + 2.5 * s, cy + 6.6 * s, 12.0 * s, 1.5 * s, 0.0, accent);
-            p.line(cx - 2.0 * s, cy + 9.0 * s, 9.0 * s, 1.5 * s, 0.0, accent);
         }
     }
 }
@@ -6684,9 +6630,36 @@ mod tests {
         );
         assert_eq!(scene.glass.fx, 1.0);
         assert_eq!(scene.glass.fx_k, 1.0);
+        assert!(scene.glass.time >= 0.0 && scene.glass.time < 3600.0);
+        assert!(ui.weather_fx_animating());
         assert!(scene.texts.iter().any(|t| t.text == "测试区 小雨"));
-        // 天气图标（描边+云+雨滴）确实作为色块进入场景
+        // 12×12 像素天气图标（描边+云+雨滴）作为色块进入场景
         assert!(scene.shapes.len() >= 8, "shapes={}", scene.shapes.len());
+        // 天气图标在右侧主岛（收起态时钟布局），不再挤在文字左边
+        let body = ui.body_rect();
+        let icon_left = body.x + body.w - 35.0;
+        assert!(
+            scene.shapes.iter().all(|s| s.rect[0] >= icon_left - 1.0),
+            "图标外出现额外色块"
+        );
+        assert!(scene
+            .shapes
+            .iter()
+            .all(|s| s.rect[0] + s.rect[2] <= body.x + body.w + 1.0));
+        // 像素字模每张都是 12 行 × 12 列
+        for kind in [
+            WeatherIconKind::Clear,
+            WeatherIconKind::Partly,
+            WeatherIconKind::Cloudy,
+            WeatherIconKind::Fog,
+            WeatherIconKind::Rain,
+            WeatherIconKind::Snow,
+            WeatherIconKind::Thunder,
+        ] {
+            let sprite = weather_icon_sprite(kind);
+            assert_eq!(sprite.len(), 12);
+            assert!(sprite.iter().all(|row| row.chars().count() == 12));
+        }
     }
 
     #[test]

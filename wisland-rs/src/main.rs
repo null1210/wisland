@@ -885,6 +885,9 @@ impl App {
         if st.downloads.iter().any(|d| d.active) {
             st.wants_redraw = true;
         }
+        if st.ui.weather_fx_animating() {
+            st.wants_redraw = true;
+        }
         if st.ui.drag_hover || st.ui.box_open.active() || st.drag_out_at.is_some() {
             st.wants_redraw = true;
         }
@@ -902,6 +905,7 @@ impl App {
             || st
                 .ui
                 .music_animating(now_unix, st.media_snapshot.playing)
+            || st.ui.weather_fx_animating()
             || st.drag_out_at.is_some()
             || st.snap.is_some()
             || st.center_anim.is_some()
