@@ -34,7 +34,7 @@ fn embed_exe_icon(manifest_dir: &Path) {
     if target_os != "windows" || target_env != "msvc" {
         return;
     }
-    let ico = manifest_dir.join("..").join("assets").join("wisland.ico");
+    let ico = manifest_dir.join("..").join("assets").join("wisland-ticket.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
     if !ico.exists() {
         return;
