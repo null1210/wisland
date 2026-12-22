@@ -92,6 +92,13 @@ pub struct Config {
     /// 原点所在边（旧配置缺失时按底边处理）
     #[serde(default)]
     pub home_edge: Option<String>,
+    /// 天气定位（区县名 / 经纬度）；缺省时按 IP 自动定位
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_lon: Option<f64>,
 }
 
 fn default_pos() -> f64 {
@@ -114,6 +121,9 @@ impl Default for Config {
             theme: ThemeKind::Liquid,
             home_pos: None,
             home_edge: None,
+            weather_place: None,
+            weather_lat: None,
+            weather_lon: None,
         }
     }
 }

@@ -11,6 +11,7 @@ mod model;
 mod platform;
 mod ui;
 mod updater;
+mod weather;
 mod wechat;
 
 use anim::Spring;
@@ -114,6 +115,7 @@ struct State {
     drag_out_at: Option<Instant>,
     media: media::MediaHandle,
     lyrics_service: lyrics::LyricsService,
+    weather_service: weather::WeatherService,
     media_snapshot: media::MediaSnapshot,
     cover: Option<gfx::CoverData>,
     lyrics: Option<lyrics::Lyrics>,
@@ -643,6 +645,14 @@ impl App {
         };
         if lyrics_changed {
             st.lyrics = lyr;
+            st.wants_redraw = true;
+        }
+
+        // 天气快照：后台线程获取当前区县与天气状态，变化时写入 UI
+        let wx = st.weather_service.snapshot();
+        if wx.place != st.ui.weather_place || wx.desc != st.ui.weather_desc {
+            st.ui.weather_place = wx.place;
+            st.ui.weather_desc = wx.desc;
             st.wants_redraw = true;
         }
 
@@ -1613,6 +1623,11 @@ impl ApplicationHandler for App {
         let (hh, mm, _, _, _) = ui::local_time_parts();
         let media = media::MediaHandle::start();
         let lyrics_service = lyrics::LyricsService::start(media.shared.clone(), true);
+        let weather_service = weather::WeatherService::start(
+            config.weather_lat,
+            config.weather_lon,
+            config.weather_place.clone(),
+        );
         let media_snapshot = media
             .shared
             .lock()
@@ -1631,6 +1646,7 @@ impl ApplicationHandler for App {
         self.state = Some(State {
             media,
             lyrics_service,
+            weather_service,
             media_snapshot,
             cover,
             lyrics: None,

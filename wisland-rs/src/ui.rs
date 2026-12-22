@@ -21,7 +21,7 @@ const STUB_H_SIDE: f32 = 46.0;
 const STUB_NOTCH: f32 = 3.2;
 const STUB_NOTCH_SIDE: f32 = 3.0;
 /// 左右侧边吸附时的纵向排版尺寸（参考旧版 Python compact.py 的 W_SIDE_*/H_SIDE_*）
-const SIDE_W_CLOCK: f32 = 64.0;
+const SIDE_W_CLOCK: f32 = 76.0;
 const SIDE_H_CLOCK: f32 = 112.0;
 const SIDE_W_MUSIC: f32 = 86.0;
 const SIDE_H_MUSIC: f32 = 176.0;
@@ -942,6 +942,9 @@ pub struct Ui {
     /// 设置页「检查更新并获取」的状态文案与忙碌标记（由 main 的更新线程写入）
     pub update_status: String,
     pub update_busy: bool,
+    /// 收起态时钟右侧的天气文案（区县名 / 天气状态，由后台天气线程写入）
+    pub weather_place: String,
+    pub weather_desc: String,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
     pub edge: Edge,
     /// 沿吸附边方向的胶囊中心（窗口逻辑坐标）；主线程按屏幕比例换算后写入
@@ -1055,6 +1058,8 @@ impl Ui {
             theme,
             update_status: String::new(),
             update_busy: false,
+            weather_place: String::new(),
+            weather_desc: String::new(),
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
             body_gap: 0.0,
@@ -1952,18 +1957,14 @@ impl Ui {
             }
         }
 
-        // 收起态被音乐/下载/微信消息占用时，左侧分裂出显示当前时间的小胶囊；
-        // 展开态沿用邮票布局，始终保留存根（空闲展开时也淡入出现）。
+        // 收起态空闲时钟也使用车票存根：左侧存根显示时间，右侧主岛显示天气与日期；
+        // 拖拽小箱子时暂时让位。展开态沿用邮票布局，始终保留存根。
         let box_visible = self.box_open.x > 0.04
             || self.box_open.target > 0.04
             || self.drag_hover
             || self.stash_box_show
             || self.stash_box_active;
-        let occupied = !box_visible
-            && (self.msg.is_some()
-                || active_downloads
-                || self.compact_view == CompactView::Music);
-        let want_stub = self.expanded_target || occupied;
+        let want_stub = self.expanded_target || !box_visible;
         self.show_split_clock = want_stub;
         self.split_clock.to(if want_stub { 1.0 } else { 0.0 }, 520.0, 0.72);
 
@@ -2492,11 +2493,10 @@ impl Ui {
             self.compact_w = tw;
             self.compact_h = th;
         }
-        // 展开态始终保留邮票存根；收起态由 tick 中 occupied 决定是否显示（音乐/下载/消息占用时）
+        // 展开态始终保留邮票存根；收起态空闲时钟/音乐/下载/消息都保留左侧存根
         self.show_split_clock = self.expanded_target
             || self.split_clock.target > 0.5
-            || (compact_visible
-                && !matches!(mode, CompactMode::Clock | CompactMode::DragOpen | CompactMode::StashTease));
+            || (compact_visible && !matches!(mode, CompactMode::DragOpen | CompactMode::StashTease));
 
         // ── 几何 ──
         let target_h = panel_h_for(self.page, !stash.is_empty());
@@ -2722,7 +2722,6 @@ impl Ui {
         let base_row = self.compact_base_row(body, stacked_msg);
         let base_cx = base_row.cx();
         let base_cy = base_row.cy();
-        let base_left = base_cx - 78.0;
         let base_right = base_cx + 78.0;
 
         // 侧边吸附：收起态改为纵向排版（时钟 / 音乐 / 下载 / 微信消息各自按窄高卡片绘制）
@@ -2768,23 +2767,36 @@ impl Ui {
 
         match mode {
             CompactMode::Clock => {
-                let (hh, mm, _, _, wd) = local_time_parts();
-                let tstr = format!("{:02}:{:02}", hh, mm);
-                p.text(tstr, base_left, base_row.y + 7.5, 15.5, 22.0, true, TEXT, 74.0, 0);
-                let (_, _, mo, day, _) = local_time_parts();
-                let wd_name = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-                    .get(wd as usize)
-                    .unwrap_or(&"周六");
+                // 时间已在左侧车票存根里绘制；右侧主岛上行放天气（区县 + 状态），下行放日期与星期
+                let weather = self.weather_display_text();
+                let wsize = if estimate_text_width(&weather, 12.5) > base_row.w - 16.0 {
+                    10.0
+                } else {
+                    12.5
+                };
                 p.text(
-                    format!("{}/{} {}", mo, day, wd_name),
-                    base_right - 10.0,
-                    base_row.y + 10.5,
-                    11.5,
-                    16.0,
+                    weather,
+                    base_cx,
+                    base_row.y + 4.0,
+                    wsize,
+                    17.0,
+                    true,
+                    TEXT,
+                    base_row.w - 12.0,
+                    1,
+                );
+                let (_, _, mo, day, wd) = local_time_parts();
+                let yy = local_year_short();
+                p.text(
+                    compact_date_label(yy, mo, day, wd),
+                    base_cx,
+                    base_row.y + 20.5,
+                    10.0,
+                    13.5,
                     false,
                     TEXT2,
-                    92.0,
-                    2,
+                    base_row.w - 12.0,
+                    1,
                 );
                 if self.unread_wechat > 0 {
                     // 微信未读：小绿点（颜色与消息预览图标一致）
@@ -3087,18 +3099,35 @@ impl Ui {
 
     // ─────────────── 侧边吸附纵向收起态绘制 ───────────────
 
+    fn weather_display_text(&self) -> String {
+        let place = self.weather_place.trim();
+        let desc = self.weather_desc.trim();
+        match (place.is_empty(), desc.is_empty()) {
+            (false, false) => format!("{place} {desc}"),
+            (false, true) => place.to_string(),
+            (true, false) => desc.to_string(),
+            (true, true) => "天气获取中".to_string(),
+        }
+    }
+
     fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
         let cx = body.cx();
-        let (hh, mm, mo, day, wd) = local_time_parts();
+        let (_, _, mo, day, wd) = local_time_parts();
+        let weather = self.weather_display_text();
+        let wsize = if estimate_text_width(&weather, 11.5) > body.w - 8.0 {
+            9.5
+        } else {
+            11.5
+        };
         p.text(
-            format!("{:02}:{:02}", hh, mm),
+            weather,
             cx,
-            body.y + 17.0,
-            15.0,
-            21.0,
+            body.y + 14.0,
+            wsize,
+            17.0,
             true,
             TEXT,
-            body.w - 4.0,
+            body.w - 6.0,
             1,
         );
         let line = if p.theme == ThemeKind::Create {
@@ -3106,25 +3135,23 @@ impl Ui {
         } else {
             [255, 255, 255, 34]
         };
-        p.rect(Rect::new(body.x + 12.0, body.y + 44.0, body.w - 24.0, 1.0), line, 0.5);
+        p.rect(Rect::new(body.x + 12.0, body.y + 39.0, body.w - 24.0, 1.0), line, 0.5);
+        let yy = local_year_short();
         p.text(
-            format!("{}/{}", mo, day),
+            format!("（{:02}/{:02}/{:02}）", yy, mo, day),
             cx,
-            body.y + 53.0,
-            12.0,
-            17.0,
+            body.y + 47.0,
+            9.4,
+            14.5,
             true,
             TEXT,
-            body.w - 6.0,
+            body.w - 4.0,
             1,
         );
-        let wd_name = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-            .get(wd as usize)
-            .unwrap_or(&"周二");
         p.text(
-            *wd_name,
+            weekday_cn(wd),
             cx,
-            body.y + 73.0,
+            body.y + 68.0,
             11.0,
             15.0,
             false,
@@ -6038,6 +6065,24 @@ pub fn local_time_parts() -> (u16, u16, u16, u16, u16) {
     (st.wHour, st.wMinute, st.wMonth, st.wDay, st.wDayOfWeek)
 }
 
+pub fn local_year_short() -> u16 {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    st.wYear % 100
+}
+
+fn weekday_cn(wd: u16) -> &'static str {
+    ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        .get(wd as usize)
+        .copied()
+        .unwrap_or("周六")
+}
+
+/// 收起态日期格式：`（YY/MM/DD）周X`
+fn compact_date_label(yy: u16, mo: u16, day: u16, wd: u16) -> String {
+    format!("（{:02}/{:02}/{:02}）{}", yy % 100, mo, day, weekday_cn(wd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6098,6 +6143,62 @@ mod tests {
         let paused_b = Ui::music_eq_heights(1_760_000_000.18, false);
         assert!(paused_a.iter().all(|h| *h >= 4.0 && *h <= 12.0));
         assert!((0..4).any(|i| (paused_a[i] - paused_b[i]).abs() > 0.02));
+    }
+
+    #[test]
+    fn idle_clock_uses_ticket_stub_with_weather_and_date() {
+        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "潞州区".into();
+        ui.weather_desc = "阴".into();
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..90 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        assert!(ui.show_split_clock, "空闲收起态也应显示车票存根");
+        let body = ui.body_rect();
+        let stub = ui
+            .split_clock_rect(body)
+            .expect("空闲收起态车票存根应有矩形");
+        assert!(stub.x < body.x);
+        assert!((stub.w - STUB_W).abs() < 2.0);
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        assert!(scene.texts.iter().any(|t| t.text == "潞州区 阴"));
+        let (hh, mm, mo, day, wd) = local_time_parts();
+        let time = format!("{:02}:{:02}", hh, mm);
+        let date = compact_date_label(local_year_short(), mo, day, wd);
+        assert!(scene.texts.iter().any(|t| t.text == time && t.x > stub.x && t.x < stub.x + stub.w));
+        assert!(scene.texts.iter().any(|t| t.text == date));
+    }
+
+    #[test]
+    fn compact_date_label_matches_requested_format() {
+        assert_eq!(compact_date_label(26, 12, 22, 2), "（26/12/22）周二");
+        assert_eq!(compact_date_label(5, 1, 4, 0), "（05/01/04）周日");
     }
 
     #[test]
