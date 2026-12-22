@@ -299,17 +299,20 @@ fn rain_strip(
     let total_cols = w / cell;
     let total_rows = h / cell;
     let phase = cx01 * 23.0;
-    // 整格摆动（±1 格），避免亚像素柔边
-    let sway = round(0.55 * sin(wt * 0.5 + phase));
+    // 整格摆动（±2 格），避免亚像素柔边；缩短周期让雨条明显左右晃
+    let sway = round(1.7 * sin(wt * 5.0 + phase));
     let center = round(cx01 * total_cols + sway);
     let cw = max(2.0, round(hw));
     let left = center - floor(cw * 0.5);
     if (gc < left || gc >= left + cw) {
         return bg;
     }
-    let len_c = max(2.0, round(len01 * total_rows * (0.92 + 0.08 * sin(wt * 0.25 + phase * 1.3))));
-    let top_f = (top01 + 0.04 * (0.5 + 0.5 * sin(wt * 0.25 + phase * 0.7))) * total_rows;
-    let top_c = floor(top_f + 0.5);
+    let len_c = max(3.0, round(len01 * total_rows + 1.9 * sin(wt * 4.0 + phase * 1.3)));
+    let top_c = clamp(
+        floor((top01 + 0.04 * (0.5 + 0.5 * sin(wt * 3.0 + phase * 0.7))) * total_rows + 0.5),
+        0.0,
+        3.0,
+    );
     let r = gr - top_c;
     if (r < 0.0 || r >= len_c) {
         return bg;
@@ -346,10 +349,10 @@ fn snow_pixel(
     let total_cols = w / cell;
     let total_rows = h / cell;
     var out = bg;
-    // 顶部积雪：逐列 1–2 格高，随位置与时间缓慢起伏
+    // 顶部积雪：逐列 1–2 格高，随位置与时间明显起伏（约 4–6 秒一轮）
     let cap_px = 2.1
-        + 0.55 * sin((gc + 0.5) * cell / sc * 0.075 + wt * 0.5)
-        + 0.28 * sin((gc + 0.5) * cell / sc * 0.21 - wt * 0.25);
+        + 0.70 * sin((gc + 0.5) * cell / sc * 0.075 + wt * 4.0)
+        + 0.42 * sin((gc + 0.5) * cell / sc * 0.21 - wt * 5.0);
     let cap_cells = clamp(round(cap_px / cell + 0.25), 1.0, 2.0);
     if (gr >= 0.0 && gr < cap_cells) {
         return mix(bg, hi, 0.94 * fxk);
@@ -387,13 +390,14 @@ fn snow_pixel(
         } else if (gc == left + wc - 1.0 && wc > 1.0) {
             ic = sh;
         }
-        let glint = select(0.82, 0.96, sin(wt * 1.0 + cx01 * 70.0) > 0.3);
+        let glint = select(0.74, 0.98, sin(wt * 5.0 + cx01 * 70.0) > 0.2);
         out = mix(out, ic, 0.95 * glint * fxk);
     }
     return out;
 }
 
-// 像素雪花：5×5 像素菱形大雪花 / 3×3 十字小雪花，整格漂移、明暗跳闪
+// 像素雪花：5×5 像素菱形大雪花 / 3×3 十字小雪花。整格大幅漂移（左右 ±2 格多、上下 ±1 格）
+// 与快速明暗跳闪，约 6–7 秒一轮。
 fn snow_flake_anim(
     bg: vec3<f32>,
     px: f32,
@@ -415,8 +419,8 @@ fn snow_flake_anim(
     let gr = floor(py / cell);
     let total_cols = w / cell;
     let total_rows = h / cell;
-    let cx = floor(x01 * total_cols + round(0.85 * sin(wt * 0.5 + seed * 2.1)));
-    let cy = floor(y01 * total_rows + round(0.5 * sin(wt * 0.75 + seed * 1.3)));
+    let cx = floor(x01 * total_cols + round(2.4 * sin(wt * 4.0 + seed * 2.1)));
+    let cy = floor(y01 * total_rows + round(1.1 * sin(wt * 5.0 + seed * 1.3)));
     let dx = gc - cx;
     let dy = gr - cy;
     let adx = abs(dx);
@@ -438,9 +442,9 @@ fn snow_flake_anim(
     if (!on) {
         return bg;
     }
-    let bright = sin(wt * 0.75 + seed * 3.7) > 0.15;
+    let bright = sin(wt * 5.0 + seed * 3.7) > 0.15;
     let cc = select(mid, hi, bright || (adx == 0.0 && ady == 0.0));
-    let aa = select(0.58, 0.88, bright) * fxk;
+    let aa = select(0.58, 0.90, bright) * fxk;
     return mix(bg, cc, aa);
 }
 
@@ -756,30 +760,30 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                 }
             }
         }
-        // 4) 阴天/多云：底部几朵更大更圆润的半透明灰云，灰度各不相同，缓慢漂移浮动
+        // 4) 阴天/多云：底部几朵更大更圆润的半透明像素灰云，灰度各不相同，左右漂移 + 上下浮动幅度加大
         if (fx > 3.5 && fx < 4.5 && fxk > 0.01) {
             col = cloud_layer(
                 col, p, u.half, 0.085, 42.0 * sc, 9.5 * sc, sc,
-                2.3 * sc * sin(wt * 0.5 + 0.4),
-                0.4 * sc * sin(wt * 0.25 + 1.1),
+                3.6 * sc * sin(wt * 2.5 + 0.4),
+                1.8 * sc * sin(wt * 3.5 + 1.1),
                 0.66, 0.68, 0.84, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.27, 58.0 * sc, 11.5 * sc, sc,
-                2.8 * sc * sin(wt * 0.25 + 2.0),
-                0.55 * sc * sin(wt * 0.5 + 0.3),
+                4.2 * sc * sin(wt * 2.2 + 2.0),
+                2.0 * sc * sin(wt * 3.0 + 0.3),
                 0.56, 0.60, 0.78, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.54, 64.0 * sc, 12.5 * sc, sc,
-                3.0 * sc * sin(wt * 0.25 + 4.1),
-                0.55 * sc * sin(wt * 0.5 + 2.2),
+                4.8 * sc * sin(wt * 2.0 + 4.1),
+                2.2 * sc * sin(wt * 3.3 + 2.2),
                 0.48, 0.56, 0.74, fxk,
             );
             col = cloud_layer(
                 col, p, u.half, 0.84, 52.0 * sc, 10.5 * sc, sc,
-                2.4 * sc * sin(wt * 0.5 + 5.3),
-                0.4 * sc * sin(wt * 0.25 + 3.4),
+                3.8 * sc * sin(wt * 2.6 + 5.3),
+                1.8 * sc * sin(wt * 3.8 + 3.4),
                 0.62, 0.64, 0.81, fxk,
             );
         }
