@@ -2997,9 +2997,24 @@ impl Ui {
         let (hh, mm, _, _, _) = local_time_parts();
         let saved = p.alpha;
         p.alpha = alpha * smoothstep(0.30, 0.95, k);
-        let col = if p.theme == ThemeKind::Create { CR_CREAM } else { TEXT };
+        let time_str = format!("{:02}:{:02}", hh, mm);
+        let col = if p.theme == ThemeKind::Create { CR_BRASS } else { TEXT };
+        if p.theme == ThemeKind::Create {
+            // 黄铜字压在紫铜底上对比偏弱，垫一层极轻的深色投影保证可读
+            p.text(
+                time_str.clone(),
+                mr.cx() + 0.8,
+                mr.cy() - 8.5,
+                14.5,
+                19.0,
+                true,
+                with_a(CR_OUTLINE, 190),
+                mr.w - 4.0,
+                1,
+            );
+        }
         p.text(
-            format!("{:02}:{:02}", hh, mm),
+            time_str,
             mr.cx(),
             mr.cy() - 9.5,
             14.5,
