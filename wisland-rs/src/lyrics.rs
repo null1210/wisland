@@ -59,14 +59,7 @@ impl Lyrics {
         }
     }
 
-    pub fn widest(&self) -> &str {
-        self.lines
-            .iter()
-            .max_by_key(|s| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>())
-            .map(|s| s.as_str())
-            .unwrap_or("")
     }
-}
 
 pub struct LyricsShared {
     pub active_key: String,

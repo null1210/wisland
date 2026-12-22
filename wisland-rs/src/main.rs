@@ -103,6 +103,12 @@ struct State {
     cover: Option<gfx::CoverData>,
     lyrics: Option<lyrics::Lyrics>,
     media_sig: String,
+    /// 上一帧是否在播放 / 曲目键：用于播放时自动切到音乐歌词视图
+    media_was_playing: bool,
+    media_prev_key: String,
+    /// 自动展示音乐视图前的收起视图；暂停 8 秒后回到该视图（对齐旧版 media.auto_show）
+    compact_prev_view: Option<ui::CompactView>,
+    compact_back_at: Option<Instant>,
     controls: controls::ControlsHandle,
     controls_state: controls::ControlsState,
     controls_ver: u64,
@@ -545,6 +551,43 @@ impl App {
             st.cover = Some(demo_cover());
             st.lyrics = Some(demo_lyrics());
         }
+        // 播放自动展示音乐歌词视图（旧版 media.auto_show 逻辑）：
+        // 开始播放 / 切歌时若在时钟视图则切到音乐；暂停 8 秒后回到原来的时钟视图
+        let playing_now = st.media_snapshot.has_session
+            && st.media_snapshot.playing
+            && !st.media_snapshot.title.trim().is_empty();
+        let media_key = format!(
+            "{}|{}|{}",
+            st.media_snapshot.app_id,
+            st.media_snapshot.title,
+            st.media_snapshot.artist
+        );
+        if playing_now && (!st.media_was_playing || media_key != st.media_prev_key) {
+            st.compact_back_at = None;
+            if st.ui.compact_view == ui::CompactView::Clock {
+                st.compact_prev_view = Some(ui::CompactView::Clock);
+                st.ui.set_compact_view(ui::CompactView::Music);
+                st.wants_redraw = true;
+            }
+        } else if !playing_now && st.media_was_playing && st.compact_prev_view.is_some() {
+            st.compact_back_at = Some(now_inst + Duration::from_secs(8));
+        }
+        if let Some(t) = st.compact_back_at {
+            if now_inst >= t {
+                st.compact_back_at = None;
+                if st.ui.compact_view == ui::CompactView::Music {
+                    if let Some(prev) = st.compact_prev_view.take() {
+                        st.ui.set_compact_view(prev);
+                        st.wants_redraw = true;
+                    }
+                } else {
+                    st.compact_prev_view = None;
+                }
+            }
+        }
+        st.media_was_playing = playing_now;
+        st.media_prev_key = media_key;
+
         let music_anim = st
             .ui
             .music_animating(now_unix, st.media_snapshot.playing);
@@ -1386,6 +1429,10 @@ impl ApplicationHandler for App {
             cover,
             lyrics: None,
             media_sig: String::new(),
+            media_was_playing: false,
+            media_prev_key: String::new(),
+            compact_prev_view: None,
+            compact_back_at: None,
             _window: window,
             hwnd,
             renderer,

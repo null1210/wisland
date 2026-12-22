@@ -592,6 +592,35 @@ fn estimate_text_width(s: &str, size: f32) -> f32 {
     w
 }
 
+// ─────────────── 收起态音乐胶囊：按当前歌词完整显示的尺寸 ───────────────
+/// 左右固定元素（封面、间距、律动条、播放键）占用的宽度：文本可用宽 = 胶囊宽 - 122
+const MUSIC_TEXT_CHROME: f32 = 122.0;
+const MUSIC_MIN_W: f32 = 334.0;
+/// 窗口逻辑宽 900，胶囊最宽 880，左右各留 10px 安全边
+const MUSIC_MAX_W: f32 = 880.0;
+const MUSIC_FONT: f32 = 13.0;
+const MUSIC_TEXT_PAD: f32 = 24.0;
+
+/// 给定歌词文本，返回 (胶囊目标宽度, 字号)。
+/// 常见句保持 13px 并让胶囊随句子长度伸缩；超过胶囊上限的长句整体缩小字号，保证整句完整显示不省略。
+fn music_lyric_layout(text: &str) -> (f32, f32) {
+    let est = estimate_text_width(text, MUSIC_FONT);
+    // estimate 是近似字宽，留 8% + 12px 余量，避免真实字形略宽时被省略号截断
+    let est_safe = est * 1.08;
+    let want_text = est_safe + 12.0;
+    let want_w = (want_text + MUSIC_TEXT_CHROME + MUSIC_TEXT_PAD).clamp(MUSIC_MIN_W, MUSIC_MAX_W);
+    let tw = (want_w - MUSIC_TEXT_CHROME).max(20.0);
+    let usable = (tw - MUSIC_TEXT_PAD).max(10.0);
+    let font = if want_text > usable {
+        // 固定 12px 余量后按比例缩小字形，使 est*1.08*scale + 12 恰好落进可用宽度
+        let scaled = MUSIC_FONT * ((usable - 12.0).max(4.0) / est_safe.max(1.0));
+        scaled.clamp(7.0, MUSIC_FONT)
+    } else {
+        MUSIC_FONT
+    };
+    (want_w, font)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -688,7 +717,8 @@ pub struct Ui {
     lyr_cur: String,
     lyr_is_lyric: bool,
     lyr_prev_center: bool,
-    pub lyr_marquee: bool,
+    /// 收起态音乐歌词当前字号（长句会自动缩小以完整显示）
+    lyr_font: f32,
 
     // 展开状态机
     pub pinned: bool,
@@ -790,7 +820,7 @@ impl Ui {
             lyr_cur: String::new(),
             lyr_is_lyric: false,
             lyr_prev_center: false,
-            lyr_marquee: false,
+            lyr_font: 13.0,
             pinned,
             refraction,
             theme,
@@ -935,7 +965,11 @@ impl Ui {
                 } else {
                     WIN_W * 0.5
                 };
-                let cx = self.body_along + (target - self.body_along) * e;
+                // 收起态宽歌词胶囊可能比普通胶囊宽很多：始终整颗留在窗口画布内（左右留 2px）
+                let pad = 2.0 * (1.0 - e);
+                let lo = ew * 0.5 + pad;
+                let hi = (WIN_W - ew * 0.5 - pad).max(lo);
+                let cx = (self.body_along + (target - self.body_along) * e).clamp(lo, hi);
                 let cy = if self.edge == Edge::Top {
                     eff_gap + eh * 0.5
                 } else {
@@ -952,7 +986,10 @@ impl Ui {
                 } else {
                     WIN_H * 0.5
                 };
-                let cy = self.body_along + (target - self.body_along) * e;
+                let pad = 2.0 * (1.0 - e);
+                let lo = eh * 0.5 + pad;
+                let hi = (WIN_H - eh * 0.5 - pad).max(lo);
+                let cy = (self.body_along + (target - self.body_along) * e).clamp(lo, hi);
                 let cx = if self.edge == Edge::Left {
                     eff_gap + ew * 0.5
                 } else {
@@ -1355,9 +1392,9 @@ impl Ui {
             self.msg_hover = false;
         }
 
-        // 音乐视图宽度 & 歌词换行动画状态
-        self.compact_w = self.compact_music_width(media, lyrics);
+        // 歌词换行动画状态 & 音乐视图宽度（宽度跟随当前歌词整句自适应）
         self.update_lyric_state(now_unix, media, lyrics);
+        self.compact_w = self.compact_music_width(media);
         // 主页播放卡片悬停弹簧（封面放大上浮、进度条加粗）
         let media_zone = self.home_media_rect_actual().inflate(4.0);
         let over_media = self.expanded_target
@@ -1643,18 +1680,27 @@ impl Ui {
         if self.expanded_target {
             return;
         }
-        self.compact_view = match (self.compact_view, forward) {
+        let next = match (self.compact_view, forward) {
             (CompactView::Clock, true) => CompactView::Music,
             (CompactView::Music, false) => CompactView::Clock,
             (CompactView::Clock, false) => CompactView::Music,
             (CompactView::Music, true) => CompactView::Clock,
         };
+        self.set_compact_view(next);
+    }
+
+    /// 直接切换到指定收起态视图（媒体自动展示 / 暂停后回到原视图使用）
+    pub fn set_compact_view(&mut self, view: CompactView) {
+        if self.compact_view == view {
+            return;
+        }
+        self.compact_view = view;
         self.view_t.x = 0.0;
         self.view_t.v = 0.0;
         self.view_t.to(1.0, 680.0, 0.95);
     }
 
-    /// 是否处于需要连续刷新（封面律动条 / 歌词滚动 / 进度条 / 封面悬停）的音乐界面
+    /// 是否处于需要连续刷新（封面律动条 / 歌词切换动画 / 进度条 / 封面悬停）的音乐界面
     pub fn music_animating(&self, now: f64, playing: bool) -> bool {
         let transition = (now - self.lyr_t).abs() < 0.36;
         let music_box_hidden = self.box_open.x < 0.05;
@@ -1665,7 +1711,7 @@ impl Ui {
             && !self.stash_box_show;
         let home_music = self.expanded_target && self.page == Page::Home;
         if compact_music {
-            return playing || transition || self.lyr_marquee;
+            return playing || transition;
         }
         if home_music {
             return playing || transition || self.media_hover.active();
@@ -1673,7 +1719,7 @@ impl Ui {
         false
     }
 
-    fn compact_music_width(&self, media: &MediaSnapshot, lyrics: Option<&Lyrics>) -> f32 {
+    fn compact_music_width(&self, media: &MediaSnapshot) -> f32 {
         if self.msg.is_some() {
             return MSG_COMPACT_W;
         }
@@ -1684,12 +1730,12 @@ impl Ui {
         if !has_media {
             return COMPACT_W;
         }
-        let widest = lyrics
-            .map(|l| estimate_text_width(l.widest(), 13.0))
-            .unwrap_or(0.0);
-        let lyr_w = (widest + 160.0).clamp(190.0, 760.0);
-        let w = lyr_w.max(300.0) + 34.0;
-        w.clamp(COMPACT_W, 600.0)
+        let text = if self.lyr_cur.is_empty() {
+            "未在播放"
+        } else {
+            self.lyr_cur.as_str()
+        };
+        music_lyric_layout(text).0
     }
 
     fn update_lyric_state(&mut self, now: f64, media: &MediaSnapshot, lyrics: Option<&Lyrics>) {
@@ -1744,9 +1790,8 @@ impl Ui {
             self.lyr_t = now;
         }
         self.lyr_is_lyric = is_lyric;
-        let full = estimate_text_width(&text, 13.0);
-        let tw = (self.compact_w - 122.0).max(20.0);
-        self.lyr_marquee = full > tw;
+        let (_, font) = music_lyric_layout(&text);
+        self.lyr_font = font;
         self.lyr_cur = text;
     }
 
@@ -1778,8 +1823,8 @@ impl Ui {
             .cursor
             .and_then(|(x, y)| self.hit_test(x, y));
         self.hits.clear();
-        self.compact_w = self.compact_music_width(media, lyrics);
         self.update_lyric_state(now, media, lyrics);
+        self.compact_w = self.compact_music_width(media);
 
         let mut shapes: Vec<ShapeInstance> = Vec::with_capacity(96);
         let mut images: Vec<ImageInstance> = Vec::with_capacity(8);
@@ -2445,7 +2490,7 @@ impl Ui {
             p.rect(br, [246, 250, 255, 216], 1.8);
         }
 
-        // 中间文本：当前歌词（居中）或 标题 · 歌手（靠左），过长时跑马灯滚动
+        // 中间文本：完整显示当前歌词（居中）或 标题 · 歌手（靠左）；胶囊宽度随整句自适应，长句缩放字号，不再滚动/省略
         let tx = cr.x + cr.w + 10.0;
         let tw = (bx - 10.0 - tx).max(0.0);
         if tw < 8.0 {
@@ -2456,6 +2501,7 @@ impl Ui {
         } else {
             self.lyr_cur.as_str()
         };
+        let fs = self.lyr_font.clamp(7.0, MUSIC_FONT);
         let clip = [tx, body.y, tw, body.h];
         let k = ease_out_cubic(((now - self.lyr_t) / 0.32) as f32);
         let animating = k < 1.0 && !self.lyr_prev.is_empty();
@@ -2467,15 +2513,16 @@ impl Ui {
             } else {
                 (tx, 0)
             };
+            let prev_max = tw.max(estimate_text_width(&self.lyr_prev, fs) * 1.12 + 16.0);
             p.text_clipped(
                 &self.lyr_prev,
                 ox,
                 body.y + 8.0 - 9.0 * k,
-                13.0,
+                fs,
                 20.0,
                 false,
                 [246, 250, 255, a],
-                tw,
+                prev_max,
                 oa,
                 clip,
             );
@@ -2486,49 +2533,25 @@ impl Ui {
         } else {
             255
         };
-        let full = estimate_text_width(text, 13.0);
-        if full <= tw {
-            let (x, align) = if self.lyr_is_lyric && text != "未在播放" {
-                (tx + tw * 0.5, 1)
-            } else {
-                (tx, 0)
-            };
-            p.text_clipped(
-                text,
-                x,
-                y_new,
-                13.0,
-                20.0,
-                false,
-                [246, 250, 255, alpha_new],
-                tw,
-                align,
-                clip,
-            );
+        // 胶囊正在弹簧伸缩时允许文本按目标宽度排版，仅由当前本体裁剪区裁切，避免过渡瞬间闪省略号
+        let draw_max = tw.max(estimate_text_width(text, fs) * 1.12 + 16.0);
+        let (x, align) = if self.lyr_is_lyric && text != "未在播放" {
+            (tx + tw * 0.5, 1)
         } else {
-            // 跑马灯：先停留 2 秒，再以 34px/s 滚动，间隔 40px 循环
-            let gap = 40.0f32;
-            let speed = 34.0f32;
-            let period = (full + gap) / speed;
-            let t = (now - self.lyr_t).max(0.0) as f32;
-            let ph = t % (period + 2.0);
-            let off = if ph < 2.0 { 0.0 } else { (ph - 2.0) * speed };
-            for kk in 0..2 {
-                let x = tx - off + kk as f32 * (full + gap);
-                p.text_clipped(
-                    text,
-                    x,
-                    y_new,
-                    13.0,
-                    20.0,
-                    false,
-                    [246, 250, 255, alpha_new],
-                    full + 4.0,
-                    0,
-                    clip,
-                );
-            }
-        }
+            (tx, 0)
+        };
+        p.text_clipped(
+            text,
+            x,
+            y_new,
+            fs,
+            20.0,
+            false,
+            [246, 250, 255, alpha_new],
+            draw_max,
+            align,
+            clip,
+        );
     }
 
     // ─────────────── 展开态绘制 ───────────────
@@ -4426,4 +4449,52 @@ pub fn local_time_parts() -> (u16, u16, u16, u16, u16) {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st = unsafe { GetLocalTime() };
     (st.wHour, st.wMinute, st.wMonth, st.wDay, st.wDayOfWeek)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inflated(text: &str, font: f32) -> f32 {
+        estimate_text_width(text, font) * 1.08 + 12.0
+    }
+
+    #[test]
+    fn short_lyric_stays_min_width_and_full_size() {
+        let (w, font) = music_lyric_layout("夜色渐浓");
+        assert_eq!(w, MUSIC_MIN_W);
+        assert_eq!(font, MUSIC_FONT);
+        let tw = w - MUSIC_TEXT_CHROME;
+        assert!(inflated("夜色渐浓", font) <= tw);
+    }
+
+    #[test]
+    fn medium_lyric_widens_capsule_instead_of_scrolling() {
+        let line = "沿着没有尽头的街道一直走到天亮";
+        let (w, font) = music_lyric_layout(line);
+        assert!(w > MUSIC_MIN_W && w < MUSIC_MAX_W);
+        assert_eq!(font, MUSIC_FONT);
+        let tw = w - MUSIC_TEXT_CHROME;
+        assert!(inflated(line, font) <= tw);
+    }
+
+    #[test]
+    fn very_long_lyric_caps_at_max_width_and_shrinks_font() {
+        let line = "这是一句非常非常非常长的歌词用来验证极端情况下也能在收起态胶囊里整句完整显示出来不会出现省略号或者滚动条";
+        let (w, font) = music_lyric_layout(line);
+        assert_eq!(w, MUSIC_MAX_W);
+        assert!(font < MUSIC_FONT && font >= 7.0);
+        let tw = w - MUSIC_TEXT_CHROME;
+        let usable = tw - MUSIC_TEXT_PAD;
+        assert!(inflated(line, font) <= usable + 0.01);
+    }
+
+    #[test]
+    fn mixed_english_lyric_fits_width() {
+        let line = "We are running through the neon lights tonight";
+        let (w, font) = music_lyric_layout(line);
+        assert!(w >= MUSIC_MIN_W && w <= MUSIC_MAX_W);
+        let tw = w - MUSIC_TEXT_CHROME;
+        assert!(inflated(line, font) <= tw);
+    }
 }
