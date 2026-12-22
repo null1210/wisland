@@ -1085,23 +1085,23 @@ impl Ui {
     /// 面板宽 640、高 h；沿边方向按面板尺寸夹紧在窗口内。
     fn panel_origin_for_h(&self, h: f32) -> (f32, f32) {
         match self.edge {
-            Edge::Bottom => {
-                let half = PANEL_W * 0.5;
-                let cx = if WIN_W > PANEL_W {
-                    self.body_along.clamp(half, WIN_W - half)
+            Edge::Bottom | Edge::Top => {
+                // 展开态沿用「左侧时间存根 + 右侧主岛」的邮票布局：整体宽 = 存根 + 主面板，
+                // 主面板在右、整体居中；返回的始终是右侧主面板（640 宽）的原点。
+                let total_w = PANEL_W + STUB_W;
+                let half_total = total_w * 0.5;
+                let cx_total = if WIN_W > total_w {
+                    self.body_along.clamp(half_total, WIN_W - half_total)
                 } else {
                     WIN_W * 0.5
                 };
-                (cx - half, WIN_H - h)
-            }
-            Edge::Top => {
-                let half = PANEL_W * 0.5;
-                let cx = if WIN_W > PANEL_W {
-                    self.body_along.clamp(half, WIN_W - half)
+                let main_x = cx_total - half_total + STUB_W;
+                let y = if self.edge == Edge::Bottom {
+                    WIN_H - h
                 } else {
-                    WIN_W * 0.5
+                    0.0
                 };
-                (cx - half, 0.0)
+                (main_x, y)
             }
             Edge::Left | Edge::Right => {
                 let half = h * 0.5;
@@ -1188,13 +1188,15 @@ impl Ui {
         match self.edge {
             Edge::Top | Edge::Bottom => {
                 // 展开时沿边方向（X）从胶囊位置平滑过渡到面板允许的夹紧位置
+                // 展开态主面板右侧留出左侧存根后整体居中，目标中心 = 整体中心 + 存根宽/2
                 let denom = (PANEL_W - COMPACT_W).max(1.0);
                 let e = ((base_w - COMPACT_W) / denom).clamp(0.0, 1.0);
-                let half = PANEL_W * 0.5;
-                let target = if WIN_W > PANEL_W {
-                    self.body_along.clamp(half, WIN_W - half)
+                let total_w = PANEL_W + STUB_W;
+                let half_total = total_w * 0.5;
+                let target = if WIN_W > total_w {
+                    self.body_along.clamp(half_total, WIN_W - half_total) + STUB_W * 0.5
                 } else {
-                    WIN_W * 0.5
+                    WIN_W * 0.5 + STUB_W * 0.5
                 };
                 // 收起态宽歌词胶囊可能比普通胶囊宽很多：始终整颗留在窗口画布内（左右留 2px）
                 let pad = 2.0 * (1.0 - e);
@@ -1241,10 +1243,29 @@ impl Ui {
         panel_h_for(self.page, self.stash_has_items)
     }
 
+    /// 展开态右侧主面板（640 宽）在当前窗口中的实际矩形。
     fn panel_target_rect(&self) -> Rect {
         let h = self.panel_h_target();
         let (x, y) = self.panel_origin_for_h(h);
         Rect::new(x, y, PANEL_W, h)
+    }
+
+    /// 展开态整枚「邮票」（存根 + 主面板）的目标矩形，用于交互/保持展开判定。
+    fn expanded_stamp_target_rect(&self) -> Rect {
+        let main = self.panel_target_rect();
+        let (x0, y0, x1, y1) = if self.is_side_edge() {
+            // 侧边纵向：存根与收起态一致接在上方（上方放不下时接在下方）
+            if main.y >= STUB_H_SIDE + 3.0 {
+                (main.x, main.y - STUB_H_SIDE, main.x + main.w, main.y + main.h)
+            } else {
+                (main.x, main.y, main.x + main.w, main.y + main.h + STUB_H_SIDE)
+            }
+        } else {
+            // 横向：存根接在左侧
+            let stub_w = STUB_W;
+            (main.x - stub_w, main.y, main.x + main.w, main.y + main.h)
+        };
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
     /// 静止状态的导航项矩形（悬停判定 / 点击 / 胶囊目标都用它，避免宽度动画时目标在光标下漂移）
@@ -1284,7 +1305,7 @@ impl Ui {
 
     pub fn interactive_rect(&self) -> Rect {
         if self.expanded_target {
-            let panel = self.panel_target_rect().inflate(6.0);
+            let panel = self.expanded_stamp_target_rect().inflate(6.0);
             if self.node_menu_open {
                 // 浮层位于面板上方（顶边吸附时在下方），需要一并纳入可点击区域
                 let mz = self.node_menu_zone_actual();
@@ -1741,7 +1762,13 @@ impl Ui {
         }
 
         // 底部导航：鼠标滑到哪个图标上就立刻排队切页（0ms 定时器），图标本身灵动弹跳
-        let nav_rects = self.nav_settled_rects();
+        // 展开页内容整体按 content_offset 平移到当前吸附边，导航命中矩形同步平移
+        let (nav_dx, nav_dy) = if self.expanded_target {
+            self.content_offset()
+        } else {
+            (0.0, 0.0)
+        };
+        let nav_rects = self.nav_settled_rects().map(|r| r.shift(nav_dx, nav_dy));
         let hovered_tab = if self.expanded_target && self.nav_armed && !self.drag_hover {
             cursor_local.and_then(|(x, y)| {
                 (0..NAV_TABS.len()).find(|&i| nav_rects[i].inflate(2.0).contains(x, y))
@@ -1802,7 +1829,7 @@ impl Ui {
             }
             self.leave_since = None;
         } else if self.expanded_target {
-            let zone = self.panel_target_rect().inflate(10.0);
+            let zone = self.expanded_stamp_target_rect().inflate(10.0);
             let menu_zone = self.node_menu_zone_actual();
             let grace = self
                 .menu_grace_until
@@ -1925,19 +1952,20 @@ impl Ui {
             }
         }
 
-        // 收起态被音乐/下载/微信消息占用时，左侧分裂出显示当前时间的小胶囊
+        // 收起态被音乐/下载/微信消息占用时，左侧分裂出显示当前时间的小胶囊；
+        // 展开态沿用邮票布局，始终保留存根（空闲展开时也淡入出现）。
         let box_visible = self.box_open.x > 0.04
             || self.box_open.target > 0.04
             || self.drag_hover
             || self.stash_box_show
             || self.stash_box_active;
-        let occupied = !self.expanded_target
-            && !box_visible
+        let occupied = !box_visible
             && (self.msg.is_some()
                 || active_downloads
                 || self.compact_view == CompactView::Music);
-        self.show_split_clock = occupied;
-        self.split_clock.to(if occupied { 1.0 } else { 0.0 }, 520.0, 0.72);
+        let want_stub = self.expanded_target || occupied;
+        self.show_split_clock = want_stub;
+        self.split_clock.to(if want_stub { 1.0 } else { 0.0 }, 520.0, 0.72);
 
         // 两段式展开：先沿吸附边铺宽，再纵向长高
         if self.expanded_target && !self.perp_started {
@@ -2256,7 +2284,7 @@ impl Ui {
     /// 车票存根式时间块：像存根一样直接连在收起态灵动岛左侧（侧边吸附时连在上方），
     /// 共用同一条外轮廓，拼接线上下用较小的内凹缺口分开表示是两块。
     pub fn split_clock_rect(&self, body: Rect) -> Option<Rect> {
-        if self.expanded_target || !self.show_split_clock {
+        if !self.show_split_clock {
             return None;
         }
         let k_raw = self.split_clock.x;
@@ -2464,8 +2492,11 @@ impl Ui {
             self.compact_w = tw;
             self.compact_h = th;
         }
-        self.show_split_clock = compact_visible
-            && !matches!(mode, CompactMode::Clock | CompactMode::DragOpen | CompactMode::StashTease);
+        // 展开态始终保留邮票存根；收起态由 tick 中 occupied 决定是否显示（音乐/下载/消息占用时）
+        self.show_split_clock = self.expanded_target
+            || self.split_clock.target > 0.5
+            || (compact_visible
+                && !matches!(mode, CompactMode::Clock | CompactMode::DragOpen | CompactMode::StashTease));
 
         // ── 几何 ──
         let target_h = panel_h_for(self.page, !stash.is_empty());
@@ -2482,8 +2513,9 @@ impl Ui {
             lerp(18.0, 30.0, e)
         };
         let solid = self.theme == ThemeKind::Create;
-        // 车票存根：时间块直接与灵动岛共用同一个圆角外轮廓，中间只切两个内凹缺口。
-        let split_rect = if compact_visible { self.split_clock_rect(body) } else { None };
+        // 车票存根：时间块直接与灵动岛共用同一个圆角外轮廓，中间只切两个内凹缺口；
+        // 收起态贴在胶囊左侧/上方，展开态贴在主面板左侧（侧边为上方）构成邮票布局。
+        let split_rect = self.split_clock_rect(body);
         let mut gcx = cx;
         let mut gcy = body.cy();
         let mut ghw = ew * 0.5;
@@ -2609,6 +2641,26 @@ impl Ui {
             self.hits = hits;
         }
 
+        // 邮票存根里的时间（收起态 / 展开态统一在窗口坐标绘制一次，不跟随展开页平移）
+        if self.show_split_clock {
+            let mut stub_hits: Vec<(Rect, Action)> = Vec::new();
+            let mut p = Painter {
+                shapes: &mut shapes,
+                images: &mut images,
+                texts: &mut texts,
+                hits: &mut stub_hits,
+                scale,
+                alpha: 1.0,
+                ox: 0.0,
+                oy: 0.0,
+                hover: self.hover_action,
+                ink_lums: Some(lums),
+                ink_global_lum: lum,
+                theme: self.theme,
+            };
+            self.paint_split_clock(&mut p, &body, 1.0);
+        }
+
         Scene {
             glass,
             aux_glass,
@@ -2678,7 +2730,6 @@ impl Ui {
             match mode {
                 CompactMode::Clock => {
                     self.paint_compact_clock_vertical(&mut p, &base_row);
-                    self.paint_split_clock(&mut p, body, alpha);
                     return;
                 }
                 CompactMode::Download => {
@@ -2692,7 +2743,6 @@ impl Ui {
                         );
                         self.paint_compact_message_vertical(&mut p, region, true, now);
                     }
-                    self.paint_split_clock(&mut p, body, alpha);
                     return;
                 }
                 CompactMode::Music => {
@@ -2706,12 +2756,10 @@ impl Ui {
                         );
                         self.paint_compact_message_vertical(&mut p, region, true, now);
                     }
-                    self.paint_split_clock(&mut p, body, alpha);
                     return;
                 }
                 CompactMode::Message => {
                     self.paint_compact_message_vertical(&mut p, *body, false, now);
-                    self.paint_split_clock(&mut p, body, alpha);
                     return;
                 }
                 _ => {}
@@ -2993,7 +3041,6 @@ impl Ui {
             // 向上多出的预览行：微信新消息（悬停时在消息区下方展开正文，底部基础行保持不动）
             self.paint_compact_message(&mut p, body, true, now);
         }
-        self.paint_split_clock(&mut p, body, alpha);
     }
 
     /// 收起态车票存根里的时间文字（存根与灵动岛外轮廓在 gfx 里按同一块玻璃绘制）。
