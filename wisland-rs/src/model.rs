@@ -215,6 +215,8 @@ impl Config {
         if cfg.home_pos.is_none() {
             cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));
         }
+        // 折射已固定默认开启：旧配置里存过 false 也强制打开
+        cfg.refraction = true;
         cfg
     }
 

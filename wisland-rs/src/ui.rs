@@ -13,6 +13,29 @@ pub const COMPACT_W: f32 = 190.0;
 pub const COMPACT_H: f32 = 36.0;
 const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
+/// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
+const ACCOUNT_ROW_H: f32 = 36.0;
+/// 收起态左侧分裂时间小胶囊
+const SPLIT_CLOCK_W: f32 = 76.0;
+const SPLIT_CLOCK_H: f32 = 32.0;
+const SPLIT_CLOCK_GAP: f32 = 8.0;
+/// 左右侧边吸附时的纵向排版尺寸（参考旧版 Python compact.py 的 W_SIDE_*/H_SIDE_*）
+const SIDE_W_CLOCK: f32 = 64.0;
+const SIDE_H_CLOCK: f32 = 112.0;
+const SIDE_W_MUSIC: f32 = 86.0;
+const SIDE_H_MUSIC: f32 = 176.0;
+const SIDE_W_DOWNLOAD: f32 = 164.0;
+const SIDE_H_DOWNLOAD: f32 = 158.0;
+const SIDE_W_MSG: f32 = 178.0;
+const SIDE_H_MSG: f32 = 238.0;
+const SIDE_MSG_DETAIL_H: f32 = 98.0;
+const SIDE_STACK_MSG_H: f32 = 112.0;
+const SIDE_STACK_DETAIL_H: f32 = 96.0;
+const SIDE_ACCOUNT_H: f32 = 34.0;
+const SIDE_STASH_W: f32 = 204.0;
+const SIDE_STASH_H: f32 = 132.0;
+const SIDE_DRAG_W: f32 = 204.0;
+const SIDE_DRAG_H: f32 = 144.0;
 const WECHAT: [u8; 4] = [7, 193, 96, 255];
 pub const PANEL_W: f32 = 640.0;
 /// 旧版布局常量：左右/上 12、底部 10、内容与导航间距 8、导航高 36。
@@ -167,10 +190,10 @@ pub enum Page {
 pub enum Action {
     Nav(Page),
     TogglePin,
-    ToggleRefraction,
     SetTheme(ThemeKind),
     GoHome,
     SnapEdgeCenter,
+    CheckUpdate,
     Quit,
     OpenDataDir,
     RemoveStash(u64),
@@ -872,10 +895,17 @@ pub struct Ui {
     // 收起态视图（滚轮切换 clock / music）与音乐歌词状态
     pub compact_view: CompactView,
     pub compact_w: f32,
+    /// 收起态目标高度（横向 36 起，侧边纵向按内容变化）
+    pub compact_h: f32,
+    /// 左侧分裂时间小胶囊的弹出弹簧
+    split_clock: Spring,
+    pub show_split_clock: bool,
     // 微信新消息预览（收起态）
     pub unread_wechat: u32,
     pub msg: Option<WeChatMessage>,
     pub msg_hover: bool,
+    /// 当前电脑是否同时开着多个微信实例（多账号时消息上方显示账号名）
+    pub multi_wechat: bool,
     /// 消息预览是否叠在放歌/下载等内容上方（灵动岛纵向延长一倍）
     pub msg_stacked: bool,
     /// 下载任务是否有进行中的条目（用于判断收起态底部基础内容是否被占用）
@@ -899,8 +929,12 @@ pub struct Ui {
 
     // 展开状态机
     pub pinned: bool,
+    /// 液态玻璃折射固定开启（设置页不再提供开关）
     pub refraction: bool,
     pub theme: ThemeKind,
+    /// 设置页「检查更新并获取」的状态文案与忙碌标记（由 main 的更新线程写入）
+    pub update_status: String,
+    pub update_busy: bool,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
     pub edge: Edge,
     /// 沿吸附边方向的胶囊中心（窗口逻辑坐标）；主线程按屏幕比例换算后写入
@@ -939,7 +973,7 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(pinned: bool, refraction: bool, theme: ThemeKind) -> Self {
+    pub fn new(pinned: bool, _refraction: bool, theme: ThemeKind) -> Self {
         // 常驻展开模式直接从展开尺寸起步，避免卡在“目标已展开但弹簧仍为胶囊尺寸”
         let (sw, sh) = if pinned {
             (PANEL_W, HOME_PANEL_H)
@@ -984,9 +1018,13 @@ impl Ui {
             menu_grace_until: None,
             compact_view: CompactView::Clock,
             compact_w: COMPACT_W,
+            compact_h: COMPACT_H,
+            split_clock: Spring::new(0.0, 520.0, 0.72),
+            show_split_clock: false,
             unread_wechat: 0,
             msg: None,
             msg_hover: false,
+            multi_wechat: false,
             msg_stacked: false,
             downloads_active: false,
             msg_until: None,
@@ -1004,8 +1042,10 @@ impl Ui {
             home_lyr_scroll: Spring::new(0.0, 230.0, 0.86),
             home_lyr_rows: Vec::new(),
             pinned,
-            refraction,
+            refraction: true,
             theme,
+            update_status: String::new(),
+            update_busy: false,
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
             body_gap: 0.0,
@@ -1160,8 +1200,10 @@ impl Ui {
                 Rect::new(cx - ew * 0.5, cy - eh * 0.5, ew, eh)
             }
             Edge::Left | Edge::Right => {
-                let denom = (target_h - COMPACT_H).max(1.0);
-                let e = ((base_h - COMPACT_H) / denom).clamp(0.0, 1.0);
+                // 侧边纵向排版：收起态基础高度随当前内容（时钟/音乐/下载/消息）变化
+                let compact_base_h = self.compact_h.max(1.0);
+                let denom = (target_h - compact_base_h).max(1.0);
+                let e = ((base_h - compact_base_h) / denom).clamp(0.0, 1.0);
                 let half = target_h * 0.5;
                 let target = if WIN_H > target_h {
                     self.body_along.clamp(half, WIN_H - half)
@@ -1246,7 +1288,17 @@ impl Ui {
             panel
         } else {
             // 收起态 / 小箱子打开 / 微信预览 / 拖动：本体矩形（含展开的箱体弹簧）外扩一点
-            self.body_rect().inflate(12.0)
+            let base = self.body_rect();
+            let mut r = base.inflate(12.0);
+            if let Some(mr) = self.split_clock_rect(base) {
+                let mr = mr.inflate(8.0);
+                let x0 = r.x.min(mr.x);
+                let y0 = r.y.min(mr.y);
+                let x1 = (r.x + r.w).max(mr.x + mr.w);
+                let y1 = (r.y + r.h).max(mr.y + mr.h);
+                r = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            }
+            r
         }
     }
 
@@ -1314,7 +1366,7 @@ impl Ui {
             self.nav_bounce[i].to(0.0, 340.0, 0.34);
         }
         self.sw.to(self.compact_w, 900.0, 0.95);
-        self.sh.to(COMPACT_H, 900.0, 0.95);
+        self.sh.to(self.compact_h.max(COMPACT_H), 900.0, 0.95);
         self.compact_a.to(1.0, 720.0, 1.0);
         self.content_a.to(0.0, 1500.0, 1.0);
         self.glass_k.to(0.0, 760.0, 0.9);
@@ -1502,12 +1554,20 @@ impl Ui {
 
     /// 收起态底部基础行：消息堆叠或存在残余高度时保持贴边固定，不随岛体长高拉伸。
     fn compact_base_row(&self, body: &Rect, stacked: bool) -> Rect {
+        if self.is_side_edge() {
+            if stacked {
+                let h = self.side_base_height().min(body.h.max(1.0));
+                // 侧边纵向叠层：基础音乐/下载卡片贴着下方，消息预览向上叠在身体上半部
+                return Rect::new(body.x, body.y + body.h - h, body.w, h);
+            }
+            return *body;
+        }
         let h = COMPACT_H.min(body.h.max(1.0));
         if self.edge == Edge::Top {
             // 顶边吸附：基础行贴着屏幕上沿
             Rect::new(body.x, body.y, body.w, h)
         } else if stacked || body.h > COMPACT_H + 0.2 {
-            // 底边/侧边：基础行贴着屏幕下沿（底边吸附时岛体向上长高）
+            // 底边：基础行贴着屏幕下沿（底边吸附时岛体向上长高）
             Rect::new(body.x, body.y + body.h - h, body.w, h)
         } else {
             *body
@@ -1516,6 +1576,10 @@ impl Ui {
 
     /// 叠层模式下消息预览占用的区域（顶部预览行及其悬停展开的详情区，不含底部基础行）。
     fn stacked_msg_zone(&self, body: &Rect) -> Rect {
+        if self.is_side_edge() {
+            let base_h = self.side_base_height().min(body.h);
+            return Rect::new(body.x, body.y, body.w, (body.h - base_h).max(0.0));
+        }
         if self.edge == Edge::Top {
             Rect::new(
                 body.x,
@@ -1769,7 +1833,7 @@ impl Ui {
             let base_row_now = self.compact_base_row(&self.body_rect(), self.msg_stacked);
             let on_play_btn = compact_music_mode
                 && cursor_local
-                    .map(|(x, y)| Self::compact_play_zone(base_row_now).contains(x, y))
+                    .map(|(x, y)| self.compact_play_zone_for(base_row_now).contains(x, y))
                     .unwrap_or(false);
             if on_play_btn {
                 self.hover_since = None;
@@ -1813,36 +1877,37 @@ impl Ui {
 
         // 拖拽小箱子形态
         self.tick_drag_box();
+        let base_mode_now = self.base_compact_mode(downloads);
         if !self.expanded_target {
             if self.box_open.x > 0.01 || self.drag_hover {
-                let base_w = self.compact_w.max(COMPACT_W);
-                self.sw.to(base_w + 46.0 * self.box_open.x, 760.0, 0.80);
-                self.sh.to(COMPACT_H + 80.0 * self.box_open.x, 540.0, 0.72);
-            } else if !self.perp_started {
-                // 收起胶囊：底部被音乐/下载占用且消息预览到来时，岛体向上延长一倍（36 → 72），
-                // 上方多出的一行显示新预览；悬停消息区再继续增高展示正文。
-                let msg_active = self.msg.is_some();
-                let base_h = if self.msg_stacked {
-                    COMPACT_H * 2.0
+                let op = self.box_open.x.clamp(0.0, 1.0);
+                let (tw, th) = if self.is_side_edge() {
+                    let w = SIDE_STASH_W + (SIDE_DRAG_W - SIDE_STASH_W) * op;
+                    let h = SIDE_STASH_H + (SIDE_DRAG_H - SIDE_STASH_H) * op;
+                    (w, h)
                 } else {
-                    COMPACT_H
+                    (
+                        self.compact_w.max(COMPACT_W) + 46.0 * op,
+                        COMPACT_H + 80.0 * op,
+                    )
                 };
-                let target_h = base_h
-                    + if msg_active && self.msg_hover {
-                        MSG_DETAIL_H
-                    } else {
-                        0.0
-                    };
-                let target_w = self.compact_w;
+                self.sw.to(tw, 760.0, 0.80);
+                self.sh.to(th, 540.0, 0.72);
+            } else if !self.perp_started {
+                // 收起胶囊：根据吸附边方向（横向 / 侧边纵向）、内容占用、多账号行与悬停正文，
+                // 统一计算目标宽高；高度增长用轻微欠阻尼 Q 弹。
+                let (target_w, target_h) =
+                    self.compact_target_size(base_mode_now, active_downloads, media, downloads);
+                self.compact_w = target_w;
+                self.compact_h = target_h;
                 if (self.sw.target - target_w).abs() > 0.1
                     || (self.sh.target - target_h).abs() > 0.1
                 {
                     let growing = target_h > self.sh.target + 0.1;
                     self.sw.to(target_w, 560.0, 0.90);
-                    if msg_active && self.msg_hover {
+                    if self.msg.is_some() && self.msg_hover {
                         self.sh.to(target_h, 620.0, 0.80);
                     } else if growing {
-                        // 新预览叠入：轻微欠阻尼 Q 弹向上延展
                         self.sh.to(target_h, 500.0, 0.76);
                     } else {
                         self.sh.to(target_h, 820.0, 0.92);
@@ -1850,6 +1915,20 @@ impl Ui {
                 }
             }
         }
+
+        // 收起态被音乐/下载/微信消息占用时，左侧分裂出显示当前时间的小胶囊
+        let box_visible = self.box_open.x > 0.04
+            || self.box_open.target > 0.04
+            || self.drag_hover
+            || self.stash_box_show
+            || self.stash_box_active;
+        let occupied = !self.expanded_target
+            && !box_visible
+            && (self.msg.is_some()
+                || active_downloads
+                || self.compact_view == CompactView::Music);
+        self.show_split_clock = occupied;
+        self.split_clock.to(if occupied { 1.0 } else { 0.0 }, 520.0, 0.72);
 
         // 两段式展开：先沿吸附边铺宽，再纵向长高
         if self.expanded_target && !self.perp_started {
@@ -1916,6 +1995,7 @@ impl Ui {
         self.ctrl_tun.step(dt);
         self.ctrl_mode.step(dt);
         self.home_lyr_scroll.step(dt);
+        self.split_clock.step(dt);
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -1951,6 +2031,7 @@ impl Ui {
             || self.ctrl_tun.active()
             || self.ctrl_mode.active()
             || self.home_lyr_scroll.active()
+            || self.split_clock.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -2042,6 +2123,158 @@ impl Ui {
             }
         } else {
             base_w
+        }
+    }
+
+    /// 多微信号同时在线且当前消息带有账号名时，在消息上方多显示一行账号栏。
+    fn account_bar_active(&self) -> bool {
+        self.multi_wechat
+            && self
+                .msg
+                .as_ref()
+                .map(|m| !m.account_name.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    /// 当前消息对应的微信账号（account_id, account_name），用于点击时定向唤起主面板。
+    pub fn msg_target(&self) -> Option<(String, String)> {
+        self.msg
+            .as_ref()
+            .map(|m| (m.account_id.clone(), m.account_name.clone()))
+    }
+
+    fn is_side_edge(&self) -> bool {
+        matches!(self.edge, Edge::Left | Edge::Right)
+    }
+
+    /// 侧边纵向排版时，底部基础卡片（音乐/下载）的高度。
+    fn side_base_height(&self) -> f32 {
+        if self.downloads_active {
+            SIDE_H_DOWNLOAD
+        } else if self.compact_view == CompactView::Music {
+            SIDE_H_MUSIC
+        } else {
+            SIDE_H_CLOCK
+        }
+    }
+
+    fn side_base_size(&self, base: CompactMode) -> (f32, f32) {
+        match base {
+            CompactMode::Download => (SIDE_W_DOWNLOAD, SIDE_H_DOWNLOAD),
+            CompactMode::Music => (SIDE_W_MUSIC, SIDE_H_MUSIC),
+            _ => (SIDE_W_CLOCK, SIDE_H_CLOCK),
+        }
+    }
+
+    /// 收起态目标尺寸（横向 / 侧边纵向、消息叠层、多账号行与正文展开统一由它计算）。
+    fn compact_target_size(
+        &self,
+        base: CompactMode,
+        active_downloads: bool,
+        _media: &MediaSnapshot,
+        downloads: &[DownloadItem],
+    ) -> (f32, f32) {
+        let msg_active = self.msg.is_some();
+        let account_h = if self.account_bar_active() {
+            ACCOUNT_ROW_H
+        } else {
+            0.0
+        };
+        let detail_h = if msg_active && self.msg_hover {
+            if self.is_side_edge() {
+                SIDE_STACK_DETAIL_H
+            } else {
+                MSG_DETAIL_H
+            }
+        } else {
+            0.0
+        };
+        if self.is_side_edge() {
+            let msg_detail = if msg_active && self.msg_hover {
+                SIDE_MSG_DETAIL_H
+            } else {
+                0.0
+            };
+            let acct_v = if self.account_bar_active() {
+                SIDE_ACCOUNT_H
+            } else {
+                0.0
+            };
+            let stacked = msg_active && matches!(base, CompactMode::Music | CompactMode::Download);
+            if stacked {
+                let (bw, bh) = self.side_base_size(base);
+                return (
+                    bw.max(SIDE_W_MSG),
+                    bh + SIDE_STACK_MSG_H + acct_v + (msg_detail.min(SIDE_STACK_DETAIL_H)),
+                );
+            }
+            if msg_active {
+                return (SIDE_W_MSG, SIDE_H_MSG + acct_v + msg_detail);
+            }
+            return self.side_base_size(base);
+        }
+        // 横向排版
+        let width = self.compact_w;
+        let _ = downloads;
+        let height = if !msg_active {
+            COMPACT_H
+        } else if base == CompactMode::Clock {
+            COMPACT_H + account_h + detail_h
+        } else {
+            COMPACT_H * 2.0 + account_h + detail_h
+        };
+        let _ = active_downloads;
+        (width, height)
+    }
+
+    /// 收起态播放 / 暂停键的可点按区：横向在右侧，侧边纵向在封面下方居中。
+    fn compact_play_zone_for(&self, base_row: Rect) -> Rect {
+        if self.is_side_edge() {
+            Rect::new(
+                base_row.cx() - 24.0,
+                base_row.y + 44.0,
+                48.0,
+                44.0,
+            )
+        } else {
+            Self::compact_play_zone(base_row)
+        }
+    }
+
+    /// 左侧分裂出的时间小胶囊矩形（横向边吸附在左侧，侧边吸附在上方）。
+    pub fn split_clock_rect(&self, body: Rect) -> Option<Rect> {
+        if self.expanded_target || !self.show_split_clock {
+            return None;
+        }
+        let k = self.split_clock.x.clamp(0.0, 1.0);
+        if k <= 0.02 {
+            return None;
+        }
+        let clamp_rect = |r: Rect| -> Rect {
+            let x = r.x.clamp(4.0, (WIN_W - r.w - 4.0).max(4.0));
+            let y = r.y.clamp(4.0, (WIN_H - r.h - 4.0).max(4.0));
+            Rect::new(x, y, r.w, r.h)
+        };
+        if self.is_side_edge() {
+            let x = body.cx() - SPLIT_CLOCK_W * 0.5;
+            let y = if body.y >= SPLIT_CLOCK_H + SPLIT_CLOCK_GAP + 10.0 {
+                body.y - SPLIT_CLOCK_GAP - SPLIT_CLOCK_H
+            } else if body.y + body.h + SPLIT_CLOCK_GAP + SPLIT_CLOCK_H <= WIN_H - 4.0 {
+                body.y + body.h + SPLIT_CLOCK_GAP
+            } else {
+                body.y + body.h + SPLIT_CLOCK_GAP
+            };
+            Some(clamp_rect(Rect::new(
+                x,
+                y + (1.0 - k) * 16.0,
+                SPLIT_CLOCK_W,
+                SPLIT_CLOCK_H,
+            )))
+        } else {
+            let base = self.compact_base_row(&body, self.msg_stacked);
+            let y = base.cy() - SPLIT_CLOCK_H * 0.5;
+            let x = body.x - SPLIT_CLOCK_GAP - SPLIT_CLOCK_W - (1.0 - k) * 22.0;
+            Some(clamp_rect(Rect::new(x, y, SPLIT_CLOCK_W, SPLIT_CLOCK_H)))
         }
     }
 
@@ -2183,13 +2416,52 @@ impl Ui {
         let mut images: Vec<ImageInstance> = Vec::with_capacity(8);
         let mut texts: Vec<TextSpec> = Vec::with_capacity(56);
 
+        let compact_alpha = self.compact_a.x.clamp(0.0, 1.0);
+        let compact_visible = compact_alpha > 0.01 && (!self.expanded_target || self.compact_a.x > 0.02);
+        let box_vis = self.box_open.x > 0.04;
+        let stash_box_mode =
+            !self.drag_hover && (self.stash_box_show || self.stash_box_active) && box_vis;
+        let drag_box_mode =
+            self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
+        let mode = if drag_box_mode {
+            // 开箱动画本身用 op 做淡入，去掉 0.25 阈值避免开箱中途内容跳变
+            CompactMode::DragOpen
+        } else if stash_box_mode {
+            CompactMode::StashTease
+        } else if self.msg.is_some() && base_mode == CompactMode::Clock {
+            // 空闲时钟态：消息作为单行预览替换显示
+            CompactMode::Message
+        } else {
+            // 放歌/视频媒体、下载进行中：底部内容继续显示，消息预览由 paint_compact 叠到上方
+            base_mode
+        };
+        if matches!(mode, CompactMode::DragOpen | CompactMode::StashTease) {
+            if !self.expanded_target {
+                let (tw, th) = if self.is_side_edge() {
+                    (SIDE_STASH_W, SIDE_STASH_H)
+                } else {
+                    (self.compact_w.max(COMPACT_W), COMPACT_H)
+                };
+                self.compact_w = tw;
+                self.compact_h = th;
+            }
+        } else {
+            let (tw, th) =
+                self.compact_target_size(base_mode, self.downloads_active, media, downloads);
+            self.compact_w = tw;
+            self.compact_h = th;
+        }
+        self.show_split_clock = compact_visible
+            && !matches!(mode, CompactMode::Clock | CompactMode::DragOpen | CompactMode::StashTease);
+
         // ── 几何 ──
         let target_h = panel_h_for(self.page, !stash.is_empty());
         let body = self.body_geom(target_h);
         let ew = body.w;
         let eh = body.h;
         let cx = body.cx();
-        let e = ((eh - COMPACT_H) / (target_h - COMPACT_H)).clamp(0.0, 1.0);
+        let progress_base = self.compact_h.min(target_h - 1.0).max(1.0);
+        let e = ((eh - progress_base) / (target_h - progress_base).max(1.0)).clamp(0.0, 1.0);
         // 旧版圆角：收起 18，展开 30；Create 主题改为更克制的平直圆角（8 / 12）
         let rad = if self.theme == ThemeKind::Create {
             lerp(8.0, 12.0, e)
@@ -2209,29 +2481,27 @@ impl Ui {
             refraction: self.refraction && !solid && !self.body_free,
             solid,
         };
+        // 收起态左侧分裂时间小胶囊：独立一块同风格玻璃
+        let split_rect = if compact_visible { self.split_clock_rect(body) } else { None };
+        let aux_glass = split_rect.map(|mr| {
+            let mrad = if solid { 8.0 } else { mr.h * 0.5 };
+            GlassParams {
+                win_w: WIN_W,
+                cx: mr.cx(),
+                cy: mr.cy(),
+                half_w: mr.w * 0.5,
+                half_h: mr.h * 0.5,
+                radii: [mrad, mrad, mrad, mrad],
+                glass_k: 0.0,
+                lum,
+                refraction: false,
+                solid,
+            }
+        });
 
         // ── 收起态内容 ──
-        let compact_alpha = self.compact_a.x.clamp(0.0, 1.0);
         let mut compact_hits: Vec<(Rect, Action)> = Vec::new();
-        if compact_alpha > 0.01 && (!self.expanded_target || self.compact_a.x > 0.02) {
-            let box_vis = self.box_open.x > 0.04;
-            let stash_box_mode =
-                !self.drag_hover && (self.stash_box_show || self.stash_box_active) && box_vis;
-            let drag_box_mode =
-                self.drag_hover || (box_vis && !self.stash_box_show && !self.stash_box_active);
-            let base_mode = self.base_compact_mode(downloads);
-            let mode = if drag_box_mode {
-                // 开箱动画本身用 op 做淡入，去掉 0.25 阈值避免开箱中途内容跳变
-                CompactMode::DragOpen
-            } else if stash_box_mode {
-                CompactMode::StashTease
-            } else if self.msg.is_some() && base_mode == CompactMode::Clock {
-                // 空闲时钟态：消息作为单行预览替换显示
-                CompactMode::Message
-            } else {
-                // 放歌/视频媒体、下载进行中：底部内容继续显示，消息预览由 paint_compact 叠到上方
-                base_mode
-            };
+        if compact_visible {
             self.paint_compact(
                 &mut shapes,
                 &mut images,
@@ -2254,7 +2524,7 @@ impl Ui {
 
         // ── 展开态内容 ──
         // 导航栏：等玻璃体已长到能盖住底部导航区再淡入（页面高度切换时导航保持可见）
-        let height_progress = ((eh - COMPACT_H) / (target_h - COMPACT_H)).clamp(0.0, 1.0);
+        let height_progress = ((eh - progress_base) / (target_h - progress_base).max(1.0)).clamp(0.0, 1.0);
         let nav_reveal =
             smoothstep(COMPACT_H + 6.0, COMPACT_H + 28.0, eh) * self.content_a.x.clamp(0.0, 1.0);
         // 页面内容：玻璃体基本长到目标高度后才显现，避免面板长高途中内容露到玻璃外
@@ -2303,6 +2573,7 @@ impl Ui {
 
         Scene {
             glass,
+            aux_glass,
             shapes,
             images,
             cover: cover.cloned(),
@@ -2363,6 +2634,51 @@ impl Ui {
         let base_cy = base_row.cy();
         let base_left = base_cx - 78.0;
         let base_right = base_cx + 78.0;
+
+        // 侧边吸附：收起态改为纵向排版（时钟 / 音乐 / 下载 / 微信消息各自按窄高卡片绘制）
+        if self.is_side_edge() {
+            match mode {
+                CompactMode::Clock => {
+                    self.paint_compact_clock_vertical(&mut p, &base_row);
+                    self.paint_split_clock(&mut p, body, alpha);
+                    return;
+                }
+                CompactMode::Download => {
+                    self.paint_compact_download_vertical(&mut p, &base_row, downloads, now);
+                    if stacked_msg {
+                        let region = Rect::new(
+                            body.x,
+                            body.y,
+                            body.w,
+                            (body.h - base_row.h).max(0.0),
+                        );
+                        self.paint_compact_message_vertical(&mut p, region, true, now);
+                    }
+                    self.paint_split_clock(&mut p, body, alpha);
+                    return;
+                }
+                CompactMode::Music => {
+                    self.paint_compact_music_vertical(&mut p, &base_row, now, media, cover);
+                    if stacked_msg {
+                        let region = Rect::new(
+                            body.x,
+                            body.y,
+                            body.w,
+                            (body.h - base_row.h).max(0.0),
+                        );
+                        self.paint_compact_message_vertical(&mut p, region, true, now);
+                    }
+                    self.paint_split_clock(&mut p, body, alpha);
+                    return;
+                }
+                CompactMode::Message => {
+                    self.paint_compact_message_vertical(&mut p, *body, false, now);
+                    self.paint_split_clock(&mut p, body, alpha);
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         match mode {
             CompactMode::Clock => {
@@ -2639,6 +2955,290 @@ impl Ui {
             // 向上多出的预览行：微信新消息（悬停时在消息区下方展开正文，底部基础行保持不动）
             self.paint_compact_message(&mut p, body, true, now);
         }
+        self.paint_split_clock(&mut p, body, alpha);
+    }
+
+    /// 收起态左侧分裂时间小胶囊里的时间文字（胶囊玻璃本体在 build_scene 里作为 aux_glass 绘制）。
+    fn paint_split_clock(&self, p: &mut Painter, body: &Rect, alpha: f32) {
+        let Some(mr) = self.split_clock_rect(*body) else {
+            return;
+        };
+        let k = self.split_clock.x.clamp(0.0, 1.0);
+        if k <= 0.12 {
+            return;
+        }
+        let (hh, mm, _, _, _) = local_time_parts();
+        let saved = p.alpha;
+        p.alpha = alpha * smoothstep(0.25, 0.95, k);
+        p.text(
+            format!("{:02}:{:02}", hh, mm),
+            mr.cx(),
+            mr.y + 8.5,
+            13.5,
+            18.0,
+            true,
+            TEXT,
+            mr.w,
+            1,
+        );
+        p.alpha = saved;
+    }
+
+    // ─────────────── 侧边吸附纵向收起态绘制 ───────────────
+
+    fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
+        let cx = body.cx();
+        let (hh, mm, mo, day, wd) = local_time_parts();
+        p.text(
+            format!("{:02}:{:02}", hh, mm),
+            cx,
+            body.y + 17.0,
+            15.0,
+            21.0,
+            true,
+            TEXT,
+            body.w - 4.0,
+            1,
+        );
+        let line = if p.theme == ThemeKind::Create {
+            with_a(CR_OUTLINE, 190)
+        } else {
+            [255, 255, 255, 34]
+        };
+        p.rect(Rect::new(body.x + 12.0, body.y + 44.0, body.w - 24.0, 1.0), line, 0.5);
+        p.text(
+            format!("{}/{}", mo, day),
+            cx,
+            body.y + 53.0,
+            12.0,
+            17.0,
+            true,
+            TEXT,
+            body.w - 6.0,
+            1,
+        );
+        let wd_name = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+            .get(wd as usize)
+            .unwrap_or(&"周二");
+        p.text(
+            *wd_name,
+            cx,
+            body.y + 73.0,
+            11.0,
+            15.0,
+            false,
+            TEXT2,
+            body.w - 6.0,
+            1,
+        );
+        // 底部状态小点：微信未读（绿）/ 暂存有内容（强调色）
+        let mut dots: Vec<[u8; 4]> = Vec::new();
+        if self.unread_wechat > 0 {
+            dots.push(WECHAT);
+        }
+        if self.stash_count > 0 {
+            dots.push(ACCENT_SOFT);
+        }
+        if !dots.is_empty() {
+            let total_w = dots.len() as f32 * 6.0 + (dots.len().saturating_sub(1)) as f32 * 5.0;
+            let mut dx = cx - total_w * 0.5;
+            for c in dots {
+                p.rect(Rect::new(dx, body.y + body.h - 15.0, 6.0, 6.0), c, 3.0);
+                dx += 11.0;
+            }
+        }
+    }
+
+    fn paint_compact_download_vertical(
+        &self,
+        p: &mut Painter,
+        body: &Rect,
+        downloads: &[DownloadItem],
+        now: f64,
+    ) {
+        let Some(d) = downloads.iter().find(|d| d.active) else {
+            return;
+        };
+        let cx = body.cx();
+        let frac = if d.total > 0 {
+            (d.received as f64 / d.total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        // 顶部下载图标圆
+        let ic = Rect::new(cx - 14.0, body.y + 13.0, 28.0, 28.0);
+        p.rect(ic, ACCENT_SOFT, 14.0);
+        p.icon("\u{E896}", cx, ic.cy(), 14.0, ACCENT);
+        // 文件名两行居中
+        let lines = wrap_text_lines(&d.name, 11.5, body.w - 22.0, 2);
+        for (i, line) in lines.iter().enumerate() {
+            p.text(
+                line,
+                cx,
+                body.y + 47.0 + i as f32 * 15.0,
+                11.5,
+                15.0,
+                true,
+                TEXT,
+                body.w - 18.0,
+                1,
+            );
+        }
+        let pct = if d.total > 0 {
+            format!("{:.0}%", frac * 100.0)
+        } else {
+            "下载中".to_string()
+        };
+        p.text(
+            &pct,
+            cx,
+            body.y + 82.0,
+            15.5,
+            21.0,
+            true,
+            TEXT,
+            body.w - 20.0,
+            1,
+        );
+        // 进度条
+        let track_x = body.x + 14.0;
+        let track_w = body.w - 28.0;
+        let track_y = body.y + 112.0;
+        p.rect(Rect::new(track_x, track_y, track_w, 4.0), [255, 255, 255, 44], 2.0);
+        if d.total > 0 {
+            let fw = (track_w * frac).max(4.0);
+            let col = if p.theme == ThemeKind::Create { CR_COPPER } else { [200, 235, 255, 235] };
+            p.rect(Rect::new(track_x, track_y, fw, 4.0), col, 2.0);
+        } else {
+            let tt = (now * 0.55).fract() as f32;
+            let fw = track_w * 0.34;
+            let fx = track_x + (track_w - fw) * (0.5 - 0.5 * (tt * std::f32::consts::TAU).cos());
+            p.rect(Rect::new(fx, track_y, fw, 4.0), [200, 235, 255, 220], 2.0);
+        }
+        let status = format!("下载中 · {}", truncate_chars(&d.source, 8));
+        p.text(
+            &status,
+            cx,
+            body.y + 126.0,
+            10.0,
+            14.0,
+            false,
+            TEXT2,
+            body.w - 20.0,
+            1,
+        );
+    }
+
+    fn paint_compact_music_vertical(
+        &self,
+        p: &mut Painter,
+        body: &Rect,
+        now: f64,
+        media: &MediaSnapshot,
+        cover: Option<&CoverData>,
+    ) {
+        let cx = body.cx();
+        let has_media = media.has_session && !media.title.is_empty();
+
+        // 顶部居中封面 44×44
+        let cr = Rect::new(cx - 22.0, body.y + 9.0, 44.0, 44.0);
+        let mut drew_cover = false;
+        if has_media && cover.is_some() {
+            p.cover(cr, 9.0, 1.0);
+            drew_cover = true;
+        }
+        if !drew_cover {
+            let bg = if p.theme == ThemeKind::Create {
+                with_a(CR_SLATE_LIGHT, 255)
+            } else {
+                [255, 255, 255, 30]
+            };
+            p.rect(cr, bg, 9.0);
+            draw_note(p, cr.cx(), cr.cy(), 18.0, [246, 250, 255, 205]);
+        }
+
+        // 中部播放/暂停键（居中，可点击且悬停不展开）
+        let pr = Rect::new(cx - 15.0, body.y + 60.0, 30.0, 30.0);
+        if p.hover == Some(Action::MediaPlayPause) {
+            p.rect(pr, [255, 255, 255, 56], 15.0);
+        }
+        if media.playing {
+            draw_pause(p, cx, pr.cy(), 4.2, 13.0, [246, 250, 255, 245]);
+        } else {
+            draw_triangle(p, cx - 4.0, pr.cy(), 10.0, 13.0, 1, [246, 250, 255, 245]);
+        }
+        p.hit(
+            Rect::new(cx - 24.0, body.y + 44.0, 48.0, 44.0),
+            Action::MediaPlayPause,
+        );
+
+        // 律动条：放在播放键右侧（4 根，f64 相位避免静止）
+        let eq_heights = Self::music_eq_heights(now, media.playing);
+        for i in 0..4 {
+            let h = eq_heights[i].min(16.0);
+            let br = Rect::new(cx + 22.0 + i as f32 * 4.6, pr.cy() - h * 0.5, 2.8, h);
+            p.rect(br, [246, 250, 255, 216], 1.4);
+        }
+
+        // 细进度条
+        let track_x = body.x + 12.0;
+        let track_w = body.w - 24.0;
+        let track_y = body.y + 95.0;
+        p.rect(Rect::new(track_x, track_y, track_w, 2.6), [255, 255, 255, 36], 1.3);
+        let pos = media.position_at(now);
+        let dur = media.duration.max(0.01);
+        let frac = (pos / dur).clamp(0.0, 1.0) as f32;
+        if frac > 0.002 {
+            let col = if p.theme == ThemeKind::Create { CR_COPPER } else { [210, 240, 255, 235] };
+            p.rect(Rect::new(track_x, track_y, (track_w * frac).max(2.0), 2.6), col, 1.3);
+        }
+
+        // 下部歌词：完整折行显示当前歌词（最多 4 行，按宽度自适应字号，不省略）
+        let text = if self.lyr_cur.is_empty() {
+            if has_media {
+                if media.artist.is_empty() {
+                    media.title.clone()
+                } else {
+                    format!("{} · {}", media.title, media.artist)
+                }
+            } else {
+                "未在播放".to_string()
+            }
+        } else {
+            self.lyr_cur.clone()
+        };
+        let text_w = (body.w - 12.0).max(20.0);
+        let avail_lines = 4usize;
+        let mut fs = if self.lyr_is_lyric { 10.8 } else { 11.2 };
+        let mut lines = wrap_text_lines(&text, fs, text_w, avail_lines + 1);
+        if lines.len() > avail_lines {
+            fs = 9.2;
+            lines = wrap_text_lines(&text, fs, text_w, avail_lines);
+        }
+        let lh = if lines.len() >= 4 { 14.0 } else { 15.0 };
+        let block_h = lines.len() as f32 * lh;
+        let area_top = body.y + 103.0;
+        let area_bottom = body.y + body.h - 6.0;
+        let mut y = area_top + ((area_bottom - area_top - block_h) * 0.5).max(0.0);
+        let k = ease_out_cubic(((now - self.lyr_t) / 0.32) as f32);
+        let alpha = if k < 1.0 && !self.lyr_prev.is_empty() {
+            (k * 255.0).clamp(0.0, 255.0) as u8
+        } else {
+            255
+        };
+        let col = if self.lyr_is_lyric {
+            [TEXT[0], TEXT[1], TEXT[2], alpha]
+        } else {
+            [TEXT[0], TEXT[1], TEXT[2], (alpha as f32 * 0.78) as u8]
+        };
+        let bold = self.lyr_is_lyric;
+        for line in &lines {
+            p.text(line, cx, y, fs, lh, bold, col, text_w, 1);
+            y += lh;
+        }
+        if lines.is_empty() {
+            p.text("未在播放", cx, area_top + 14.0, 10.5, 15.0, false, TEXT2, text_w, 1);
+        }
     }
 
     // ─────────────── 收起态微信消息预览 ───────────────
@@ -2653,27 +3253,59 @@ impl Ui {
         // - 叠层消息：底部基础行固定不动，新增的 36px 预览行贴在基础行上方（底边吸附时岛体向上延长一倍），
         //   悬停时正文继续在预览行与基础行之间展开，岛体再向上长高。
         let is_top_edge = self.edge == Edge::Top;
-        let mut header_cy = body.y + COMPACT_H * 0.5;
-        let mut reveal = 1.0f32;
-        let mut detail_top = body.y + COMPACT_H;
+        let acct_active = self.account_bar_active();
+        let acct_full = if acct_active { ACCOUNT_ROW_H } else { 0.0 };
+        let reveal;
+        let header_y;
+        let account_rect;
+        let account_alpha;
+        let detail_top;
         let detail_avail;
         if stacked {
-            let open_extra = (body.h - COMPACT_H).clamp(0.0, COMPACT_H);
+            let extra = (body.h - COMPACT_H).max(0.0);
+            let open_extra = extra.clamp(0.0, COMPACT_H);
             reveal = smoothstep(24.0, 36.0, open_extra);
-            if is_top_edge {
-                header_cy = body.y + COMPACT_H + open_extra * 0.5;
-                detail_top = body.y + COMPACT_H * 2.0;
+            // 多账号行：在消息预览上方再增加一行；岛体先从 36 长到 72 显示消息行，
+            // 再从 72 长到 108 顶出账号名行，二者各自独立淡入。
+            let acct_eff = if acct_active {
+                (extra - COMPACT_H).clamp(0.0, acct_full)
             } else {
-                header_cy = body.y + open_extra * 0.5;
-                detail_top = body.y + COMPACT_H;
+                0.0
+            };
+            if is_top_edge {
+                header_y = body.y + COMPACT_H + acct_eff;
+                account_rect = Rect::new(body.x, body.y + COMPACT_H, body.w, acct_eff);
+                detail_top = body.y + COMPACT_H + acct_full + COMPACT_H;
+                let raw = (body.h - detail_top).clamp(0.0, MSG_DETAIL_H);
+                detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
+            } else {
+                header_y = body.y + acct_eff;
+                account_rect = Rect::new(body.x, body.y, body.w, acct_eff);
+                detail_top = header_y + COMPACT_H;
+                let base_top = body.y + body.h - COMPACT_H;
+                let raw = (base_top - detail_top).clamp(0.0, MSG_DETAIL_H);
+                detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
             }
-            let raw = (body.h - COMPACT_H * 2.0).clamp(0.0, MSG_DETAIL_H);
-            // 叠入时的弹簧轻微过冲不应误触发正文；悬停结束后的回缩保留正文随高度收起
-            detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
+            account_alpha = smoothstep(6.0, 22.0, acct_eff);
         } else {
-            let raw = (body.h - COMPACT_H).clamp(0.0, MSG_DETAIL_H);
+            let acct_eff = if acct_active {
+                (body.h - COMPACT_H).clamp(0.0, acct_full)
+            } else {
+                0.0
+            };
+            header_y = body.y + acct_eff;
+            account_rect = Rect::new(body.x, body.y, body.w, acct_eff);
+            detail_top = header_y + COMPACT_H;
+            let raw = (body.h - acct_eff - COMPACT_H).clamp(0.0, MSG_DETAIL_H);
             detail_avail = if self.msg_hover || raw > 14.0 { raw } else { 0.0 };
+            account_alpha = smoothstep(10.0, 24.0, acct_eff);
+            if acct_active {
+                reveal = smoothstep(COMPACT_H, COMPACT_H + 3.0, body.h);
+            } else {
+                reveal = 1.0;
+            }
         }
+        let header_cy = header_y + COMPACT_H * 0.5;
         if reveal <= 0.01 {
             return;
         }
@@ -2755,6 +3387,10 @@ impl Ui {
             );
         }
         p.alpha = saved_alpha;
+        // 多账号：消息上方那行账号名称
+        if acct_active && account_rect.h > 4.0 && account_alpha > 0.01 {
+            self.paint_account_strip(p, Rect::new(account_rect.x, account_rect.y, account_rect.w, account_rect.h), account_alpha * reveal);
+        }
 
         // 悬停展开的正文块
         if detail_avail > 18.0 {
@@ -2833,6 +3469,302 @@ impl Ui {
                     box_r.y + 25.0 + i as f32 * 18.0,
                     12.0,
                     17.0,
+                    false,
+                    body_col,
+                    text_w,
+                    0,
+                    clip,
+                );
+            }
+        }
+    }
+
+    // ─────────────── 多微信号账号栏 ───────────────
+
+    /// 消息上方的一行账号名称：左侧微信小图标 + “账号 · 昵称”，底部细分隔线。
+    fn paint_account_strip(&self, p: &mut Painter, row: Rect, alpha: f32) {
+        if alpha <= 0.01 || row.h < 8.0 {
+            return;
+        }
+        let Some(msg) = self.msg.as_ref() else { return };
+        if msg.account_name.trim().is_empty() {
+            return;
+        }
+        let saved = p.alpha;
+        p.alpha = saved * alpha.clamp(0.0, 1.0);
+        let cy = row.cy();
+        let icon = Rect::new(row.x + 12.0, cy - 9.0, 18.0, 18.0);
+        if p.theme == ThemeKind::Create {
+            p.rect_border(icon, with_a(CR_COPPER, (255.0 * alpha) as u8), 5.0, CR_OUTLINE, 1.0);
+            p.icon("\u{E8BD}", icon.cx(), icon.cy(), 10.0, CR_CREAM);
+        } else {
+            p.rect(icon, WECHAT, 9.0);
+            p.icon("\u{E8BD}", icon.cx(), icon.cy(), 10.0, [255, 255, 255, 255]);
+        }
+        let label = format!("账号 · {}", truncate_chars(msg.account_name.trim(), 22));
+        let text_w = (row.w - 48.0).max(20.0);
+        let col = if p.theme == ThemeKind::Create { CR_INK } else { TEXT };
+        p.text(&label, row.x + 36.0, cy - 8.5, 12.0, 17.0, true, col, text_w, 0);
+        if row.h >= 24.0 {
+            let line = if p.theme == ThemeKind::Create {
+                with_a(CR_OUTLINE, (210.0 * alpha) as u8)
+            } else {
+                [255, 255, 255, (30.0 * alpha) as u8]
+            };
+            p.rect(
+                Rect::new(row.x + 12.0, row.y + row.h - 1.5, row.w - 24.0, 1.0),
+                line,
+                0.5,
+            );
+        }
+        p.alpha = saved;
+    }
+
+    // ─────────────── 侧边吸附纵向微信消息 ───────────────
+
+    fn paint_compact_message_vertical(&self, p: &mut Painter, body: Rect, stacked: bool, now: f64) {
+        let Some(msg) = self.msg.as_ref() else { return };
+        let acct_active = self.account_bar_active();
+        let acct_full = if acct_active { SIDE_ACCOUNT_H } else { 0.0 };
+
+        let (acct_eff, acct_alpha, reveal, detail_top_limit, raw_detail, my, msg_h) = if stacked {
+            // 叠层：region 为底部基础卡片上方新增的消息区（含账号栏 + 紧凑头部 + 悬停正文）
+            let acct_eff = if acct_active {
+                (body.h - SIDE_STACK_MSG_H).clamp(0.0, acct_full)
+            } else {
+                0.0
+            };
+            let my = body.y + acct_eff;
+            let msg_h = (body.h - acct_eff).max(0.0);
+            let header_vis = smoothstep(18.0, 70.0, msg_h.min(SIDE_STACK_MSG_H));
+            let raw = (msg_h - SIDE_STACK_MSG_H).clamp(0.0, SIDE_STACK_DETAIL_H);
+            (
+                acct_eff,
+                smoothstep(8.0, 24.0, acct_eff),
+                header_vis,
+                my + SIDE_STACK_MSG_H,
+                raw,
+                my,
+                msg_h,
+            )
+        } else {
+            // 整张纵向消息卡：238 + 账号行 + 悬停正文 98
+            let acct_eff = if acct_active {
+                (body.h - SIDE_H_MSG).clamp(0.0, acct_full)
+            } else {
+                0.0
+            };
+            let my = body.y + acct_eff;
+            let msg_h = (body.h - acct_eff).max(0.0);
+            let vis = smoothstep(SIDE_H_MSG - 30.0, SIDE_H_MSG - 4.0, msg_h);
+            let raw = (msg_h - SIDE_H_MSG).clamp(0.0, SIDE_MSG_DETAIL_H);
+            (
+                acct_eff,
+                smoothstep(10.0, 28.0, acct_eff),
+                vis,
+                my + 172.0,
+                raw,
+                my,
+                msg_h,
+            )
+        };
+        if reveal <= 0.01 {
+            return;
+        }
+        let detail_avail = if self.msg_hover || raw_detail > 12.0 {
+            raw_detail
+        } else {
+            0.0
+        };
+
+        let cx = body.cx();
+        let saved_alpha = p.alpha;
+
+        // 多账号：顶部账号名栏
+        if acct_active && acct_eff > 4.0 && acct_alpha > 0.01 {
+            self.paint_account_strip(
+                p,
+                Rect::new(body.x, body.y, body.w, acct_eff),
+                acct_alpha * reveal,
+            );
+        }
+
+        p.alpha = saved_alpha * reveal;
+        let on_wechat = if p.theme == ThemeKind::Create {
+            CR_CREAM
+        } else {
+            [255, 255, 255, 255]
+        };
+
+        if stacked {
+            // 紧凑纵向预览（112px 高）
+            let cr = Rect::new(cx - 14.0, my + 8.0, 28.0, 28.0);
+            p.rect(cr, WECHAT, 14.0);
+            p.icon("\u{E8BD}", cr.cx(), cr.cy() - 0.5, 14.0, on_wechat);
+            let title = if msg.chat.is_empty() { "微信".to_string() } else { msg.chat.clone() };
+            let tw = body.w - 20.0;
+            let shown = truncate_to_width(&title, 12.5, tw);
+            p.text(&shown, cx, my + 40.0, 12.5, 17.0, true, TEXT, tw, 1);
+            let stamp = if msg.time > 0.0 { msg.time } else { now };
+            let (hh, mm) = hm_of_unix(stamp);
+            let sub = if msg.is_group && !msg.sender_name.is_empty() {
+                format!("{} · {:02}:{:02}", truncate_chars(&msg.sender_name, 9), hh, mm)
+            } else {
+                format!("{:02}:{:02} · 微信", hh, mm)
+            };
+            p.text(&sub, cx, my + 58.0, 10.5, 15.0, false, TEXT2, tw, 1);
+            if detail_avail <= 12.0 {
+                p.text("悬停查看正文", cx, my + 78.0, 10.0, 14.0, false, TEXT3, tw, 1);
+            }
+        } else {
+            // 完整纵向消息卡
+            let cr = Rect::new(cx - 15.0, my + 12.0, 30.0, 30.0);
+            p.rect(cr, WECHAT, 15.0);
+            p.icon("\u{E8BD}", cr.cx(), cr.cy() - 0.5, 15.0, on_wechat);
+            p.text("微信", cx, my + 47.0, 11.5, 16.0, false, TEXT2, body.w - 12.0, 1);
+            let stamp = if msg.time > 0.0 { msg.time } else { now };
+            let (hh, mm) = hm_of_unix(stamp);
+            p.text(
+                format!("{:02}:{:02}", hh, mm),
+                cx,
+                my + 63.0,
+                10.5,
+                15.0,
+                false,
+                TEXT3,
+                body.w - 12.0,
+                1,
+            );
+            let line_col = if p.theme == ThemeKind::Create {
+                with_a(CR_OUTLINE, 210)
+            } else {
+                [255, 255, 255, 34]
+            };
+            p.rect(Rect::new(body.x + 14.0, my + 83.0, body.w - 28.0, 1.0), line_col, 0.5);
+            let title = if msg.chat.is_empty() { "微信".to_string() } else { msg.chat.clone() };
+            let tw = body.w - 22.0;
+            let lines = wrap_text_lines(&title, 13.0, tw, 2);
+            for (i, line) in lines.iter().enumerate() {
+                p.text(line, cx, my + 91.0 + i as f32 * 18.0, 13.0, 18.0, true, TEXT, tw, 1);
+            }
+            let mut info_y = my + 91.0 + lines.len() as f32 * 18.0 + 3.0;
+            if msg.is_group && !msg.sender_name.is_empty() {
+                let sn = truncate_to_width(&msg.sender_name, 10.5, tw);
+                p.text(&format!("由 {} 发来", sn), cx, info_y, 10.5, 14.0, false, TEXT2, tw, 1);
+                info_y += 16.0;
+            }
+            let unread_total = self.unread_wechat.max(msg.unread);
+            if unread_total > 0 && detail_avail <= 12.0 {
+                let txt = if unread_total >= 100 {
+                    "99+".to_string()
+                } else {
+                    unread_total.to_string()
+                };
+                let pill_w = (estimate_text_width(&txt, 10.0) + 12.0).max(22.0);
+                let pill = Rect::new(cx - pill_w * 0.5, info_y + 2.0, pill_w, 18.0);
+                p.rect(pill, WECHAT, 9.0);
+                p.text(txt, cx, pill.y + 2.2, 10.0, 13.0, true, on_wechat, pill_w, 1);
+            }
+            if detail_avail <= 12.0 {
+                p.text(
+                    "悬停看正文 · 点按打开",
+                    cx,
+                    my + msg_h - 25.0,
+                    9.8,
+                    14.0,
+                    false,
+                    TEXT3,
+                    tw,
+                    1,
+                );
+            }
+        }
+        p.alpha = saved_alpha;
+
+        // 悬停展开正文块
+        if detail_avail > 18.0 {
+            let op = smoothstep(0.0, 1.0, (detail_avail / if stacked { SIDE_STACK_DETAIL_H } else { SIDE_MSG_DETAIL_H }).clamp(0.0, 1.0));
+            if op <= 0.01 {
+                return;
+            }
+            let box_r = if stacked {
+                Rect::new(
+                    body.x + 9.0,
+                    detail_top_limit + 2.0,
+                    body.w - 18.0,
+                    (body.y + body.h - detail_top_limit - 8.0).max(1.0),
+                )
+            } else {
+                Rect::new(
+                    body.x + 9.0,
+                    detail_top_limit + 2.0,
+                    body.w - 18.0,
+                    (body.y + body.h - detail_top_limit - 10.0).max(1.0),
+                )
+            };
+            if p.theme == ThemeKind::Create {
+                p.rect_border(
+                    box_r,
+                    with_a(CR_CREAM, (255.0 * op) as u8),
+                    6.0,
+                    with_a(CR_COPPER, (255.0 * op) as u8),
+                    1.0,
+                );
+            } else {
+                p.rect(box_r, [10, 22, 38, (120.0 * op) as u8], 10.0);
+            }
+            let clip = [box_r.x + 1.0, box_r.y + 1.0, (box_r.w - 2.0).max(1.0), (box_r.h - 2.0).max(1.0)];
+            let label_col = if p.theme == ThemeKind::Create {
+                with_a(CR_INK2, (255.0 * op).min(255.0) as u8)
+            } else {
+                [246, 250, 255, (190.0 * op) as u8]
+            };
+            p.text_clipped(
+                "消息内容",
+                box_r.x + 8.0,
+                box_r.y + 5.0,
+                10.0,
+                14.0,
+                false,
+                label_col,
+                82.0,
+                0,
+                clip,
+            );
+            let link_col = if p.theme == ThemeKind::Create {
+                with_a(CR_COPPER, (255.0 * op).min(255.0) as u8)
+            } else {
+                [121, 216, 255, (225.0 * op) as u8]
+            };
+            p.text_clipped(
+                "点按打开微信",
+                box_r.x + box_r.w - 8.0,
+                box_r.y + 5.0,
+                9.5,
+                14.0,
+                false,
+                link_col,
+                86.0,
+                2,
+                clip,
+            );
+            let detail = msg.detail_text();
+            let text_w = box_r.w - 16.0;
+            let body_col = if p.theme == ThemeKind::Create {
+                with_a(CR_INK, (255.0 * op).min(255.0) as u8)
+            } else {
+                [246, 250, 255, (230.0 * op) as u8]
+            };
+            let lh = 16.0;
+            let max_lines = (((box_r.h - 26.0) / lh).floor() as usize).clamp(1, 5);
+            let lines = wrap_text_lines(&detail, 11.5, text_w, max_lines);
+            for (i, line) in lines.iter().enumerate() {
+                p.text_clipped(
+                    line,
+                    box_r.x + 8.0,
+                    box_r.y + 22.0 + i as f32 * lh,
+                    11.5,
+                    16.0,
                     false,
                     body_col,
                     text_w,
@@ -3401,9 +4333,9 @@ fn paint_home(
                 p,
                 tile(0, 1),
                 "\u{E890}",
-                "液态折射",
-                Action::ToggleRefraction,
-                self.refraction,
+                "切换到 Create",
+                Action::SetTheme(ThemeKind::Create),
+                false,
             );
         }
         action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
@@ -4339,15 +5271,17 @@ fn paint_home(
             Action::SetTheme(theme_target),
             false,
         ));
-        if self.theme == ThemeKind::Liquid {
-            rows.push((
-                "液态玻璃折射",
-                "边缘环带放大背景 1.46×，呈现光路扭曲",
-                if self.refraction { "已开启" } else { "已关闭" },
-                Action::ToggleRefraction,
-                self.refraction,
-            ));
-        }
+        rows.push((
+            "检查更新",
+            if self.update_status.is_empty() {
+                "从 GitHub 获取最新版本并自动安装"
+            } else {
+                self.update_status.as_str()
+            },
+            if self.update_busy { "正在更新…" } else { "检查更新并获取" },
+            Action::CheckUpdate,
+            self.update_busy,
+        ));
         rows.push((
             "数据与暂存",
             "config.json / stash.json 所在目录",
@@ -4359,7 +5293,7 @@ fn paint_home(
         let start_y = c.y + 34.0;
         let gap = 6.0;
         let n = rows.len() as f32;
-        // 液态主题多一行（折射），压缩行高保证 5 行也能完整放进固定高度面板
+        // 5 行设置项压缩行高，保证完整放进固定高度面板
         let row_h = (((c.h - 34.0 - gap * (n - 1.0)) / n).clamp(36.0, 48.0)).min(48.0);
         let compact_row = row_h < 44.0;
         for (i, (title, desc, btn, act, on)) in rows.iter().enumerate() {

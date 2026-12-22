@@ -9,17 +9,18 @@ mod media;
 mod model;
 mod platform;
 mod ui;
+mod updater;
 mod wechat;
 
 use anim::Spring;
 use gfx::{Renderer, Scene};
 use model::{Config, DownloadMonitor, Downloads, Edge, Stash, ThemeKind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use ui::{Action, Ui, COMPACT_H, WIN_H, WIN_W};
+use ui::{Action, Ui, WIN_H, WIN_W};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
@@ -130,6 +131,7 @@ struct State {
     demo_wechat: bool,
     demo_wechat_at: Instant,
     demo_wechat_sent: bool,
+    update_rx: Option<mpsc::Receiver<updater::UpdateEvent>>,
     _tray: Option<TrayIcon>,
 }
 
@@ -161,11 +163,15 @@ impl App {
                 }
                 st.wants_redraw = true;
             }
-            Action::ToggleRefraction => {
-                st.ui.refraction = !st.ui.refraction;
-                st.config.refraction = st.ui.refraction;
-                st.config.save(&st.data_dir);
-                st.wants_redraw = true;
+            Action::CheckUpdate => {
+                if !st.ui.update_busy && st.update_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    st.update_rx = Some(rx);
+                    st.ui.update_busy = true;
+                    st.ui.update_status = "正在检查更新…".into();
+                    updater::spawn_update(tx);
+                    st.wants_redraw = true;
+                }
             }
             Action::SetTheme(theme) => {
                 st.ui.theme = theme;
@@ -285,6 +291,63 @@ impl App {
         let dt = (now_inst - st.last_tick).as_secs_f32().clamp(0.0, 0.05);
         let now_unix = model::now_unix();
         st.last_tick = now_inst;
+
+        // 设置页更新器事件：进度文案 / 已是最新 / 失败 / 新版本已就位准备退出
+        let mut update_restarting = false;
+        if let Some(rx) = st.update_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(updater::UpdateEvent::Status(text)) => {
+                        st.ui.update_busy = true;
+                        st.ui.update_status = text;
+                        st.wants_redraw = true;
+                    }
+                    Ok(updater::UpdateEvent::UpToDate(ver)) => {
+                        st.ui.update_busy = false;
+                        st.ui.update_status = format!("已是最新版本 · {ver}");
+                        keep = false;
+                        st.wants_redraw = true;
+                        break;
+                    }
+                    Ok(updater::UpdateEvent::Failed(err)) => {
+                        st.ui.update_busy = false;
+                        let short: String = err.chars().take(42).collect();
+                        st.ui.update_status = format!("更新失败：{short}");
+                        keep = false;
+                        st.wants_redraw = true;
+                        break;
+                    }
+                    Ok(updater::UpdateEvent::Restarting) => {
+                        st.ui.update_busy = true;
+                        st.ui.update_status = "正在重启新版本…".into();
+                        update_restarting = true;
+                        keep = false;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if st.ui.update_busy {
+                            st.ui.update_busy = false;
+                            st.ui.update_status = "更新线程意外结束".into();
+                            st.wants_redraw = true;
+                        }
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                st.update_rx = Some(rx);
+            }
+        }
+        if update_restarting {
+            st.config.refraction = true;
+            st.config.save(&st.data_dir);
+            st.stash.flush(now_unix);
+            el.exit();
+            return;
+        }
 
         // 窗口位置/尺寸同步（外部移动或 DPI 变化）
         if let Some((x, y, w, h)) = platform::window_rect(st.hwnd) {
@@ -648,6 +711,16 @@ impl App {
         }
 
         // 微信新消息：后台只读库轮询 → 收起态消息预览
+        if st.demo_wechat {
+            if std::env::var("WISLAND_RS_DEMO_MULTI")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                if let Ok(mut g) = st.wechat.shared.lock() {
+                    g.multi_instance = true;
+                }
+            }
+        }
         if st.demo_wechat
             && !st.demo_wechat_sent
             && now_inst.duration_since(st.demo_wechat_at).as_secs_f32() >= 0.8
@@ -665,6 +738,8 @@ impl App {
                 is_group: true,
                 unread: 3,
                 delta: 3,
+                account_id: "wxid_demo".into(),
+                account_name: "演示账号".into(),
             };
             if let Ok(mut g) = st.wechat.shared.lock() {
                 g.unread = 3;
@@ -672,13 +747,17 @@ impl App {
                 g.pending.push(ev);
             }
         }
-        let (pending_msgs, unread_now) = {
+        let (pending_msgs, unread_now, multi_wechat) = {
             if let Ok(mut g) = st.wechat.shared.lock() {
-                (std::mem::take(&mut g.pending), g.unread)
+                (std::mem::take(&mut g.pending), g.unread, g.multi_instance)
             } else {
-                (Vec::new(), st.ui.unread_wechat)
+                (Vec::new(), st.ui.unread_wechat, st.ui.multi_wechat)
             }
         };
+        if multi_wechat != st.ui.multi_wechat {
+            st.ui.multi_wechat = multi_wechat;
+            st.wants_redraw = true;
+        }
         for ev in pending_msgs {
             st.ui.on_wechat_message(ev, now_inst);
             st.wants_redraw = true;
@@ -889,7 +968,13 @@ impl App {
                 }
                 _ => {}
             }
-        } else if st.ui.body_rect().inflate(10.0).contains(lx, ly) {
+        } else if st.ui.body_rect().inflate(10.0).contains(lx, ly)
+            || st
+                .ui
+                .split_clock_rect(st.ui.body_rect())
+                .map(|r| r.inflate(4.0).contains(lx, ly))
+                .unwrap_or(false)
+        {
             // 收起态胶囊：按下先记为待定拖动，松手未移动才算点击（展开或打开微信）
             st.window_press = Some(WindowPress {
                 gx,
@@ -939,7 +1024,7 @@ fn compact_along_range(st: &State, edge: Edge) -> (f32, f32) {
     let (half, win_len) = if edge.horizontal() {
         ((st.ui.compact_w * 0.5).max(1.0), WIN_W)
     } else {
-        (COMPACT_H * 0.5, WIN_H)
+        (st.ui.compact_h.max(1.0) * 0.5, WIN_H)
     };
     let lo = half + 2.0;
     let hi = (win_len - half - 2.0).max(lo);
@@ -961,7 +1046,8 @@ fn move_drag_window(st: &mut State, drag: &mut WindowDrag, gx: i32, gy: i32, now
     // 拖动时让本体完整留在屏幕内（收起后的胶囊半宽/半高做边距）
     let br = st.ui.body_rect();
     let half_w = ((br.w * 0.5).min(st.ui.compact_w * 0.5).max(1.0) * scale).min(st.screen_w as f32 * 0.5);
-    let half_h = ((br.h * 0.5).min(COMPACT_H * 0.5).max(1.0) * scale).min(st.screen_h as f32 * 0.5);
+    let half_h = ((br.h * 0.5).min(st.ui.compact_h.max(1.0) * 0.5).max(1.0) * scale)
+        .min(st.screen_h as f32 * 0.5);
     let target_cx = (gx as f32 + drag.grab_dx).clamp(half_w, (st.screen_w as f32 - half_w).max(half_w));
     let target_cy = (gy as f32 + drag.grab_dy).clamp(half_h, (st.screen_h as f32 - half_h).max(half_h));
     let max_x = (st.screen_w - st.window_size.0).max(0);
@@ -1413,6 +1499,7 @@ impl ApplicationHandler for App {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
         }
+        updater::cleanup_old_exe();
         let dir = model::data_dir();
         let config = Config::load(&dir);
         let stash = Stash::load(&dir);
@@ -1506,7 +1593,7 @@ impl ApplicationHandler for App {
             let half = if edge.horizontal() {
                 (ui.compact_w * 0.5).max(1.0)
             } else {
-                COMPACT_H * 0.5
+                ui.compact_h * 0.5
             };
             let win_len = if edge.horizontal() { WIN_W } else { WIN_H };
             let lo = half + 2.0;
@@ -1588,6 +1675,7 @@ impl ApplicationHandler for App {
             demo_wechat,
             demo_wechat_at: Instant::now(),
             demo_wechat_sent: false,
+            update_rx: None,
             _tray: tray,
         });
 
@@ -1663,8 +1751,12 @@ impl ApplicationHandler for App {
                 } else if let Some(wp) = st.window_press.take() {
                     st.ui.drag_hold = false;
                     if wp.open_msg {
-                        // 点击微信消息预览：唤起微信并清掉未读提示，再收起预览（底部音乐/下载内容保留）
-                        wechat::open_wechat();
+                        // 点击微信消息预览：打开收到消息的账号主面板并清掉未读提示，再收起预览
+                        if let Some((id, name)) = st.ui.msg_target() {
+                            wechat::open_wechat_account(&id, &name);
+                        } else {
+                            wechat::open_wechat();
+                        }
                         st.wechat.clear_unread();
                         st.ui.clear_wechat_unread();
                         st.ui.dismiss_msg_preview();

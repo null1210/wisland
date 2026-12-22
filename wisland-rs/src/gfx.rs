@@ -82,6 +82,8 @@ pub struct TextSpec {
 
 pub struct Scene {
     pub glass: GlassParams,
+    /// 附带的小块玻璃（收起态被占用时左侧分裂出的时间胶囊）
+    pub aux_glass: Option<GlassParams>,
     pub shapes: Vec<ShapeInstance>,
     pub images: Vec<ImageInstance>,
     pub cover: Option<CoverData>,
@@ -485,6 +487,8 @@ pub struct Renderer {
     glass_pipeline: wgpu::RenderPipeline,
     glass_bind_group: wgpu::BindGroup,
     glass_uniform_buf: wgpu::Buffer,
+    glass_aux_bind_group: wgpu::BindGroup,
+    glass_aux_uniform_buf: wgpu::Buffer,
     backdrop_tex: wgpu::Texture,
 
     shape_pipeline: wgpu::RenderPipeline,
@@ -516,6 +520,28 @@ pub struct Renderer {
     text_cache: HashMap<u64, TextEntry>,
 
     has_backdrop: bool,
+}
+
+fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_backdrop: bool) -> GlassUniform {
+    GlassUniform {
+        window: [win_w, win_h],
+        center: [g.cx * scale, g.cy * scale],
+        half: [g.half_w * scale, g.half_h * scale],
+        _pad: [0.0, 0.0],
+        radii: [
+            g.radii[0] * scale,
+            g.radii[1] * scale,
+            g.radii[2] * scale,
+            g.radii[3] * scale,
+        ],
+        params: [scale, g.glass_k, if has_backdrop { 1.0 } else { 0.0 }, g.lum],
+        extra: [
+            if g.refraction { 1.0 } else { 0.0 },
+            if g.solid { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ],
+    }
 }
 
 impl Renderer {
@@ -676,6 +702,30 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: glass_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&backdrop_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&backdrop_sample),
+                },
+            ],
+        });
+        let glass_aux_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("glass_aux_uniform"),
+            size: std::mem::size_of::<GlassUniform>() as BufferAddress,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glass_aux_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass_aux_bg"),
+            layout: &glass_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: glass_aux_uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1014,6 +1064,8 @@ impl Renderer {
             glass_pipeline,
             glass_bind_group,
             glass_uniform_buf,
+            glass_aux_bind_group,
+            glass_aux_uniform_buf,
             backdrop_tex,
             shape_pipeline,
             shape_bind_group,
@@ -1156,27 +1208,14 @@ impl Renderer {
         let win_w = self.out_w as f32;
         let win_h = self.out_h as f32;
         let g = &scene.glass;
-        let uniform = GlassUniform {
-            window: [win_w, win_h],
-            center: [g.cx * scale, g.cy * scale],
-            half: [g.half_w * scale, g.half_h * scale],
-            _pad: [0.0, 0.0],
-            radii: [
-                g.radii[0] * scale,
-                g.radii[1] * scale,
-                g.radii[2] * scale,
-                g.radii[3] * scale,
-            ],
-            params: [scale, g.glass_k, if self.has_backdrop { 1.0 } else { 0.0 }, g.lum],
-            extra: [
-                if g.refraction { 1.0 } else { 0.0 },
-                if g.solid { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
-            ],
-        };
+        let uniform = glass_uniform_for(g, scale, win_w, win_h, self.has_backdrop);
         self.queue
             .write_buffer(&self.glass_uniform_buf, 0, bytemuck::bytes_of(&uniform));
+        if let Some(ag) = &scene.aux_glass {
+            let aux = glass_uniform_for(ag, scale, win_w, win_h, self.has_backdrop);
+            self.queue
+                .write_buffer(&self.glass_aux_uniform_buf, 0, bytemuck::bytes_of(&aux));
+        }
         let shape_u: [f32; 4] = [win_w, win_h, scale, 0.0];
         self.queue
             .write_buffer(&self.shape_uniform_buf, 0, bytemuck::cast_slice(&shape_u));
@@ -1370,6 +1409,10 @@ impl Renderer {
             pass.set_pipeline(&self.glass_pipeline);
             pass.set_bind_group(0, &self.glass_bind_group, &[]);
             pass.draw(0..6, 0..1);
+            if scene.aux_glass.is_some() {
+                pass.set_bind_group(0, &self.glass_aux_bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
             if self.shape_count > 0 {
                 pass.set_pipeline(&self.shape_pipeline);
                 pass.set_bind_group(0, &self.shape_bind_group, &[]);

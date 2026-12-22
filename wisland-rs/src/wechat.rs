@@ -58,6 +58,9 @@ pub struct WeChatMessage {
     pub is_group: bool,
     pub unread: u32,
     pub delta: u32,
+    /// 收到该消息的微信账号（数据目录对应的 wxid / 展示昵称）
+    pub account_id: String,
+    pub account_name: String,
 }
 
 #[allow(dead_code)]
@@ -334,6 +337,8 @@ fn build_event(row: &SessionRow, contacts: &HashMap<String, String>, delta: u32)
         is_group,
         unread: row.unread_count.max(0) as u32,
         delta: delta.max(1),
+        account_id: String::new(),
+        account_name: String::new(),
     }
 }
 
@@ -437,12 +442,15 @@ fn process_rss(pid: u32) -> usize {
     }
 }
 
+/// 列出当前运行中的微信**主进程**（多开时每个账号一个根进程）。
+/// 微信 4.x 会派生多个同名的 `Weixin.exe` 子进程（渲染/OCR/播放器等），
+/// 配置密钥只在根进程内存里，扫描时过滤掉子进程可减少 4~5 倍内存遍历。
 pub fn list_weixin_pids() -> Vec<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    let mut found: Vec<(u32, usize)> = Vec::new();
+    let mut procs: Vec<(u32, u32)> = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return Vec::new();
@@ -461,8 +469,7 @@ pub fn list_weixin_pids() -> Vec<u32> {
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                 if name.eq_ignore_ascii_case("weixin.exe") && entry.th32ProcessID > 0 {
-                    let pid = entry.th32ProcessID;
-                    found.push((pid, process_rss(pid)));
+                    procs.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -470,8 +477,14 @@ pub fn list_weixin_pids() -> Vec<u32> {
             }
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1));
-    found.into_iter().map(|(pid, _)| pid).collect()
+    let ids: HashSet<u32> = procs.iter().map(|(pid, _)| *pid).collect();
+    let mut roots: Vec<(u32, usize)> = procs
+        .iter()
+        .filter(|(_, ppid)| !ids.contains(ppid))
+        .map(|(pid, _)| (*pid, process_rss(*pid)))
+        .collect();
+    roots.sort_by(|a, b| b.1.cmp(&a.1));
+    roots.into_iter().map(|(pid, _)| pid).collect()
 }
 
 fn read_mem(handle: windows::Win32::Foundation::HANDLE, addr: u64, size: usize) -> Vec<u8> {
@@ -811,8 +824,16 @@ pub struct WeChatStore {
     initialized: HashSet<String>,
     scan_block: HashMap<(String, Vec<u32>), (f64, f64)>,
     salt_keys: HashMap<String, String>,
+    poll_round: u64,
+    last_scan_round: u64,
+    last_scan_pids: Vec<u32>,
+    /// 未能从当前微信进程集合里解出密钥的账号：记录对应的进程集合与会话库签名，
+    /// 只要两者都没变化就不再反复全量扫描进程内存（例如已退出登录的旧账号目录）。
+    key_miss: HashMap<String, (Vec<u32>, FileSig)>,
     /// 最近一次仅来自免打扰或微信公众号会话的活动时间（用于抑制通用兜底提示）
     ignored_activity_at: f64,
+    /// 当前是否开着多个微信实例（供 UI 决定是否显示账号名叠层）
+    pub multi_instance: bool,
     pub last_error: String,
 }
 
@@ -820,6 +841,39 @@ impl Default for WeChatStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 微信账号目录名形如 `wxid_o2gt67gqp5wi22_55c4`，去掉末尾 4 位十六进制后缀就是 wxid。
+fn account_id_from_dir(db_dir: &Path) -> String {
+    let name = db_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some((head, tail)) = name.rsplit_once('_') {
+        if tail.len() == 4 && tail.chars().all(|c| c.is_ascii_hexdigit()) && !head.is_empty() {
+            return head.to_string();
+        }
+    }
+    name
+}
+
+fn account_recent(db_dir: &Path) -> bool {
+    const WINDOW_SECS: u64 = 30 * 24 * 3600;
+    for p in [
+        db_dir.join("session").join("session.db"),
+        db_dir.join("session").join("session.db-wal"),
+    ] {
+        if let Ok(md) = fs::metadata(&p) {
+            if let Ok(t) = md.modified() {
+                if t.elapsed().map(|d| d.as_secs() <= WINDOW_SECS).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl WeChatStore {
@@ -837,7 +891,12 @@ impl WeChatStore {
             initialized: HashSet::new(),
             scan_block: HashMap::new(),
             salt_keys: HashMap::new(),
+            poll_round: 0,
+            last_scan_round: u64::MAX,
+            last_scan_pids: Vec::new(),
+            key_miss: HashMap::new(),
             ignored_activity_at: 0.0,
+            multi_instance: false,
             last_error: String::new(),
         }
     }
@@ -847,13 +906,6 @@ impl WeChatStore {
         let mut s = Self::new();
         s.fixed_db_dir = Some(dir);
         s
-    }
-
-    fn db_dir(&self) -> Option<PathBuf> {
-        if let Some(d) = &self.fixed_db_dir {
-            return Some(d.clone());
-        }
-        discover_accounts().into_iter().next()
     }
 
     fn active_pids(&mut self) -> Vec<u32> {
@@ -919,10 +971,18 @@ impl WeChatStore {
             if matched {
                 need = unresolved(&cached, &pages);
             }
-            let block_key = (key_dir.clone(), pids.clone());
+            // 扫描节流按“当前微信进程集合”全局生效：同一次内存扫描会把进程里所有账号的
+            // config 密钥都缓存进 salt_keys，避免多个账号目录在同一轮里重复扫整块进程内存。
+            let block_key = (String::new(), pids.clone());
             let now = now_secs();
             let entry = *self.scan_block.get(&block_key).unwrap_or(&(0.0, 2.0));
-            if !need.is_empty() && !pids.is_empty() && now >= entry.0 {
+            // 同一轮 poll 里只要有一个账号扫过当前微信主进程集合，其余账号目录不再重复扫；
+            // 下一轮 poll 如果仍有账号缺密钥（例如多开另一个进程里的账号），再继续扫描。
+            let scanned_this_round =
+                self.last_scan_round == self.poll_round && self.last_scan_pids == pids;
+            if !need.is_empty() && !pids.is_empty() && now >= entry.0 && !scanned_this_round {
+                self.last_scan_round = self.poll_round;
+                self.last_scan_pids = pids.clone();
                 for pid in &pids {
                     let got = scan_config_cipher_keys(*pid, &need, &mut self.salt_keys);
                     if !got.is_empty() {
@@ -1130,32 +1190,59 @@ impl WeChatStore {
 
     pub fn poll(&mut self, force: bool) -> Vec<WeChatMessage> {
         self.last_error.clear();
-        match self.poll_inner(force) {
-            Ok(evs) => evs,
-            Err(e) => {
-                self.last_error = e;
-                Vec::new()
+        self.poll_round = self.poll_round.wrapping_add(1);
+        self.multi_instance = detect_multi_instance();
+        let dirs: Vec<PathBuf> = if let Some(d) = &self.fixed_db_dir {
+            vec![d.clone()]
+        } else {
+            discover_accounts()
+        };
+        let mut all: Vec<WeChatMessage> = Vec::new();
+        for db_dir in dirs {
+            let sdir = db_dir.to_string_lossy().to_string();
+            // 首次启动只给最近 30 天内活跃过的账号建基线，避免对历史旧号逐一解密扫密钥
+            if !self.initialized.contains(&sdir) && self.fixed_db_dir.is_none() && !account_recent(&db_dir) {
+                continue;
+            }
+            match self.poll_dir(&db_dir, force) {
+                Ok(evs) => all.extend(evs),
+                Err(e) => {
+                    if self.last_error.is_empty() {
+                        self.last_error = e;
+                    }
+                }
             }
         }
+        all.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        all
     }
 
-    fn poll_inner(&mut self, force: bool) -> Result<Vec<WeChatMessage>, String> {
-        let Some(db_dir) = self.db_dir() else {
-            return Ok(Vec::new());
-        };
+    fn poll_dir(&mut self, db_dir: &Path, force: bool) -> Result<Vec<WeChatMessage>, String> {
         let sdir = db_dir.to_string_lossy().to_string();
         let sess_path = db_dir.join("session").join("session.db");
         let sig = file_sig(&sess_path);
         if !force && self.session_sig.get(&sdir) == Some(&sig) && self.initialized.contains(&sdir) {
             return Ok(Vec::new());
         }
-        let keys = self.ensure_keys(&db_dir, &["session/session.db", "contact/contact.db"]);
+        let pids_sig = list_weixin_pids();
+        if !force {
+            if let Some((mpids, msig)) = self.key_miss.get(&sdir) {
+                if *mpids == pids_sig && *msig == sig {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let keys = self.ensure_keys(db_dir, &["session/session.db", "contact/contact.db"]);
         let Some(skey) = keys.get("session/session.db").cloned() else {
+            if self.fixed_db_dir.is_none() {
+                self.key_miss.insert(sdir.clone(), (pids_sig, sig));
+            }
             return Ok(Vec::new());
         };
-        let contacts = self.load_contacts(&db_dir, &keys);
+        self.key_miss.remove(&sdir);
+        let contacts = self.load_contacts(db_dir, &keys);
         let muted = self.mutes.get(&sdir).cloned().unwrap_or_default();
-        let Some(rows) = self.load_sessions(&db_dir, &skey) else {
+        let Some(rows) = self.load_sessions(db_dir, &skey) else {
             return Ok(Vec::new());
         };
         let now = now_secs();
@@ -1187,9 +1274,20 @@ impl WeChatStore {
         self.baselines.insert(sdir.clone(), new_base);
         self.session_sig.insert(sdir.clone(), sig);
         self.initialized.insert(sdir);
-        events.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
         if first {
             return Ok(Vec::new());
+        }
+        if !events.is_empty() {
+            let account_id = account_id_from_dir(db_dir);
+            let account_name = contacts
+                .get(&account_id)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| account_id.clone());
+            for ev in &mut events {
+                ev.account_id = account_id.clone();
+                ev.account_name = account_name.clone();
+            }
         }
         Ok(events)
     }
@@ -1263,6 +1361,49 @@ fn weixin_process_ids() -> HashSet<u32> {
         }
     }
     out
+}
+
+/// 判断当前是否同时开着多个微信实例。
+/// 微信多开时每个账号会有独立的根 `Weixin.exe` 进程（其父进程不是微信进程）。
+fn detect_multi_instance() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut procs: HashMap<u32, u32> = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let _guard = ProcessHandle(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if is_wechat_exe_name(&name) {
+                    procs.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    if procs.is_empty() {
+        return false;
+    }
+    procs
+        .iter()
+        .filter(|(_, ppid)| !procs.contains_key(ppid))
+        .count()
+        >= 2
 }
 
 fn window_pid(hwnd: windows::Win32::Foundation::HWND) -> u32 {
@@ -1593,6 +1734,104 @@ pub fn open_wechat() {
     }
 }
 
+/// 枚举所有微信主窗口（可见或收进托盘），带标题，用于多账号定向唤起。
+fn wechat_main_windows() -> Vec<(windows::Win32::Foundation::HWND, String, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+    };
+    let helper_classes = [
+        "IME",
+        "MSCTFIME UI",
+        "GDI+ Hook Window Class",
+        "Electron_NotifyIconHostWindow",
+        "Base_PowerMessageWindow",
+    ];
+    let pids = weixin_process_ids();
+    let mut out = Vec::new();
+    if pids.is_empty() {
+        return out;
+    }
+    for h in enum_top_windows() {
+        if !pids.contains(&window_pid(h)) {
+            continue;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ex & WS_EX_TOOLWINDOW_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if ex & WS_EX_NOACTIVATE_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if GetWindow(h, GW_OWNER).is_ok() && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if is_window_cloaked(h) {
+                continue;
+            }
+            let title = window_title(h);
+            let t = title.trim();
+            if t.is_empty() || is_tray_helper_title(t) {
+                continue;
+            }
+            let cls = window_class(h);
+            if helper_classes.contains(&cls.as_str()) || cls.ends_with("_WidgetWin_0") {
+                continue;
+            }
+            let (_, _, w, ht) = window_rect(h);
+            if w < 200 || ht < 200 {
+                continue;
+            }
+            let visible = IsWindowVisible(h).as_bool();
+            out.push((h, t.to_string(), visible));
+        }
+    }
+    out
+}
+
+/// 点击多账号消息时，优先按窗口标题里的账号昵称找回对应主面板；
+/// 找不到标题匹配时再退回普通唤起逻辑（仍不会启动重复的微信实例）。
+pub fn open_wechat_account(account_id: &str, account_name: &str) {
+    let name = account_name.trim();
+    let id = account_id.trim();
+    if name.is_empty() && id.is_empty() {
+        open_wechat();
+        return;
+    }
+    let windows = wechat_main_windows();
+    let mut targets: Vec<String> = Vec::new();
+    if !name.is_empty() {
+        targets.push(name.to_lowercase());
+    }
+    if !id.is_empty() && id != name {
+        targets.push(id.to_lowercase());
+    }
+    for t in &targets {
+        if let Some((h, _, visible)) = windows
+            .iter()
+            .find(|(_, title, _)| title.to_lowercase().contains(t))
+        {
+            if *visible {
+                let _ = activate_window(*h);
+            } else {
+                let _ = show_hidden_window(*h);
+            }
+            return;
+        }
+    }
+    // 只有一个主窗口时直接唤起它，避免全局快捷键把别的实例顶到前面
+    if windows.len() == 1 {
+        let (h, _, visible) = windows[0];
+        if visible {
+            let _ = activate_window(h);
+        } else {
+            let _ = show_hidden_window(h);
+        }
+        return;
+    }
+    open_wechat();
+}
+
 /// 是否为微信公众号 / 订阅号折叠会话：不读取、不提示（但同步基线）。
 /// - `gh_*`：单个公众号 / 服务号的原始 ID
 /// - `brandsessionholder` / `brandservicesessionholder`：新版微信的订阅号、服务号折叠消息
@@ -1857,6 +2096,8 @@ fn generic_wechat_event() -> WeChatMessage {
         is_group: false,
         unread: 1,
         delta: 1,
+        account_id: String::new(),
+        account_name: String::new(),
     }
 }
 
@@ -1867,6 +2108,8 @@ pub struct WeChatShared {
     pub unread: u32,
     pub seq: u64,
     pub pending: Vec<WeChatMessage>,
+    /// 当前是否开着多个微信实例（每次轮询同步）
+    pub multi_instance: bool,
 }
 
 pub struct WeChatHandle {
@@ -1907,6 +2150,9 @@ impl WeChatHandle {
                         if let Some(deadline) = flash_deadline {
                             let expired = now > deadline;
                             let events = store.poll(true);
+                            if let Ok(mut g) = sh.lock() {
+                                g.multi_instance = store.multi_instance;
+                            }
                             let got = !events.is_empty();
                             if got {
                                 last_emit = Some(Instant::now());
@@ -1934,6 +2180,9 @@ impl WeChatHandle {
                             }
                         } else {
                             let events = store.poll(false);
+                            if let Ok(mut g) = sh.lock() {
+                                g.multi_instance = store.multi_instance;
+                            }
                             if !events.is_empty() {
                                 last_emit = Some(Instant::now());
                                 push_events(events);
