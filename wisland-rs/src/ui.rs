@@ -2465,7 +2465,19 @@ impl Ui {
 
     // ─────────────── 收起态音乐视图 ───────────────
 
-    /// 收起态音乐胶囊右侧播放/暂停键的可点按区（比图标略宽，和旧版热区一致）
+    /// 收起态四根音频律动条的高度。相位用 f64 计算，避免 Unix 时间戳转 f32 后步进粗到肉眼静止。
+fn music_eq_heights(now: f64, playing: bool) -> [f32; 4] {
+    let amp = if playing { 1.0f64 } else { 0.22 };
+    std::array::from_fn(|i| {
+        let idx = i as f64;
+        let ph = now * (7.3 + idx * 2.1) + idx * 1.7;
+        let wave = ph.sin();
+        let target = 0.18 + amp * (0.55 + 0.45 * wave * wave);
+        (4.0 + 14.0 * target) as f32
+    })
+}
+
+/// 收起态音乐胶囊右侧播放/暂停键的可点按区（比图标略宽，和旧版热区一致）
     fn compact_play_zone(body: Rect) -> Rect {
         Rect::new(body.x + body.w - 42.0, body.y, 40.0, body.h)
     }
@@ -2505,15 +2517,13 @@ impl Ui {
         }
         p.hit(Self::compact_play_zone(*body), Action::MediaPlayPause);
 
-        // 音频律动条（4 根）
-        let bars_w = 26.0f32;
-        let bx = pr.x - 6.0 - bars_w;
+        let bx = pr.x - 6.0 - 26.0;
+
+        // 音频律动条（4 根）：必须用 f64 计算相位，f32 的 Unix 时间戳会丢精度导致静止
+        let eq_heights = Self::music_eq_heights(now, media.playing);
         for i in 0..4 {
             let idx = i as f32;
-            let amp = if media.playing { 1.0 } else { 0.22 };
-            let ph = (now as f32) * (7.3 + idx * 2.1) + idx * 1.7;
-            let target = 0.18 + amp * (0.55 + 0.45 * ph.sin().powi(2));
-            let h = 4.0 + 14.0 * target;
+            let h = eq_heights[i];
             let br = Rect::new(bx + idx * 7.0, cy - h * 0.5, 3.6, h);
             p.rect(br, [246, 250, 255, 216], 1.8);
         }
@@ -4542,6 +4552,21 @@ mod tests {
         assert!(w >= MUSIC_MIN_W && w <= MUSIC_MAX_W);
         let tw = w - MUSIC_TEXT_CHROME;
         assert!(inflated(line, font) <= tw);
+    }
+
+    #[test]
+    fn equalizer_bars_move_even_with_unix_timestamp() {
+        let a = Ui::music_eq_heights(1_760_000_000.0, true);
+        let b = Ui::music_eq_heights(1_760_000_000.18, true);
+        assert!(
+            (0..4).any(|i| (a[i] - b[i]).abs() > 0.3),
+            "律动条应随时间明显变化"
+        );
+        assert!(a.iter().all(|h| *h >= 4.0 && *h <= 22.0));
+        let paused_a = Ui::music_eq_heights(1_760_000_000.0, false);
+        let paused_b = Ui::music_eq_heights(1_760_000_000.18, false);
+        assert!(paused_a.iter().all(|h| *h >= 4.0 && *h <= 12.0));
+        assert!((0..4).any(|i| (paused_a[i] - paused_b[i]).abs() > 0.02));
     }
 
     #[test]
