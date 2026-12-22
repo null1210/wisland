@@ -197,7 +197,6 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     // Create 主题：不透明羊皮纸大底 + 1px 深色描边 + 1px 内侧细线；无渐变/玻璃/柔光/厚投影。
     if (u.extra.y > 0.5) {
         let line_a = clamp(1.25 - abs(sd), 0.0, 1.0) * (245.0 / 255.0);
-        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
         let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0; // 奶油 / 奶茶色描边
         // 车票存根区域：与控制页亮度条填充同色（CR_COPPER_LIGHT #875a4d）
         var in_stub = false;
@@ -208,8 +207,8 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
                 in_stub = select(p.y > u.seam.y, p.y < u.seam.y, u.seam.y < 0.0);
             }
         }
-        // 存根保留深色外框 + 奶油内线；右侧主岛的外框与描边改成和存根一样的奶油色。
-        let frame = select(cream, dark, in_stub);
+        // 灵动岛与存根统一使用黑色外描边（内侧保留 1px 奶油细线），两者轮廓高度完全一致。
+        let frame = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
         if (sd >= 1.0) {
             return vec4<f32>(frame * line_a, line_a);
         }
