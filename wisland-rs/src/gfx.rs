@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use glyphon::{
-    Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
-    TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
+    Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping,
+    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1097,7 +1097,9 @@ impl Renderer {
         let swash_cache = SwashCache::new();
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
-        let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
+        // 离屏目标是 Rgba8Unorm（非 sRGB），合成时按 sRGB 直出；若用默认 Accurate 模式，
+        // glyphon 会把文字颜色再做一次 sRGB→线性压暗（黄铜 #bf9a44 会被压成暗红棕）。
+        let mut atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, ColorMode::Web);
         let text_renderer = TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
 
         Ok(Self {

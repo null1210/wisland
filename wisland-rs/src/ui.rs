@@ -3009,9 +3009,9 @@ impl Ui {
         let saved = p.alpha;
         p.alpha = alpha * smoothstep(0.30, 0.95, k);
         let time_str = format!("{:02}:{:02}", hh, mm);
-        let col = if p.theme == ThemeKind::Create { CR_BRASS } else { TEXT };
+        let col = if p.theme == ThemeKind::Create { CR_CREAM } else { TEXT };
         if p.theme == ThemeKind::Create {
-            // 黄铜字压在紫铜底上对比偏弱，垫一层极轻的深色投影保证可读
+            // 奶油字压在紫铜底上，垫一层极轻的深色投影保证可读
             p.text(
                 time_str.clone(),
                 mr.cx() + 0.8,
