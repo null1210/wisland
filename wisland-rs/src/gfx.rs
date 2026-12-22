@@ -202,7 +202,20 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             return vec4<f32>(dark * line_a, line_a);
         }
         let d = max(-sd, 0.0);
-        var col = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // 羊皮纸 #e4cca9
+        // 车票存根区域：与控制页亮度条填充同色（CR_COPPER_LIGHT #875a4d）
+        var in_stub = false;
+        if (u.seam.z > 0.3) {
+            if (u.seam.w < 0.5) {
+                in_stub = select(p.x > u.seam.x, p.x < u.seam.x, u.seam.x < 0.0);
+            } else {
+                in_stub = select(p.y > u.seam.y, p.y < u.seam.y, u.seam.y < 0.0);
+            }
+        }
+        var col = select(
+            vec3<f32>(228.0, 204.0, 169.0) / 255.0, // 羊皮纸 #e4cca9
+            vec3<f32>(135.0, 90.0, 77.0) / 255.0,   // 紫铜红 #875a4d
+            in_stub,
+        );
         // 内侧 1px 奶油细线（距边 3.5px），构成极细双线框
         let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
         col = mix(col, vec3<f32>(251.0, 243.0, 223.0) / 255.0, inner_line);

@@ -2997,6 +2997,7 @@ impl Ui {
         let (hh, mm, _, _, _) = local_time_parts();
         let saved = p.alpha;
         p.alpha = alpha * smoothstep(0.30, 0.95, k);
+        let col = if p.theme == ThemeKind::Create { CR_CREAM } else { TEXT };
         p.text(
             format!("{:02}:{:02}", hh, mm),
             mr.cx(),
@@ -3004,7 +3005,7 @@ impl Ui {
             14.5,
             19.0,
             true,
-            TEXT,
+            col,
             mr.w - 4.0,
             1,
         );
