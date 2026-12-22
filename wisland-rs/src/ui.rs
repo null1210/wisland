@@ -838,13 +838,16 @@ fn home_lyric_scroll_target(rows: &[HomeLyricRow], idx: i32) -> f32 {
 
 /// 给定歌词文本，返回 (胶囊目标宽度, 字号)。
 /// 常见句保持 13px 并让胶囊随句子长度伸缩；超过胶囊上限的长句整体缩小字号，保证整句完整显示不省略。
-fn music_lyric_layout(text: &str) -> (f32, f32) {
+/// extra_chrome 为右侧追加内容（Create 收起态天气图标栏）预留的宽度，总宽仍不超过 MUSIC_MAX_W。
+fn music_lyric_layout_with_extra(text: &str, extra_chrome: f32) -> (f32, f32) {
     let est = estimate_text_width(text, MUSIC_FONT);
     // estimate 是近似字宽，留 8% + 12px 余量，避免真实字形略宽时被省略号截断
     let est_safe = est * 1.08;
     let want_text = est_safe + 12.0;
-    let want_w = (want_text + MUSIC_TEXT_CHROME + MUSIC_TEXT_PAD).clamp(MUSIC_MIN_W, MUSIC_MAX_W);
-    let tw = (want_w - MUSIC_TEXT_CHROME).max(20.0);
+    let extra = extra_chrome.max(0.0);
+    let chrome = MUSIC_TEXT_CHROME + extra;
+    let want_w = (want_text + chrome + MUSIC_TEXT_PAD).clamp(MUSIC_MIN_W + extra, MUSIC_MAX_W);
+    let tw = (want_w - chrome).max(20.0);
     let usable = (tw - MUSIC_TEXT_PAD).max(10.0);
     let font = if want_text > usable {
         // 固定 12px 余量后按比例缩小字形，使 est*1.08*scale + 12 恰好落进可用宽度
@@ -854,6 +857,11 @@ fn music_lyric_layout(text: &str) -> (f32, f32) {
         MUSIC_FONT
     };
     (want_w, font)
+}
+
+#[cfg(test)]
+fn music_lyric_layout(text: &str) -> (f32, f32) {
+    music_lyric_layout_with_extra(text, 0.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2184,32 +2192,38 @@ impl Ui {
         if self.compact_view != CompactView::Music {
             return COMPACT_W;
         }
+        let slot = self.compact_weather_slot();
         let has_media = media.has_session && !media.title.is_empty();
         if !has_media {
-            return COMPACT_W;
+            return COMPACT_W + slot;
         }
         let text = if self.lyr_cur.is_empty() {
             "未在播放"
         } else {
             self.lyr_cur.as_str()
         };
-        music_lyric_layout(text).0
+        music_lyric_layout_with_extra(text, slot).0
     }
 
     fn compact_music_width(&self, media: &MediaSnapshot, downloads: &[DownloadItem]) -> f32 {
         let base = self.base_compact_mode(downloads);
+        let slot = self.compact_weather_slot();
         let base_w = if base == CompactMode::Music {
             self.music_base_width(media)
+        } else if base == CompactMode::Download && slot > 0.0 {
+            // 下载胶囊右侧同样追加一个天气图标栏位
+            COMPACT_W + slot
         } else {
             COMPACT_W
         };
         if self.msg.is_some() {
+            let msg_w = MSG_COMPACT_W + slot;
             if base == CompactMode::Clock {
-                // 只有时钟时空闲：消息作为单行卡片直接替换显示
-                MSG_COMPACT_W
+                // 只有时钟时空闲：消息作为单行卡片直接替换显示，右侧保留天气图标栏
+                msg_w
             } else {
                 // 底部已有音乐/视频胶囊或下载进度：宽度同时容纳底部内容与上方消息预览
-                base_w.max(MSG_COMPACT_W)
+                base_w.max(msg_w)
             }
         } else {
             base_w
@@ -2317,7 +2331,7 @@ impl Ui {
         (width, height)
     }
 
-    /// 收起态播放 / 暂停键的可点按区：横向在右侧，侧边纵向在封面下方居中。
+    /// 收起态播放 / 暂停键的可点按区：横向在右侧（天气图标栏左侧），侧边纵向在封面下方居中。
     fn compact_play_zone_for(&self, base_row: Rect) -> Rect {
         if self.is_side_edge() {
             Rect::new(
@@ -2327,7 +2341,8 @@ impl Ui {
                 44.0,
             )
         } else {
-            Self::compact_play_zone(base_row)
+            let content_w = (base_row.w - self.compact_weather_slot()).max(1.0);
+            Rect::new(base_row.x + content_w - 42.0, base_row.y, 40.0, base_row.h)
         }
     }
 
@@ -2421,7 +2436,7 @@ impl Ui {
             self.lyr_t = now;
         }
         self.lyr_is_lyric = is_lyric;
-        let (_, font) = music_lyric_layout(&text);
+        let (_, font) = music_lyric_layout_with_extra(&text, self.compact_weather_slot());
         self.lyr_font = font;
         self.lyr_cur = text;
     }
@@ -2601,9 +2616,15 @@ impl Ui {
             }
         }
         let weather_fx = if solid
-            && mode == CompactMode::Clock
             && compact_visible
             && !self.expanded_target
+            && matches!(
+                mode,
+                CompactMode::Clock
+                    | CompactMode::Music
+                    | CompactMode::Download
+                    | CompactMode::Message
+            )
         {
             self.weather_fx_kind()
         } else {
@@ -2783,9 +2804,9 @@ impl Ui {
         let stacked_msg =
             self.msg.is_some() && matches!(mode, CompactMode::Music | CompactMode::Download);
         let base_row = self.compact_base_row(body, stacked_msg);
-        let base_cx = base_row.cx();
         let base_cy = base_row.cy();
-        let base_right = base_cx + 78.0;
+        let base_content_w = (base_row.w - self.compact_weather_slot()).max(1.0);
+        let base_right = base_row.x + base_content_w - 17.0;
 
         // 侧边吸附：收起态改为纵向排版（时钟 / 音乐 / 下载 / 微信消息各自按窄高卡片绘制）
         if self.is_side_edge() {
@@ -2835,20 +2856,8 @@ impl Ui {
                 let (_, _, mo, day, wd) = local_time_parts();
                 let yy = local_year_short();
                 let date = compact_date_label(yy, mo, day, wd);
-                let wx_fx = self.weather_fx_kind();
-                let icon_shift = if self.theme == ThemeKind::Create {
-                    match wx_fx {
-                        // 右上角烧缺：图标左移避开缺口与焦边
-                        WeatherFxKind::Heat => 43.0,
-                        // 右上角吊灯笼：图标左移给灯笼让位
-                        WeatherFxKind::Fog => 21.0,
-                        _ => 0.0,
-                    }
-                } else {
-                    0.0
-                };
                 let icon_size = 24.0;
-                let icon_x = base_row.x + base_row.w - icon_size - 7.0 - icon_shift;
+                let icon_x = base_row.x + base_row.w - icon_size - 7.0 - self.weather_icon_shift();
                 let icon_y = base_row.y + (base_row.h - icon_size) * 0.5;
                 paint_weather_icon(
                     &mut p,
@@ -2925,7 +2934,7 @@ impl Ui {
                     p.text(pct, base_right, base_row.y + 9.0, 11.5, 16.0, true, TEXT, 48.0, 2);
                     // 底部进度条
                     let track_x = base_row.x + 14.0;
-                    let track_w = base_row.w - 28.0;
+                    let track_w = (base_content_w - 28.0).max(8.0);
                     let track_y = base_row.y + base_row.h - 8.0;
                     p.rect(Rect::new(track_x, track_y, track_w, 3.0), [255, 255, 255, 46], 1.5);
                     if d.total > 0 {
@@ -2946,6 +2955,7 @@ impl Ui {
                         );
                     }
                 }
+                self.paint_compact_weather_icon(&mut p, base_row);
             }
             CompactMode::Music => {
                 self.paint_compact_music(&mut p, &base_row, now, media, lyrics, cover);
@@ -3271,6 +3281,38 @@ impl Ui {
             WeatherIconKind::Cloudy => WeatherFxKind::Cloudy,
             _ => WeatherFxKind::None,
         }
+    }
+
+    /// 天气特效需要给右上角烧缺 / 灯笼让位时，天气图标额外左移的距离。
+    fn weather_icon_shift(&self) -> f32 {
+        if self.theme != ThemeKind::Create {
+            return 0.0;
+        }
+        match self.weather_fx_kind() {
+            WeatherFxKind::Heat => 43.0,
+            WeatherFxKind::Fog => 21.0,
+            _ => 0.0,
+        }
+    }
+
+    /// 收起态横向主岛右侧天气区域的宽度：右侧留白 + 24px 像素图标 + 左侧间距，
+    /// 遇到炎热/大雾时再加上图标左移的避让距离。消息/音乐/下载态都靠它把天气图标接在右侧。
+    fn compact_weather_slot(&self) -> f32 {
+        if self.theme != ThemeKind::Create || self.is_side_edge() {
+            return 0.0;
+        }
+        37.0 + self.weather_icon_shift()
+    }
+
+    /// 横向收起态右侧的天气图标：始终贴在所属行最右侧，炎热/大雾时自动给特效让位。
+    fn paint_compact_weather_icon(&self, p: &mut Painter, row: Rect) {
+        if self.is_side_edge() || self.theme != ThemeKind::Create {
+            return;
+        }
+        let size = 24.0;
+        let x = row.x + row.w - size - 7.0 - self.weather_icon_shift();
+        let y = row.y + (row.h - size) * 0.5;
+        paint_weather_icon(p, x, y, size, self.weather_icon_kind());
     }
 
     fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
@@ -3609,7 +3651,7 @@ impl Ui {
         let saved_alpha = p.alpha;
         p.alpha = saved_alpha * reveal;
 
-        let head_right = body.x + body.w - 12.0;
+        let head_right = body.x + body.w - 12.0 - self.compact_weather_slot();
         let title_x = body.x + 42.0;
 
         // 左侧微信绿色圆形图标
@@ -3680,6 +3722,13 @@ impl Ui {
                 TEXT2,
                 app_w + 2.0,
                 0,
+            );
+        }
+        if !stacked {
+            // 单行消息：右侧同样接出天气图标（与空闲车票右侧一致）
+            self.paint_compact_weather_icon(
+                p,
+                Rect::new(body.x, header_y, body.w, COMPACT_H.min(body.h).max(1.0)),
             );
         }
         p.alpha = saved_alpha;
@@ -4085,12 +4134,7 @@ fn music_eq_heights(now: f64, playing: bool) -> [f32; 4] {
     })
 }
 
-/// 收起态音乐胶囊右侧播放/暂停键的可点按区（比图标略宽，和旧版热区一致）
-    fn compact_play_zone(body: Rect) -> Rect {
-        Rect::new(body.x + body.w - 42.0, body.y, 40.0, body.h)
-    }
-
-    fn paint_compact_music(
+fn paint_compact_music(
         &self,
         p: &mut Painter,
         body: &Rect,
@@ -4113,8 +4157,13 @@ fn music_eq_heights(now: f64, playing: bool) -> [f32; 4] {
             draw_note(p, cr.cx(), cr.cy(), 14.0, [246, 250, 255, 205]);
         }
 
-        // 右侧播放 / 暂停键
-        let pr = Rect::new(body.x + body.w - 36.0, cy - 14.0, 28.0, 28.0);
+        // 右侧追加天气图标栏：原有封面/歌词/律动条/播放键整体保持原布局，天气图标接在最右侧
+        let content_w = (body.w - self.compact_weather_slot()).max(1.0);
+        let content_right = body.x + content_w;
+        self.paint_compact_weather_icon(p, *body);
+
+        // 右侧播放 / 暂停键（位于天气图标栏左侧）
+        let pr = Rect::new(content_right - 36.0, cy - 14.0, 28.0, 28.0);
         if p.hover == Some(Action::MediaPlayPause) {
             p.rect(Rect::new(pr.x, pr.y, pr.w, pr.h), [255, 255, 255, 56], 14.0);
         }
@@ -4123,7 +4172,7 @@ fn music_eq_heights(now: f64, playing: bool) -> [f32; 4] {
         } else {
             draw_triangle(p, pr.cx() - 4.5, cy, 10.0, 13.0, 1, [246, 250, 255, 245]);
         }
-        p.hit(Self::compact_play_zone(*body), Action::MediaPlayPause);
+        p.hit(self.compact_play_zone_for(*body), Action::MediaPlayPause);
 
         let bx = pr.x - 6.0 - 26.0;
 
@@ -6730,6 +6779,114 @@ mod tests {
     }
 
     #[test]
+    fn weather_fx_and_right_icon_stay_in_music_and_message_states() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "测试区".into();
+        ui.weather_desc = "小雨".into();
+        ui.weather_code = Some(61);
+        ui.weather_temp = Some(12.0);
+        let media = MediaSnapshot {
+            has_session: true,
+            title: "测试歌曲".into(),
+            artist: "测试歌手".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+
+        // 放歌状态：天气特效保留，右侧追加天气图标栏
+        ui.set_compact_view(CompactView::Music);
+        for i in 0..30 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        let body = ui.body_rect();
+        assert_eq!(scene.glass.fx, 1.0, "放歌时天气特效应保持");
+        assert!(ui.weather_fx_animating());
+        assert!(body.w > COMPACT_W + 20.0, "音乐胶囊应加宽出右侧天气栏");
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|s| s.rect[0] >= body.x + body.w - 34.0),
+            "音乐态右侧应有天气图标色块"
+        );
+
+        // 新消息状态（无媒体）：天气特效保留，右侧仍接天气图标，消息正文留在图标左侧
+        ui.set_compact_view(CompactView::Clock);
+        let plain_media = MediaSnapshot::default();
+        ui.on_wechat_message(
+            WeChatMessage {
+                chat: "测试群".into(),
+                text: "新消息".into(),
+                unread: 1,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(600),
+        );
+        for i in 0..30 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(600 + i * 16),
+                None,
+                &[],
+                0,
+                &plain_media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &plain_media,
+            None,
+            None,
+            &controls,
+        );
+        let body = ui.body_rect();
+        assert_eq!(scene.glass.fx, 1.0, "新消息预览时天气特效应保持");
+        assert!(ui.weather_fx_animating());
+        assert!(body.w > MSG_COMPACT_W + 20.0, "消息态应加宽出右侧天气栏");
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|s| s.rect[0] >= body.x + body.w - 34.0),
+            "消息态右侧应有天气图标色块"
+        );
+    }
+
+#[test]
     fn home_weather_fx_tile_replaces_quit_and_is_clickable() {
         let mut ui = Ui::new(true, true, ThemeKind::Create);
         ui.edge = Edge::Bottom;
@@ -6789,7 +6946,7 @@ mod tests {
         let controls = ControlsState::default();
         let t0 = Instant::now();
         ui.tick(0.016, t0, None, &[], 0, &media, None, 0.0, &controls);
-        let zone = Ui::compact_play_zone(ui.body_rect());
+        let zone = ui.compact_play_zone_for(ui.body_rect());
         let on_btn = (zone.x + zone.w * 0.5, zone.y + zone.h * 0.5);
         ui.tick(
             0.016,
