@@ -811,7 +811,8 @@ pub struct WeChatStore {
     initialized: HashSet<String>,
     scan_block: HashMap<(String, Vec<u32>), (f64, f64)>,
     salt_keys: HashMap<String, String>,
-    muted_activity_at: f64,
+    /// 最近一次仅来自免打扰或微信公众号会话的活动时间（用于抑制通用兜底提示）
+    ignored_activity_at: f64,
     pub last_error: String,
 }
 
@@ -836,7 +837,7 @@ impl WeChatStore {
             initialized: HashSet::new(),
             scan_block: HashMap::new(),
             salt_keys: HashMap::new(),
-            muted_activity_at: 0.0,
+            ignored_activity_at: 0.0,
             last_error: String::new(),
         }
     }
@@ -1122,8 +1123,9 @@ impl WeChatStore {
         Some(out)
     }
 
-    pub fn muted_activity_recent(&self, window_secs: f64) -> bool {
-        self.muted_activity_at > 0.0 && now_secs() - self.muted_activity_at <= window_secs
+    /// 最近是否有免打扰或微信公众号活动（任务栏闪烁兜底提示时用于跳过）
+    pub fn ignored_activity_recent(&self, window_secs: f64) -> bool {
+        self.ignored_activity_at > 0.0 && now_secs() - self.ignored_activity_at <= window_secs
     }
 
     pub fn poll(&mut self, force: bool) -> Vec<WeChatMessage> {
@@ -1159,10 +1161,10 @@ impl WeChatStore {
         let now = now_secs();
         let first = !self.initialized.contains(&sdir);
         let base = self.baselines.get(&sdir).cloned().unwrap_or_default();
-        // 免打扰会话出现新变化时记下时间：任务栏闪烁若来自免打扰会话，
-        // 即使在库里拿不到可提示详情，也不走通用兜底（避免破坏免打扰过滤）。
-        let muted_hit = rows.iter().any(|r| {
-            if !muted.contains(&r.username) {
+        // 免打扰 / 微信公众号会话出现新变化时记下时间：任务栏闪烁若来自它们，
+        // 即使在库里拿不到可提示详情，也不走通用兜底（避免破坏过滤）。
+        let ignored_hit = rows.iter().any(|r| {
+            if !muted.contains(&r.username) && !is_official_account(&r.username) {
                 return false;
             }
             let body = clean_summary(&decode_summary_value(&r.summary));
@@ -1175,8 +1177,8 @@ impl WeChatStore {
                 }
             }
         });
-        if muted_hit && !first {
-            self.muted_activity_at = now;
+        if ignored_hit && !first {
+            self.ignored_activity_at = now;
         }
         let mut recent = self.recent_changes.get(&sdir).cloned().unwrap_or_default();
         let (new_base, mut events) =
@@ -1591,6 +1593,18 @@ pub fn open_wechat() {
     }
 }
 
+/// 是否为微信公众号 / 订阅号折叠会话：不读取、不提示（但同步基线）。
+/// - `gh_*`：单个公众号 / 服务号的原始 ID
+/// - `brandsessionholder` / `brandservicesessionholder`：新版微信的订阅号、服务号折叠消息
+fn is_official_account(username: &str) -> bool {
+    let u = username.trim().to_ascii_lowercase();
+    u.starts_with("gh_")
+        || u.contains("brandsessionholder")
+        || u.contains("brandservicesessionholder")
+        || u == "mphelper"
+        || u.contains("officialaccount")
+}
+
 /// 对比上一轮基线与本轮会话行，挑出需要提示的新消息（纯逻辑，便于测试）。
 fn evaluate_sessions(
     rows: &[SessionRow],
@@ -1621,8 +1635,8 @@ fn evaluate_sessions(
         if first {
             continue;
         }
-        if muted.contains(&username) {
-            // 免打扰会话：不提醒，但同步基线，取消免打扰后不会补提醒积压消息
+        if muted.contains(&username) || is_official_account(&username) {
+            // 免打扰 / 微信公众号会话：不提醒，但同步基线，之后取消免打扰或打开公众号时不会补提醒积压消息
             recent.remove(&username);
             continue;
         }
@@ -1906,8 +1920,8 @@ impl WeChatHandle {
                                     let stale = last_emit
                                         .map(|t| t.elapsed() < Duration::from_secs(3))
                                         .unwrap_or(false);
-                                    let muted_only = store.muted_activity_recent(8.0);
-                                    if !stale && !muted_only {
+                                    let ignored_only = store.ignored_activity_recent(8.0);
+                                    if !stale && !ignored_only {
                                         last_emit = Some(Instant::now());
                                         push_events(vec![generic_wechat_event()]);
                                     }
@@ -2094,6 +2108,91 @@ mod tests {
         );
         assert_eq!(evs2.len(), 1);
         assert_eq!(evs2[0].delta, 2);
+    }
+
+    #[test]
+    fn official_accounts_are_ignored_but_baseline_updates() {
+        assert!(is_official_account("gh_5f3a1b2c9d8e"));
+        assert!(is_official_account("brandsessionholder"));
+        assert!(is_official_account("brandservicesessionholder"));
+        assert!(!is_official_account("wxid_friend"));
+        assert!(!is_official_account("123@chatroom"));
+
+        let mut contacts = HashMap::new();
+        contacts.insert("wxid_friend".into(), "朋友".into());
+        let muted = HashSet::new();
+        let mut base: HashMap<String, BaseRow> = HashMap::new();
+        base.insert(
+            "gh_5f3a1b2c9d8e".into(),
+            (1_700_000_000, 1, short_hash("旧文章")),
+        );
+        base.insert(
+            "brandsessionholder".into(),
+            (1_700_000_000, 0, short_hash("旧订阅号")),
+        );
+        base.insert(
+            "wxid_friend".into(),
+            (1_700_000_000, 1, short_hash("旧消息")),
+        );
+        let rows = vec![
+            SessionRow {
+                username: "gh_5f3a1b2c9d8e".into(),
+                unread_count: 3,
+                summary: Value::Text("公众号新文章".into()),
+                last_timestamp: 1_700_000_010,
+                last_msg_type: 1,
+                ..Default::default()
+            },
+            SessionRow {
+                username: "brandsessionholder".into(),
+                unread_count: 2,
+                summary: Value::Text("订阅号消息".into()),
+                last_timestamp: 1_700_000_011,
+                last_msg_type: 1,
+                ..Default::default()
+            },
+            SessionRow {
+                username: "wxid_friend".into(),
+                unread_count: 2,
+                summary: Value::Text("在吗".into()),
+                last_timestamp: 1_700_000_012,
+                last_msg_type: 1,
+                ..Default::default()
+            },
+        ];
+        let now = 1_700_000_015.0;
+        let mut recent = HashMap::new();
+        let (new_base, events) = evaluate_sessions(
+            &rows, &base, &contacts, &muted, &mut recent, false, true, now,
+        );
+        assert_eq!(events.len(), 1, "只应提示普通好友消息");
+        assert_eq!(events[0].chat, "朋友");
+        assert_eq!(new_base["gh_5f3a1b2c9d8e"].1, 3, "公众号仍应更新基线");
+        assert_eq!(new_base["brandsessionholder"].1, 2, "订阅号折叠会话仍应更新基线");
+        assert!(!recent.contains_key("gh_5f3a1b2c9d8e"));
+        assert!(!recent.contains_key("brandsessionholder"));
+
+        // 只有公众号变化（即使 force 轮询、未读为 0）也绝不提示，也不进入最近变化缓存
+        let official_only = vec![SessionRow {
+            username: "gh_5f3a1b2c9d8e".into(),
+            unread_count: 0,
+            summary: Value::Text("刚推送的文章".into()),
+            last_timestamp: 1_700_000_020,
+            last_msg_type: 1,
+            ..Default::default()
+        }];
+        let (_, evs2) = evaluate_sessions(
+            &official_only,
+            &new_base,
+            &contacts,
+            &muted,
+            &mut recent,
+            false,
+            true,
+            now + 5.0,
+        );
+        assert!(evs2.is_empty());
+        assert!(recent.is_empty());
     }
 
     #[test]
