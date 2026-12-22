@@ -1685,9 +1685,49 @@ fn wechat_process_running() -> bool {
     !weixin_process_ids().is_empty()
 }
 
+fn is_window_shown(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    unsafe { IsWindowVisible(hwnd).as_bool() && !is_window_cloaked(hwnd) }
+}
+
+/// 恢复被收进托盘的微信主窗口：必须先让微信自己通过全局快捷键 Ctrl+Alt+W 恢复。
+/// 直接对微信 4.x 的 Qt 主窗口调用 ShowWindow 会绕过它自己的托盘恢复逻辑，概率把主界面卡死；
+/// 所以这里改为发送快捷键后轮询目标窗口是否真正显示，超时才走旧的 Win32 兜底。
+fn restore_hidden_wechat(hwnd: windows::Win32::Foundation::HWND) {
+    if !send_wechat_restore_hotkey() {
+        let _ = show_hidden_window(hwnd);
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let h = windows::Win32::Foundation::HWND(raw as *mut c_void);
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        loop {
+            if !is_window(h) {
+                return;
+            }
+            if is_window_shown(h) {
+                // 微信自己恢复后通常已经置前；只有没拿到前台时才补充激活。
+                if unsafe { GetForegroundWindow() } != h {
+                    let _ = activate_window(h);
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        if is_window(h) && !is_window_shown(h) {
+            let _ = show_hidden_window(h);
+        }
+    });
+}
+
 /// 打开 / 唤起已运行的微信主面板（对齐旧版 `WindowService.open_or_focus`）：
 /// 1. 已有可见窗口 → 激活；
-/// 2. 主窗口收在托盘里 → 先发微信自带全局快捷键 Ctrl+Alt+W，500ms 后仍未出现再 ShowWindow 兜底；
+/// 2. 主窗口收在托盘里 → 走微信自带全局快捷键 Ctrl+Alt+W 自己恢复，轮询到真正显示后再置前；
 /// 3. 进程在但窗口没找到 → 仍只发快捷键，不重复启动新微信；
 /// 4. 完全没运行 → 才启动 Weixin.exe。
 pub fn open_wechat() {
@@ -1696,27 +1736,22 @@ pub fn open_wechat() {
         return;
     }
     if let Some(hidden) = find_hidden_wechat_window() {
-        if send_wechat_restore_hotkey() {
-            let raw = hidden.0 as isize;
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(500));
-                let h = windows::Win32::Foundation::HWND(raw as *mut c_void);
-                if is_window(h) && find_visible_wechat_window().is_none() {
-                    let _ = show_hidden_window(h);
-                }
-            });
-            return;
-        }
-        if show_hidden_window(hidden) {
-            return;
-        }
+        restore_hidden_wechat(hidden);
+        return;
     }
     if wechat_process_running() {
         if send_wechat_restore_hotkey() {
             thread::spawn(|| {
-                thread::sleep(Duration::from_millis(600));
-                if let Some(hwnd) = find_visible_wechat_window() {
-                    let _ = activate_window(hwnd);
+                let deadline = Instant::now() + Duration::from_millis(1800);
+                loop {
+                    if let Some(hwnd) = find_visible_wechat_window() {
+                        let _ = activate_window(hwnd);
+                        return;
+                    }
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
                 }
             });
         }
@@ -1814,7 +1849,7 @@ pub fn open_wechat_account(account_id: &str, account_name: &str) {
             if *visible {
                 let _ = activate_window(*h);
             } else {
-                let _ = show_hidden_window(*h);
+                restore_hidden_wechat(*h);
             }
             return;
         }
@@ -1825,7 +1860,7 @@ pub fn open_wechat_account(account_id: &str, account_name: &str) {
         if visible {
             let _ = activate_window(h);
         } else {
-            let _ = show_hidden_window(h);
+            restore_hidden_wechat(h);
         }
         return;
     }
@@ -2576,6 +2611,34 @@ mod tests {
         assert!(is_wechat_exe_name("wechat.exe"));
         assert!(!is_wechat_exe_name("WeChatAppEx.exe"));
         assert!(!is_wechat_exe_name("QQ.exe"));
+    }
+
+    /// 真实桌面验证：微信主窗口收进托盘时，走「新消息点击 → open_wechat_account」链路
+    /// 应通过微信自身快捷键恢复，且恢复后窗口不处于卡死状态。
+    #[test]
+    #[ignore]
+    fn real_open_wechat_account_restores_hidden_without_hang() {
+        use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+        if find_visible_wechat_window().is_some() || wechat_main_windows().is_empty() {
+            println!("skip: 微信已可见或未运行");
+            return;
+        }
+        open_wechat_account("", "微信");
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        let mut found = None;
+        while Instant::now() < deadline {
+            if let Some(h) = find_visible_wechat_window() {
+                found = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let hwnd = found.expect("微信主窗口应在快捷键恢复后显示");
+        thread::sleep(Duration::from_millis(400));
+        assert!(
+            !unsafe { IsHungAppWindow(hwnd).as_bool() },
+            "微信主窗口恢复后不应卡死"
+        );
     }
 
     #[test]
