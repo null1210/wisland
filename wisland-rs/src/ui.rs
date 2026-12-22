@@ -5961,19 +5961,20 @@ pub struct Painter<'a> {
     pub theme: ThemeKind,
 }
 
+// 太阳：圆润的 6×6 金盘 + 居中的奶油亮芯，八向短光芒（四向细条 + 四角斜线）与盘体分离，不再像齿轮
 const ICON_SUN: [&str; 12] = [
+    "..Y......Y..",
+    ".Y...YY...Y.",
     "............",
-    ".....KK.....",
-    ".....YY.....",
-    ".K...YY...K.",
-    "..K.KYYK.K..",
+    "....KYYK....",
     "...KYYYYK...",
-    "..KYLLYYYK..",
+    "Y..KYLLYK..Y",
+    "Y..KYLLYK..Y",
     "...KYYYYK...",
-    "..K.KYYK.K..",
-    ".K...YY...K.",
-    ".....YY.....",
-    ".....KK.....",
+    "....KYYK....",
+    "............",
+    ".Y...YY...Y.",
+    "..Y......Y..",
 ];
 
 const ICON_PARTLY: [&str; 12] = [
