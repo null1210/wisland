@@ -706,7 +706,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, dark, hair);
 
         // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
-        // 1) 雨天：20 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
+        // 1) 雨天：12 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
         if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
             let px = p.x + u.half.x;
             let py = p.y + u.half.y;
@@ -714,26 +714,18 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             let h = 2.0 * u.half.y;
             let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
             let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
-            col = rain_strip(col, px, py, w, h, 0.040, 1.6, 0.03, 0.52, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.080, 1.2, 0.58, 0.40, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.120, 1.8, 0.27, 0.60, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.165, 1.4, 0.81, 0.46, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.205, 1.9, 0.12, 0.55, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.245, 1.2, 0.66, 0.42, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.290, 1.6, 0.38, 0.58, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.330, 1.5, 0.92, 0.48, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.370, 1.2, 0.21, 0.61, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.410, 1.8, 0.73, 0.44, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.455, 1.6, 0.47, 0.54, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.495, 1.3, 0.09, 0.39, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.535, 1.9, 0.62, 0.57, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.575, 1.5, 0.30, 0.50, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.620, 1.2, 0.85, 0.45, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.660, 1.8, 0.17, 0.62, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.700, 1.4, 0.54, 0.47, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.745, 1.6, 0.91, 0.56, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.785, 1.2, 0.36, 0.41, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.815, 1.5, 0.70, 0.53, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.045, 1.6, 0.03, 0.52, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.118, 1.2, 0.58, 0.40, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.176, 1.8, 0.27, 0.60, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.255, 1.4, 0.81, 0.46, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.315, 1.9, 0.12, 0.55, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.395, 1.6, 0.38, 0.58, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.450, 1.2, 0.92, 0.48, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.530, 1.8, 0.47, 0.54, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.590, 1.4, 0.85, 0.45, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.670, 1.6, 0.17, 0.62, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.725, 1.2, 0.54, 0.47, wt, sc, fxk, strip_cream, strip_red);
+            col = rain_strip(col, px, py, w, h, 0.800, 1.9, 0.36, 0.41, wt, sc, fxk, strip_cream, strip_red);
         }
         // 2) 雪天：像素积雪带 + 阶梯像素冰挂 + 像素雪花结霜
         if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
