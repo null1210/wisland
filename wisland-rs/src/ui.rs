@@ -15,11 +15,12 @@ const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
 /// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
 const ACCOUNT_ROW_H: f32 = 36.0;
-/// 收起态车票存根式时间块：与灵动岛同厚，左侧用两个内凹圆角缺口连成一体
+/// 收起态车票存根式时间块：与灵动岛同厚，左侧用一排撕票小圆孔连成一体
 const STUB_W: f32 = 72.0;
 const STUB_H_SIDE: f32 = 46.0;
-const STUB_NOTCH: f32 = 7.0;
-const STUB_NOTCH_SIDE: f32 = 6.0;
+const STUB_HOLE_R: f32 = 1.9;
+const STUB_HOLE_R_SIDE: f32 = 1.7;
+const STUB_PITCH: f32 = 6.0;
 /// 左右侧边吸附时的纵向排版尺寸（参考旧版 Python compact.py 的 W_SIDE_*/H_SIDE_*）
 const SIDE_W_CLOCK: f32 = 64.0;
 const SIDE_H_CLOCK: f32 = 112.0;
@@ -2243,7 +2244,7 @@ impl Ui {
     }
 
     /// 车票存根式时间块：像存根一样直接连在收起态灵动岛左侧（侧边吸附时连在上方），
-    /// 共用同一条外轮廓，只在拼接线上下（或左右）切出内凹圆角缺口表示是两块。
+    /// 共用同一条外轮廓，拼接线沿撕票虚线切出一排小圆孔表示是两块。
     pub fn split_clock_rect(&self, body: Rect) -> Option<Rect> {
         if self.expanded_target || !self.show_split_clock {
             return None;
@@ -2493,7 +2494,7 @@ impl Ui {
                 ghh = total_h * 0.5;
                 let seam_global_y = if sr.y < body.y { body.y } else { body.y + body.h };
                 seam_y = seam_global_y - gcy;
-                notch_r = STUB_NOTCH_SIDE * smoothstep(0.12, 0.75, kk);
+                notch_r = STUB_HOLE_R_SIDE * smoothstep(0.12, 0.75, kk);
                 seam_axis = 1.0;
             } else {
                 let left = sr.x.min(body.x);
@@ -2504,7 +2505,7 @@ impl Ui {
                 ghw = total_w * 0.5;
                 ghh = eh * 0.5;
                 seam_x = body.x - gcx;
-                notch_r = STUB_NOTCH * smoothstep(0.12, 0.75, kk);
+                notch_r = STUB_HOLE_R * smoothstep(0.12, 0.75, kk);
                 seam_axis = 0.0;
             }
         }
@@ -2522,6 +2523,7 @@ impl Ui {
             seam_x,
             seam_y,
             notch_r,
+            seam_pitch: STUB_PITCH,
             seam_axis,
         };
         let aux_glass = None;
