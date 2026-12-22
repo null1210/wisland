@@ -234,7 +234,7 @@ pub enum Action {
     GoHome,
     SnapEdgeCenter,
     CheckUpdate,
-    Quit,
+    ToggleWeatherFx,
     OpenDataDir,
     RemoveStash(u64),
     ActivateStash(u64),
@@ -986,6 +986,8 @@ pub struct Ui {
     pub weather_desc: String,
     pub weather_code: Option<i64>,
     pub weather_temp: Option<f32>,
+    /// 主页“天气动效”开关：关闭后不显示车票天气特效（图标与天气文案保留），默认开启
+    pub weather_fx_enabled: bool,
     /// 上一帧是否启用了需要持续重绘的天气特效动画（由 build_scene 写入）
     weather_fx_anim: bool,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
@@ -1105,6 +1107,7 @@ impl Ui {
             weather_desc: String::new(),
             weather_code: None,
             weather_temp: None,
+            weather_fx_enabled: true,
             weather_fx_anim: false,
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
@@ -3248,6 +3251,9 @@ impl Ui {
     }
 
     fn weather_fx_kind(&self) -> WeatherFxKind {
+        if !self.weather_fx_enabled {
+            return WeatherFxKind::None;
+        }
         if self.weather_desc.trim().is_empty() && self.weather_code.is_none() {
             return WeatherFxKind::None;
         }
@@ -4629,7 +4635,14 @@ fn paint_home(
             );
         }
         action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
-        action_tile(p, tile(1, 1), "\u{E7E8}", "退出", Action::Quit, false);
+        action_tile(
+            p,
+            tile(1, 1),
+            "\u{E753}",
+            "天气动效",
+            Action::ToggleWeatherFx,
+            self.weather_fx_enabled,
+        );
 
         // ── 中部：随播放进度平滑滚动的歌词（填充左右两栏之间的空区）──
         self.paint_home_lyrics(p, now, media, lyrics);
@@ -6660,6 +6673,104 @@ mod tests {
             assert_eq!(sprite.len(), 12);
             assert!(sprite.iter().all(|row| row.chars().count() == 12));
         }
+    }
+
+    #[test]
+    fn weather_fx_toggle_off_hides_ticket_effects_but_keeps_weather_info() {
+        // 旧 config.json 缺省 weather_fx 时按默认开启处理
+        let cfg: crate::model::Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.weather_fx);
+
+        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        assert!(ui.weather_fx_enabled);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "测试区".into();
+        ui.weather_desc = "小雨".into();
+        ui.weather_code = Some(61);
+        ui.weather_temp = Some(12.0);
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Rain);
+        ui.weather_fx_enabled = false;
+        assert_eq!(ui.weather_fx_kind(), WeatherFxKind::None);
+
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..90 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        assert_eq!(scene.glass.fx, 0.0);
+        assert_eq!(scene.glass.fx_k, 0.0);
+        assert!(!ui.weather_fx_animating());
+        // 关闭动效后仍保留天气文案与像素天气图标
+        assert!(scene.texts.iter().any(|t| t.text == "测试区 小雨"));
+        assert!(scene.shapes.len() >= 8, "icon shapes={}", scene.shapes.len());
+    }
+
+    #[test]
+    fn home_weather_fx_tile_replaces_quit_and_is_clickable() {
+        let mut ui = Ui::new(true, true, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..140 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        assert!(scene.texts.iter().any(|t| t.text == "天气动效"));
+        assert!(!scene.texts.iter().any(|t| t.text == "退出"));
+        let hit = ui
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::ToggleWeatherFx)
+            .map(|(r, _)| *r)
+            .expect("主页天气动效磁贴应注册点击区域");
+        assert_eq!(ui.hit_test(hit.cx(), hit.cy()), Some(Action::ToggleWeatherFx));
     }
 
     #[test]

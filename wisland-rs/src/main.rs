@@ -143,7 +143,7 @@ struct App {
 }
 
 impl App {
-    fn handle_action(&mut self, el: &ActiveEventLoop, act: Action) {
+    fn handle_action(&mut self, _el: &ActiveEventLoop, act: Action) {
         let Some(st) = &mut self.state else { return };
         match act {
             Action::Nav(page) => {
@@ -196,10 +196,11 @@ impl App {
             Action::SnapEdgeCenter => {
                 snap_to_edge_center(st);
             }
-            Action::Quit => {
+            Action::ToggleWeatherFx => {
+                st.ui.weather_fx_enabled = !st.ui.weather_fx_enabled;
+                st.config.weather_fx = st.ui.weather_fx_enabled;
                 st.config.save(&st.data_dir);
-                st.stash.flush(model::now_unix());
-                el.exit();
+                st.wants_redraw = true;
             }
             Action::OpenDataDir => {
                 let _ = std::process::Command::new("explorer")
@@ -1616,6 +1617,7 @@ impl ApplicationHandler for App {
 
         let mut ui = Ui::new(config.pinned, config.refraction, config.theme);
         ui.autostart = autostart::is_enabled();
+        ui.weather_fx_enabled = config.weather_fx;
         ui.edge = edge;
         {
             let origin_along = window_along_origin((wx, wy), edge) as f32;

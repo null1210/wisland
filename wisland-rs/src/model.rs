@@ -84,6 +84,9 @@ pub struct Config {
     pub pinned: bool, // 常驻展开
     #[serde(default = "default_true")]
     pub refraction: bool,
+    /// 收起态天气动效（雨/雪/烧角/云/灯笼）开关，默认开启
+    #[serde(default = "default_true")]
+    pub weather_fx: bool,
     #[serde(default)]
     pub theme: ThemeKind,
     /// 原点（“回原点”按钮回到的位置）；对齐旧版 config.json 的 island.home.pos
@@ -118,6 +121,7 @@ impl Default for Config {
             edge: "bottom".into(),
             pinned: false,
             refraction: true,
+            weather_fx: true,
             theme: ThemeKind::Liquid,
             home_pos: None,
             home_edge: None,
