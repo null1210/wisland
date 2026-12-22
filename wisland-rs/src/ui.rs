@@ -15,10 +15,11 @@ const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
 /// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
 const ACCOUNT_ROW_H: f32 = 36.0;
-/// 收起态左侧分裂时间小胶囊
-const SPLIT_CLOCK_W: f32 = 76.0;
-const SPLIT_CLOCK_H: f32 = 32.0;
-const SPLIT_CLOCK_GAP: f32 = 8.0;
+/// 收起态车票存根式时间块：与灵动岛同厚，左侧用两个内凹圆角缺口连成一体
+const STUB_W: f32 = 72.0;
+const STUB_H_SIDE: f32 = 46.0;
+const STUB_NOTCH: f32 = 7.0;
+const STUB_NOTCH_SIDE: f32 = 6.0;
 /// 左右侧边吸附时的纵向排版尺寸（参考旧版 Python compact.py 的 W_SIDE_*/H_SIDE_*）
 const SIDE_W_CLOCK: f32 = 64.0;
 const SIDE_H_CLOCK: f32 = 112.0;
@@ -2241,40 +2242,41 @@ impl Ui {
         }
     }
 
-    /// 左侧分裂出的时间小胶囊矩形（横向边吸附在左侧，侧边吸附在上方）。
+    /// 车票存根式时间块：像存根一样直接连在收起态灵动岛左侧（侧边吸附时连在上方），
+    /// 共用同一条外轮廓，只在拼接线上下（或左右）切出内凹圆角缺口表示是两块。
     pub fn split_clock_rect(&self, body: Rect) -> Option<Rect> {
         if self.expanded_target || !self.show_split_clock {
             return None;
         }
-        let k = self.split_clock.x.clamp(0.0, 1.0);
-        if k <= 0.02 {
+        let k_raw = self.split_clock.x;
+        if k_raw <= 0.02 {
             return None;
         }
-        let clamp_rect = |r: Rect| -> Rect {
-            let x = r.x.clamp(4.0, (WIN_W - r.w - 4.0).max(4.0));
-            let y = r.y.clamp(4.0, (WIN_H - r.h - 4.0).max(4.0));
-            Rect::new(x, y, r.w, r.h)
-        };
+        let k_size = k_raw.clamp(0.0, 1.06);
         if self.is_side_edge() {
-            let x = body.cx() - SPLIT_CLOCK_W * 0.5;
-            let y = if body.y >= SPLIT_CLOCK_H + SPLIT_CLOCK_GAP + 10.0 {
-                body.y - SPLIT_CLOCK_GAP - SPLIT_CLOCK_H
-            } else if body.y + body.h + SPLIT_CLOCK_GAP + SPLIT_CLOCK_H <= WIN_H - 4.0 {
-                body.y + body.h + SPLIT_CLOCK_GAP
+            let full_h = STUB_H_SIDE * k_size;
+            let above_room = (body.y - 3.0).max(0.0);
+            if above_room >= 6.0 {
+                let h = full_h.min(above_room);
+                if h < 3.0 {
+                    return None;
+                }
+                Some(Rect::new(body.x, body.y - h, body.w, h))
             } else {
-                body.y + body.h + SPLIT_CLOCK_GAP
-            };
-            Some(clamp_rect(Rect::new(
-                x,
-                y + (1.0 - k) * 16.0,
-                SPLIT_CLOCK_W,
-                SPLIT_CLOCK_H,
-            )))
+                let below_room = (WIN_H - 3.0 - (body.y + body.h)).max(0.0);
+                let h = full_h.min(below_room);
+                if h < 3.0 {
+                    return None;
+                }
+                Some(Rect::new(body.x, body.y + body.h, body.w, h))
+            }
         } else {
-            let base = self.compact_base_row(&body, self.msg_stacked);
-            let y = base.cy() - SPLIT_CLOCK_H * 0.5;
-            let x = body.x - SPLIT_CLOCK_GAP - SPLIT_CLOCK_W - (1.0 - k) * 22.0;
-            Some(clamp_rect(Rect::new(x, y, SPLIT_CLOCK_W, SPLIT_CLOCK_H)))
+            let avail = (body.x - 3.0).max(0.0);
+            let w = (STUB_W * k_size).min(avail);
+            if w < 3.0 {
+                return None;
+            }
+            Some(Rect::new(body.x - w, body.y, w, body.h))
         }
     }
 
@@ -2469,35 +2471,60 @@ impl Ui {
             lerp(18.0, 30.0, e)
         };
         let solid = self.theme == ThemeKind::Create;
+        // 车票存根：时间块直接与灵动岛共用同一个圆角外轮廓，中间只切两个内凹缺口。
+        let split_rect = if compact_visible { self.split_clock_rect(body) } else { None };
+        let mut gcx = cx;
+        let mut gcy = body.cy();
+        let mut ghw = ew * 0.5;
+        let mut ghh = eh * 0.5;
+        let mut seam_x = 0.0f32;
+        let mut seam_y = 0.0f32;
+        let mut notch_r = 0.0f32;
+        let mut seam_axis = 0.0f32;
+        if let Some(sr) = split_rect {
+            let kk = self.split_clock.x.clamp(0.0, 1.0);
+            if self.is_side_edge() {
+                let top = body.y.min(sr.y);
+                let bottom = (body.y + body.h).max(sr.y + sr.h);
+                let total_h = (bottom - top).max(1.0);
+                gcx = body.cx();
+                gcy = top + total_h * 0.5;
+                ghw = body.w * 0.5;
+                ghh = total_h * 0.5;
+                let seam_global_y = if sr.y < body.y { body.y } else { body.y + body.h };
+                seam_y = seam_global_y - gcy;
+                notch_r = STUB_NOTCH_SIDE * smoothstep(0.12, 0.75, kk);
+                seam_axis = 1.0;
+            } else {
+                let left = sr.x.min(body.x);
+                let right = (body.x + body.w).max(sr.x + sr.w);
+                let total_w = (right - left).max(1.0);
+                gcx = (left + right) * 0.5;
+                gcy = body.cy();
+                ghw = total_w * 0.5;
+                ghh = eh * 0.5;
+                seam_x = body.x - gcx;
+                notch_r = STUB_NOTCH * smoothstep(0.12, 0.75, kk);
+                seam_axis = 0.0;
+            }
+        }
         let glass = GlassParams {
             win_w: WIN_W,
-            cx,
-            cy: body.cy(),
-            half_w: ew * 0.5,
-            half_h: eh * 0.5,
+            cx: gcx,
+            cy: gcy,
+            half_w: ghw,
+            half_h: ghh,
             radii: [rad, rad, rad, rad],
             glass_k: if self.body_free { 0.0 } else { self.glass_k.x.clamp(0.0, 1.0) },
             lum,
             refraction: self.refraction && !solid && !self.body_free,
             solid,
+            seam_x,
+            seam_y,
+            notch_r,
+            seam_axis,
         };
-        // 收起态左侧分裂时间小胶囊：独立一块同风格玻璃
-        let split_rect = if compact_visible { self.split_clock_rect(body) } else { None };
-        let aux_glass = split_rect.map(|mr| {
-            let mrad = if solid { 8.0 } else { mr.h * 0.5 };
-            GlassParams {
-                win_w: WIN_W,
-                cx: mr.cx(),
-                cy: mr.cy(),
-                half_w: mr.w * 0.5,
-                half_h: mr.h * 0.5,
-                radii: [mrad, mrad, mrad, mrad],
-                glass_k: 0.0,
-                lum,
-                refraction: false,
-                solid,
-            }
-        });
+        let aux_glass = None;
 
         // ── 收起态内容 ──
         let mut compact_hits: Vec<(Rect, Action)> = Vec::new();
@@ -2958,27 +2985,27 @@ impl Ui {
         self.paint_split_clock(&mut p, body, alpha);
     }
 
-    /// 收起态左侧分裂时间小胶囊里的时间文字（胶囊玻璃本体在 build_scene 里作为 aux_glass 绘制）。
+    /// 收起态车票存根里的时间文字（存根与灵动岛外轮廓在 gfx 里按同一块玻璃绘制）。
     fn paint_split_clock(&self, p: &mut Painter, body: &Rect, alpha: f32) {
         let Some(mr) = self.split_clock_rect(*body) else {
             return;
         };
         let k = self.split_clock.x.clamp(0.0, 1.0);
-        if k <= 0.12 {
+        if k <= 0.12 || mr.w < 24.0 {
             return;
         }
         let (hh, mm, _, _, _) = local_time_parts();
         let saved = p.alpha;
-        p.alpha = alpha * smoothstep(0.25, 0.95, k);
+        p.alpha = alpha * smoothstep(0.30, 0.95, k);
         p.text(
             format!("{:02}:{:02}", hh, mm),
             mr.cx(),
-            mr.y + 8.5,
-            13.5,
-            18.0,
+            mr.cy() - 9.5,
+            14.5,
+            19.0,
             true,
             TEXT,
-            mr.w,
+            mr.w - 4.0,
             1,
         );
         p.alpha = saved;
