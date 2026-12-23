@@ -710,6 +710,9 @@ const MUSIC_TEXT_CHROME: f32 = 122.0;
 const MUSIC_MIN_W: f32 = 334.0;
 /// 窗口逻辑宽 900，胶囊最宽 880，左右各留 10px 安全边
 const MUSIC_MAX_W: f32 = 880.0;
+/// Create 收起态音乐胶囊更紧凑的宽度区间（不含右侧天气栏），歌词过长时缩小字号完整显示。
+const MUSIC_MIN_W_CREATE: f32 = 250.0;
+const MUSIC_MAX_W_CREATE: f32 = 340.0;
 const MUSIC_FONT: f32 = 13.0;
 const MUSIC_TEXT_PAD: f32 = 24.0;
 
@@ -884,14 +887,19 @@ fn home_lyric_scroll_target(rows: &[HomeLyricRow], idx: i32) -> f32 {
 /// 给定歌词文本，返回 (胶囊目标宽度, 字号)。
 /// 常见句保持 13px 并让胶囊随句子长度伸缩；超过胶囊上限的长句整体缩小字号，保证整句完整显示不省略。
 /// extra_chrome 为右侧追加内容（Create 收起态天气图标栏）预留的宽度，总宽仍不超过 MUSIC_MAX_W。
-fn music_lyric_layout_with_extra(text: &str, extra_chrome: f32) -> (f32, f32) {
+fn music_lyric_layout_bounds(
+    text: &str,
+    extra_chrome: f32,
+    min_total_w: f32,
+    max_total_w: f32,
+) -> (f32, f32) {
     let est = estimate_text_width(text, MUSIC_FONT);
     // estimate 是近似字宽，留 8% + 12px 余量，避免真实字形略宽时被省略号截断
     let est_safe = est * 1.08;
     let want_text = est_safe + 12.0;
     let extra = extra_chrome.max(0.0);
     let chrome = MUSIC_TEXT_CHROME + extra;
-    let want_w = (want_text + chrome + MUSIC_TEXT_PAD).clamp(MUSIC_MIN_W + extra, MUSIC_MAX_W);
+    let want_w = (want_text + chrome + MUSIC_TEXT_PAD).clamp(min_total_w, max_total_w);
     let tw = (want_w - chrome).max(20.0);
     let usable = (tw - MUSIC_TEXT_PAD).max(10.0);
     let font = if want_text > usable {
@@ -902,6 +910,11 @@ fn music_lyric_layout_with_extra(text: &str, extra_chrome: f32) -> (f32, f32) {
         MUSIC_FONT
     };
     (want_w, font)
+}
+
+fn music_lyric_layout_with_extra(text: &str, extra_chrome: f32) -> (f32, f32) {
+    let extra = extra_chrome.max(0.0);
+    music_lyric_layout_bounds(text, extra, MUSIC_MIN_W + extra, MUSIC_MAX_W)
 }
 
 #[cfg(test)]
@@ -2059,14 +2072,15 @@ impl Ui {
             }
         }
 
-        // 收起态空闲时钟也使用车票存根：左侧存根显示时间，右侧主岛显示天气与日期；
+        // 收起态仅空闲时钟使用车票存根（左侧时间，右侧天气与日期）；放歌/下载/新消息收起时不再额外加宽存根。
         // 拖拽小箱子时暂时让位。展开态沿用邮票布局，始终保留存根。
         let box_visible = self.box_open.x > 0.04
             || self.box_open.target > 0.04
             || self.drag_hover
             || self.stash_box_show
             || self.stash_box_active;
-        let want_stub = self.expanded_target || !box_visible;
+        let idle_stub = base_mode_now == CompactMode::Clock && self.msg.is_none();
+        let want_stub = self.expanded_target || (idle_stub && !box_visible);
         self.show_split_clock = want_stub;
         self.split_clock.to(if want_stub { 1.0 } else { 0.0 }, 520.0, 0.72);
 
@@ -2233,6 +2247,20 @@ impl Ui {
         }
     }
 
+    fn compact_music_layout(&self, text: &str) -> (f32, f32) {
+        let slot = self.compact_weather_slot();
+        if self.theme == ThemeKind::Create && !self.is_side_edge() {
+            music_lyric_layout_bounds(
+                text,
+                slot,
+                MUSIC_MIN_W_CREATE + slot,
+                MUSIC_MAX_W_CREATE + slot,
+            )
+        } else {
+            music_lyric_layout_with_extra(text, slot)
+        }
+    }
+
     fn music_base_width(&self, media: &MediaSnapshot) -> f32 {
         if self.compact_view != CompactView::Music {
             return COMPACT_W;
@@ -2247,7 +2275,7 @@ impl Ui {
         } else {
             self.lyr_cur.as_str()
         };
-        music_lyric_layout_with_extra(text, slot).0
+        self.compact_music_layout(text).0
     }
 
     fn compact_music_width(&self, media: &MediaSnapshot, downloads: &[DownloadItem]) -> f32 {
@@ -2485,8 +2513,7 @@ impl Ui {
             self.lyr_t = now;
         }
         self.lyr_is_lyric = is_lyric;
-        let (_, font) = music_lyric_layout_with_extra(&text, self.compact_weather_slot());
-        self.lyr_font = font;
+        self.lyr_font = self.compact_music_layout(&text).1;
         self.lyr_cur = text;
     }
 
@@ -2606,10 +2633,9 @@ impl Ui {
             self.compact_w = tw;
             self.compact_h = th;
         }
-        // 展开态始终保留邮票存根；收起态空闲时钟/音乐/下载/消息都保留左侧存根
+        // 展开态始终保留邮票存根；收起态只有空闲时钟使用左侧时间存根
         self.show_split_clock = self.expanded_target
-            || self.split_clock.target > 0.5
-            || (compact_visible && !matches!(mode, CompactMode::DragOpen | CompactMode::StashTease));
+            || (compact_visible && matches!(mode, CompactMode::Clock));
 
         // ── 几何 ──
         let target_h = panel_h_for(self.page, !stash.is_empty());
@@ -7044,6 +7070,7 @@ mod tests {
         assert_eq!(scene.glass.fx, 1.0, "放歌时天气特效应保持");
         assert!(ui.weather_fx_animating());
         assert!(body.w > COMPACT_W + 20.0, "音乐胶囊应加宽出右侧天气栏");
+        assert!(!ui.show_split_clock, "放歌收起态不再额外叠加时间存根");
         assert!(
             scene
                 .shapes
@@ -7093,6 +7120,7 @@ mod tests {
         assert_eq!(scene.glass.fx, 1.0, "新消息预览时天气特效应保持");
         assert!(ui.weather_fx_animating());
         assert!(body.w > MSG_COMPACT_W + 20.0, "消息态应加宽出右侧天气栏");
+        assert!(!ui.show_split_clock, "消息预览收起态不再额外叠加时间存根");
         assert!(
             scene
                 .shapes
@@ -7100,6 +7128,29 @@ mod tests {
                 .any(|s| s.rect[0] >= body.x + body.w - 34.0),
             "消息态右侧应有天气图标色块"
         );
+    }
+
+    #[test]
+    fn create_music_capsule_caps_width_and_shrinks_long_lyrics() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Bottom;
+        ui.weather_place = "测试区".into();
+        ui.weather_desc = "晴".into();
+        ui.weather_code = Some(0);
+        let slot = ui.compact_weather_slot();
+        assert!(slot > 0.0);
+
+        let (min_w, min_font) = ui.compact_music_layout("未在播放");
+        assert!((min_w - (MUSIC_MIN_W_CREATE + slot)).abs() < 0.01);
+        assert_eq!(min_font, MUSIC_FONT);
+
+        let long_line = "这是一句需要在收起态完整显示的特别特别长的歌词，用来确认胶囊不会把窗口撑到半屏宽";
+        let (w, font) = ui.compact_music_layout(long_line);
+        assert!(
+            w <= MUSIC_MAX_W_CREATE + slot + 0.01,
+            "w={w} should stay capped"
+        );
+        assert!(font >= 7.0 && font < MUSIC_FONT, "长句应缩字号而非拉长胶囊");
     }
 
 #[test]
