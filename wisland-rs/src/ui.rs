@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub const WIN_W: f32 = 900.0;
 pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
+/// Create 主题收起空闲态右侧主岛宽度（不含右侧天气图标避让）：比通用胶囊更紧凑。
+const COMPACT_W_CREATE: f32 = 136.0;
 pub const COMPACT_H: f32 = 36.0;
 const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
@@ -2256,6 +2258,10 @@ impl Ui {
         } else if base == CompactMode::Download && slot > 0.0 {
             // 下载胶囊右侧同样追加一个天气图标栏位
             COMPACT_W + slot
+        } else if self.theme == ThemeKind::Create && !self.is_side_edge() {
+            // 空闲车票：天气/日期所需宽度有限，主岛收短，避免整颗灵动岛被拉得过长；
+            // 炎热/大雾时随图标避让距离补回，保证文字与特效不挤在一起。
+            COMPACT_W_CREATE + self.weather_icon_shift()
         } else {
             COMPACT_W
         };
@@ -6762,6 +6768,12 @@ mod tests {
             .expect("空闲收起态车票存根应有矩形");
         assert!(stub.x < body.x);
         assert!((stub.w - STUB_W).abs() < 2.0);
+        assert!(
+            (body.w - COMPACT_W_CREATE).abs() < 2.0,
+            "Create 空闲收起态主岛应收短到 {}，实际 {}",
+            COMPACT_W_CREATE,
+            body.w
+        );
         let scene = ui.build_scene(
             crate::model::now_unix(),
             &[],
