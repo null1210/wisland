@@ -338,13 +338,15 @@ const CTRL_TILE_GAP: f32 = 8.0;
 const CTRL_SLIDER_H: f32 = 34.0;
 const CTRL_SLIDER_GAP: f32 = 8.0;
 const CTRL_CARD_H: f32 = 82.0;
-/// Create 主题控制页紧凑排布：左栏 42+8+42+10+84，右栏 56×3+9×2。
+/// Create 主题控制页紧凑排布：左右两栏块高均为 208，在 252 内容区内上下各留 22。
+/// 左栏 42+20+42+20+84，右栏 56+20+56+20+56。
 const CTRL_CREATE_SLIDER_H: f32 = 42.0;
-const CTRL_CREATE_SLIDER_GAP: f32 = 8.0;
-const CTRL_CREATE_CARD_GAP: f32 = 10.0;
+const CTRL_CREATE_SLIDER_GAP: f32 = 20.0;
+const CTRL_CREATE_CARD_GAP: f32 = 20.0;
 const CTRL_CREATE_CARD_H: f32 = 84.0;
 const CTRL_CREATE_TILE_H: f32 = 56.0;
-const CTRL_CREATE_TILE_GAP: f32 = 9.0;
+const CTRL_CREATE_TILE_GAP: f32 = 20.0;
+const CTRL_CREATE_PAD_Y: f32 = 22.0;
 const CTRL_SEG_W: f32 = 156.0;
 const CTRL_CARD_PAD_L: f32 = 14.0;
 const CTRL_CARD_PAD_R: f32 = 10.0;
@@ -372,8 +374,13 @@ pub fn controls_slider_rects_for(create: bool) -> (Rect, Rect) {
         (CTRL_SLIDER_H, CTRL_SLIDER_GAP)
     };
     (
-        Rect::new(c.x, c.y, w, h),
-        Rect::new(c.x, c.y + h + gap, w, h),
+        Rect::new(c.x, c.y + if create { CTRL_CREATE_PAD_Y } else { 0.0 }, w, h),
+        Rect::new(
+            c.x,
+            c.y + if create { CTRL_CREATE_PAD_Y } else { 0.0 } + h + gap,
+            w,
+            h,
+        ),
     )
 }
 
@@ -383,6 +390,7 @@ fn controls_card_rect_for(create: bool) -> Rect {
     let w = controls_left_w(&c);
     if create {
         let y = c.y
+            + CTRL_CREATE_PAD_Y
             + CTRL_CREATE_SLIDER_H * 2.0
             + CTRL_CREATE_SLIDER_GAP
             + CTRL_CREATE_CARD_GAP;
@@ -464,7 +472,7 @@ fn controls_tile_rects_for(create: bool) -> (Rect, Rect, Rect, Rect, Rect) {
     let tw = (CTRL_TILE_W - gap) * 0.5;
     let total_h = th * 3.0 + gap * 2.0;
     let y0 = if create {
-        c.y
+        c.y + CTRL_CREATE_PAD_Y
     } else {
         c.y + (c.h - total_h) * 0.5
     };
