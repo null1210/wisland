@@ -1090,7 +1090,7 @@ fn radio_thread(state: Arc<Mutex<ControlsState>>, version: Arc<AtomicU64>, rx: m
     radio::run(state, version, rx);
 }
 
-// ───────────────────────────── 系统代理（Clash Verge） ─────────────────────────────
+// ───────────────────────────── 系统代理（Rclash / Clash 系） ─────────────────────────────
 
 /// 读取 yaml 顶层标量（忽略缩进子项与注释），用于 Clash 客户端配置解析。
 fn yaml_scalar(text: &str, key: &str) -> Option<String> {
@@ -1120,6 +1120,25 @@ fn yaml_scalar(text: &str, key: &str) -> Option<String> {
     None
 }
 
+fn config_int_assign(text: &str, key: &str) -> Option<u16> {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some(rest) = line.strip_prefix(key) else {
+            continue;
+        };
+        let Some(val) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let v = val.trim().trim_matches(|c| c == '"' || c == '\'');
+        if let Ok(p) = v.parse::<u16>() {
+            if p > 0 {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn parse_proxy_port(text: &str) -> Option<u16> {
     yaml_scalar(text, "mixed-port")
         .and_then(|v| v.parse::<u16>().ok())
@@ -1129,6 +1148,8 @@ fn parse_proxy_port(text: &str) -> Option<u16> {
                 .and_then(|v| v.parse::<u16>().ok())
                 .filter(|p| *p > 0)
         })
+        // Rclash preferences.toml：managed_mixed_port = 7897
+        .or_else(|| config_int_assign(text, "managed_mixed_port"))
 }
 
 /// 代理客户端配置与默认目录（对齐旧版 services/clash.py）。
@@ -1142,6 +1163,19 @@ struct ClashCfg {
 }
 
 const CLASH_CLIENTS: &[(&str, &str, &[&str], &[&str])] = &[
+    // Rclash：配置在 %APPDATA%\Rclash\runtime\runtime_config.yaml，核心为 concord.exe，
+    // 控制 API 使用随机 external-controller 端口 + 每次启动生成的 secret。
+    (
+        "Rclash",
+        "rclash_app.exe",
+        &["%APPDATA%\\Rclash", "%LOCALAPPDATA%\\Rclash"],
+        &[
+            "runtime\\runtime_config.yaml",
+            "runtime\\runtime_config.last_good.yaml",
+            "runtime\\config.yaml",
+            "preferences.toml",
+        ],
+    ),
     (
         "Clash Verge",
         "clash-verge.exe",
@@ -1179,41 +1213,72 @@ fn expand_env_path(p: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(out)
 }
 
+fn config_mtime(path: &std::path::Path) -> u64 {
+    path.metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn load_clash_config() -> ClashCfg {
-    let mut c = ClashCfg::default();
+    // 同一台机器上可能留有旧 Clash Verge 配置和 Rclash 配置：选最近更新的客户端配置，
+    // 同一客户端内按文件优先级依次补齐，避免旧客户端覆盖 Rclash 的动态控制端口。
+    let mut best: Option<(u64, ClashCfg)> = None;
     for (who, _exe, dirs, files) in CLASH_CLIENTS {
+        let mut cand = ClashCfg {
+            client_hint: (*who).to_string(),
+            ..Default::default()
+        };
+        let mut newest = 0u64;
+        let mut any = false;
         for d in *dirs {
             let dir = expand_env_path(d);
             if !dir.is_dir() {
                 continue;
             }
             for f in *files {
-                let Ok(text) = std::fs::read_to_string(dir.join(f)) else {
+                let path = dir.join(f);
+                let Ok(text) = std::fs::read_to_string(&path) else {
                     continue;
                 };
+                let mut used = false;
                 if let Some(s) = yaml_scalar(&text, "secret") {
-                    c.secret = s;
+                    if cand.secret.is_empty() {
+                        cand.secret = s;
+                    }
+                    used = true;
                 }
                 if let Some(s) = yaml_scalar(&text, "external-controller") {
-                    c.controller = s;
-                    if c.client_hint.is_empty() {
-                        c.client_hint = (*who).to_string();
+                    if cand.controller.is_empty() {
+                        cand.controller = s;
                     }
+                    used = true;
                 }
                 if let Some(s) = yaml_scalar(&text, "external-controller-pipe") {
-                    c.pipe_cfg = s;
-                    if c.client_hint.is_empty() {
-                        c.client_hint = (*who).to_string();
+                    if cand.pipe_cfg.is_empty() {
+                        cand.pipe_cfg = s;
+                    }
+                    used = true;
+                }
+                if cand.port == 0 {
+                    if let Some(p) = parse_proxy_port(&text) {
+                        cand.port = p;
+                        used = true;
                     }
                 }
-                if c.port == 0 {
-                    if let Some(p) = parse_proxy_port(&text) {
-                        c.port = p;
-                    }
+                if used {
+                    any = true;
+                    newest = newest.max(config_mtime(&path));
                 }
             }
         }
+        if any && best.as_ref().map(|(t, _)| newest > *t).unwrap_or(true) {
+            best = Some((newest, cand));
+        }
     }
+    let mut c = best.map(|(_, cfg)| cfg).unwrap_or_default();
     if c.port == 0 {
         c.port = 7897;
     }
@@ -1695,6 +1760,14 @@ fn running_exes() -> std::collections::HashSet<String> {
 }
 
 fn process_match(procs: &std::collections::HashSet<String>) -> Option<String> {
+    // Rclash 的界面进程是 rclash_app.exe，核心 sidecar 是 concord.exe；
+    // 即使代理核心还没启动，只要界面/服务在运行也应识别为 Rclash。
+    if procs.contains("rclash_app.exe")
+        || procs.contains("rclash_service.exe")
+        || procs.contains("concord.exe")
+    {
+        return Some("Rclash".to_string());
+    }
     for (who, exe, _, _) in CLASH_CLIENTS {
         if procs.contains(*exe) {
             return Some((*who).to_string());
@@ -1843,6 +1916,35 @@ fn fetch_proxies(
 
 fn launch_clash_app() {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // Rclash 优先（当前默认代理客户端）
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(&la)
+                .join("Programs")
+                .join("Rclash")
+                .join("rclash_app.exe"),
+        );
+        candidates.push(
+            std::path::PathBuf::from(&la)
+                .join("Rclash")
+                .join("rclash_app.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(&pf)
+                .join("Rclash")
+                .join("rclash_app.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(
+            std::path::PathBuf::from(&pf)
+                .join("Rclash")
+                .join("rclash_app.exe"),
+        );
+    }
+    // 保留旧 Clash Verge 兼容
     if let Ok(pf) = std::env::var("ProgramFiles") {
         candidates.push(
             std::path::PathBuf::from(&pf)
@@ -1874,8 +1976,13 @@ fn launch_clash_app() {
             return;
         }
     }
+    let fallback = if expand_env_path("%APPDATA%\\Rclash").is_dir() {
+        "rclash_app.exe"
+    } else {
+        "clash-verge.exe"
+    };
     let _ = Command::new("cmd")
-        .args(["/C", "start", "", "clash-verge.exe"])
+        .args(["/C", "start", "", fallback])
         .creation_flags(0x08000000)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1998,7 +2105,13 @@ fn proxy_thread(
             procs = running_exes();
             procs_at = Instant::now();
         }
-        if cfg_at.elapsed() >= Duration::from_secs(15) {
+        // 未连上核心时更勤快地重读配置：Rclash 每次启动核心都会写新的随机控制端口
+        let cfg_interval = if transport.is_some() {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(3)
+        };
+        if cfg_at.elapsed() >= cfg_interval {
             cfg = load_clash_config();
             cfg_at = Instant::now();
         }
@@ -2139,6 +2252,28 @@ mod tests {
         assert_eq!(parse_proxy_port("port: 7899\n"), Some(7899));
         assert_eq!(parse_proxy_port("tun:\n  enable: false\n  port: 1\n"), None);
         assert_eq!(parse_proxy_port("mixed-port: 0\n"), None);
+    }
+
+    #[test]
+    fn parse_rclash_runtime_and_preferences() {
+        let runtime = "\
+mixed-port: 7897
+allow-lan: false
+mode: rule
+external-controller: 127.0.0.1:49675
+secret: test-secret
+tun:
+  enable: false
+";
+        assert_eq!(parse_proxy_port(runtime), Some(7897));
+        assert_eq!(
+            yaml_scalar(runtime, "external-controller").as_deref(),
+            Some("127.0.0.1:49675")
+        );
+        assert_eq!(yaml_scalar(runtime, "secret").as_deref(), Some("test-secret"));
+        let prefs = "schema_version = 2\nmanaged_mixed_port = 7897\nsysproxy_enabled = false\n";
+        assert_eq!(parse_proxy_port(prefs), Some(7897));
+        assert_eq!(config_int_assign(prefs, "managed_mixed_port"), Some(7897));
     }
 
     #[test]

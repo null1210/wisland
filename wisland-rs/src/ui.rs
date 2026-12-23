@@ -338,6 +338,10 @@ const CTRL_TILE_GAP: f32 = 8.0;
 const CTRL_SLIDER_H: f32 = 34.0;
 const CTRL_SLIDER_GAP: f32 = 8.0;
 const CTRL_CARD_H: f32 = 82.0;
+/// Create 主题控制页精确铺满 252px 内容区：左右两栏共用 78px 行高 + 9px 行距（78×3+9×2=252）。
+/// 左栏为音量 / 亮度 / 代理卡，右栏为 WLAN+蓝牙 / 系统代理+TUN / 开机自启动。
+const CTRL_CREATE_ROW_H: f32 = 78.0;
+const CTRL_CREATE_GAP: f32 = 9.0;
 const CTRL_SEG_W: f32 = 156.0;
 const CTRL_CARD_PAD_L: f32 = 14.0;
 const CTRL_CARD_PAD_R: f32 = 10.0;
@@ -355,45 +359,71 @@ fn controls_left_w(c: &Rect) -> f32 {
     c.w - CTRL_TILE_W - CTRL_COL_GAP
 }
 
-/// 返回控制页两个滑块（音量、亮度）的静止矩形。
-pub fn controls_slider_rects() -> (Rect, Rect) {
+/// 返回控制页两个滑块（音量、亮度）的静止矩形；Create 用更高更饱满的滑条铺满左栏。
+pub fn controls_slider_rects_for(create: bool) -> (Rect, Rect) {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
-    (
-        Rect::new(c.x, c.y, w, CTRL_SLIDER_H),
-        Rect::new(
-            c.x,
-            c.y + CTRL_SLIDER_H + CTRL_SLIDER_GAP,
-            w,
-            CTRL_SLIDER_H,
-        ),
-    )
+    if create {
+        (
+            Rect::new(c.x, c.y, w, CTRL_CREATE_ROW_H),
+            Rect::new(
+                c.x,
+                c.y + CTRL_CREATE_ROW_H + CTRL_CREATE_GAP,
+                w,
+                CTRL_CREATE_ROW_H,
+            ),
+        )
+    } else {
+        (
+            Rect::new(c.x, c.y, w, CTRL_SLIDER_H),
+            Rect::new(
+                c.x,
+                c.y + CTRL_SLIDER_H + CTRL_SLIDER_GAP,
+                w,
+                CTRL_SLIDER_H,
+            ),
+        )
+    }
 }
 
-/// Clash 卡片（左侧滑块下方）：客户端名 + 速率 + 打开按钮 / 模式分段 + 节点胶囊。
-fn controls_card_rect() -> Rect {
+/// 代理卡片（左侧滑块下方）：客户端名 + 速率 + 打开按钮 / 模式分段 + 节点胶囊。
+fn controls_card_rect_for(create: bool) -> Rect {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
-    let y = c.y + (CTRL_SLIDER_H + CTRL_SLIDER_GAP) * 2.0;
-    Rect::new(c.x, y, w, CTRL_CARD_H)
+    if create {
+        let y = c.y + (CTRL_CREATE_ROW_H + CTRL_CREATE_GAP) * 2.0;
+        Rect::new(c.x, y, w, CTRL_CREATE_ROW_H)
+    } else {
+        let y = c.y + (CTRL_SLIDER_H + CTRL_SLIDER_GAP) * 2.0;
+        Rect::new(c.x, y, w, CTRL_CARD_H)
+    }
 }
 
-/// 卡片第二行的分段控件（规则 / 全局 / 直连）与打开客户端按钮矩形。
-fn controls_seg_rect() -> Rect {
-    let card = controls_card_rect();
+fn controls_card_pad_y(create: bool) -> f32 {
+    if create {
+        // 8 + 28 + 6 + 28 + 8 = 78，正好与左右两栏的行高对齐。
+        8.0
+    } else {
+        CTRL_CARD_PAD_Y
+    }
+}
+
+/// 卡片第二行的分段控件（规则 / 全局 / 直连）。
+fn controls_seg_rect_for(create: bool) -> Rect {
+    let card = controls_card_rect_for(create);
     Rect::new(
         card.x + CTRL_CARD_PAD_L,
-        card.y + CTRL_CARD_PAD_Y + CTRL_ROW1_H + CTRL_ROW_GAP,
+        card.y + controls_card_pad_y(create) + CTRL_ROW1_H + CTRL_ROW_GAP,
         CTRL_SEG_W,
         CTRL_ROW2_H,
     )
 }
 
-fn controls_open_rect() -> Rect {
-    let card = controls_card_rect();
+fn controls_open_rect_for(create: bool) -> Rect {
+    let card = controls_card_rect_for(create);
     Rect::new(
         card.x + card.w - CTRL_CARD_PAD_R - CTRL_ROW1_H,
-        card.y + CTRL_CARD_PAD_Y,
+        card.y + controls_card_pad_y(create),
         CTRL_ROW1_H,
         CTRL_ROW1_H,
     )
@@ -421,9 +451,9 @@ fn clash_node_label(controls: &ControlsState) -> String {
 }
 
 /// 节点胶囊（对齐旧版 PillButton：图标 + 文字，最大宽 190，右对齐卡片内边缘）。
-fn controls_node_rect(controls: &ControlsState) -> Rect {
-    let card = controls_card_rect();
-    let seg = controls_seg_rect();
+fn controls_node_rect_for(create: bool, controls: &ControlsState) -> Rect {
+    let card = controls_card_rect_for(create);
+    let seg = controls_seg_rect_for(create);
     let right = card.x + card.w - CTRL_CARD_PAD_R;
     let max_w = (right - (seg.x + seg.w + 8.0)).max(60.0);
     let label = clash_node_label(controls);
@@ -437,22 +467,32 @@ fn controls_node_rect(controls: &ControlsState) -> Rect {
     )
 }
 
-/// 右侧磁贴网格：前两行顺序与旧版 `(WLAN, 蓝牙, 系统代理, TUN 模式)` 一致，第三行为整行「开机自启动」开关。
-fn controls_tile_rects() -> (Rect, Rect, Rect, Rect, Rect) {
+/// 右侧磁贴网格：WLAN / 蓝牙 / 系统代理 / TUN 模式 + 整行「开机自启动」。
+/// Create 用 56px 高磁贴与 9px 间距把整列铺满内容区，和左栏上下边缘对齐。
+fn controls_tile_rects_for(create: bool) -> (Rect, Rect, Rect, Rect, Rect) {
     let c = controls_content_rect();
     let grid_x = c.x + c.w - CTRL_TILE_W;
-    let tw = (CTRL_TILE_W - CTRL_TILE_GAP) * 0.5;
-    let total_h = CTRL_TILE_H * 3.0 + CTRL_TILE_GAP * 2.0;
-    let y0 = c.y + (c.h - total_h) * 0.5;
-    let x1 = grid_x + tw + CTRL_TILE_GAP;
-    let y1 = y0 + CTRL_TILE_H + CTRL_TILE_GAP;
-    let y2 = y1 + CTRL_TILE_H + CTRL_TILE_GAP;
+    let (th, gap) = if create {
+        (CTRL_CREATE_ROW_H, CTRL_CREATE_GAP)
+    } else {
+        (CTRL_TILE_H, CTRL_TILE_GAP)
+    };
+    let tw = (CTRL_TILE_W - gap) * 0.5;
+    let total_h = th * 3.0 + gap * 2.0;
+    let y0 = if create {
+        c.y
+    } else {
+        c.y + (c.h - total_h) * 0.5
+    };
+    let x1 = grid_x + tw + gap;
+    let y1 = y0 + th + gap;
+    let y2 = y1 + th + gap;
     (
-        Rect::new(grid_x, y0, tw, CTRL_TILE_H),
-        Rect::new(x1, y0, tw, CTRL_TILE_H),
-        Rect::new(grid_x, y1, tw, CTRL_TILE_H),
-        Rect::new(x1, y1, tw, CTRL_TILE_H),
-        Rect::new(grid_x, y2, CTRL_TILE_W, CTRL_TILE_H),
+        Rect::new(grid_x, y0, tw, th),
+        Rect::new(x1, y0, tw, th),
+        Rect::new(grid_x, y1, tw, th),
+        Rect::new(x1, y1, tw, th),
+        Rect::new(grid_x, y2, CTRL_TILE_W, th),
     )
 }
 
@@ -1203,7 +1243,7 @@ impl Ui {
     /// 控制页音量 / 亮度滑块在当前窗口中的实际矩形。
     pub fn control_slider_rects(&self) -> (Rect, Rect) {
         let (dx, dy) = self.content_offset();
-        let (v, b) = controls_slider_rects();
+        let (v, b) = controls_slider_rects_for(self.theme == ThemeKind::Create);
         (v.shift(dx, dy), b.shift(dx, dy))
     }
 
@@ -5106,7 +5146,8 @@ fn paint_home(
     fn paint_controls(&self, p: &mut Painter, _panel: Rect, controls: &ControlsState) {
         // 旧版 ControlsPage 无页标题，内容区直接从音量滑块开始。
         // 左侧：音量 / 亮度粗滑块（旧版 iOS 控制中心风格）
-        let (vol_r, bri_r) = controls_slider_rects();
+        let create = p.theme == ThemeKind::Create;
+        let (vol_r, bri_r) = controls_slider_rects_for(create);
         let vol_glyph = if controls.muted {
             "\u{E74F}"
         } else if controls.volume < 0.34 {
@@ -5153,8 +5194,9 @@ fn paint_home(
         );
         p.hit(bri_r, Action::BrightnessSlider);
 
-        // 右侧：2×2 磁贴（旧版顺序：WLAN / 蓝牙 / 系统代理 / TUN 模式）+ 第三行开机自启动
-        let (wifi_r, bt_r, proxy_r, tun_r, startup_r) = controls_tile_rects();
+        // 右侧：2×2 磁贴（WLAN / 蓝牙 / 系统代理 / TUN 模式）+ 第三行开机自启动。
+        // 代理未运行时也保留完整 2×2 网格，避免中间空出一行。
+        let (wifi_r, bt_r, proxy_r, tun_r, startup_r) = controls_tile_rects_for(create);
         let wifi_sub = if controls.wifi_available {
             if controls.wifi_on {
                 if !controls.wifi_ssid.is_empty() {
@@ -5206,42 +5248,46 @@ fn paint_home(
         );
 
         // 系统代理：开启时副标题直接显示系统代理地址（如 127.0.0.1:7897），与旧版一致
-        if controls.clash_running || controls.sysproxy_on {
-            let proxy_sub = if controls.sysproxy_on {
-                if !controls.clash_srv.is_empty() {
-                    controls.clash_srv.clone()
-                } else {
-                    "已开启".to_string()
-                }
-            } else if controls.clash_running {
-                "已关闭".to_string()
+        let proxy_sub = if controls.sysproxy_on {
+            if !controls.clash_srv.is_empty() {
+                controls.clash_srv.clone()
             } else {
-                "Clash 未运行".to_string()
-            };
-            draw_control_tile(
-                p,
-                proxy_r,
-                "\u{E774}",
-                "系统代理",
-                &proxy_sub,
-                self.ctrl_proxy.x,
-                controls.clash_running || controls.sysproxy_on,
-                Action::ToggleSysProxy,
-            );
-        }
-        // TUN 模式：仅在代理控制 API 可用时显示
-        if controls.clash_running && controls.clash_api {
-            draw_control_tile(
-                p,
-                tun_r,
-                "\u{E945}",
-                "TUN 模式",
-                if controls.clash_tun { "已开启" } else { "已关闭" },
-                self.ctrl_tun.x,
-                true,
-                Action::ToggleTun,
-            );
-        }
+                "已开启".to_string()
+            }
+        } else if controls.clash_running {
+            "已关闭".to_string()
+        } else {
+            "未运行".to_string()
+        };
+        draw_control_tile(
+            p,
+            proxy_r,
+            "\u{E774}",
+            "系统代理",
+            &proxy_sub,
+            self.ctrl_proxy.x,
+            controls.clash_running || controls.sysproxy_on,
+            Action::ToggleSysProxy,
+        );
+        // TUN 模式：核心 API 可用时可切换，否则保留位置显示不可用
+        let tun_ready = controls.clash_running && controls.clash_api;
+        let tun_sub = if !tun_ready {
+            "不可用".to_string()
+        } else if controls.clash_tun {
+            "已开启".to_string()
+        } else {
+            "已关闭".to_string()
+        };
+        draw_control_tile(
+            p,
+            tun_r,
+            "\u{E945}",
+            "TUN 模式",
+            &tun_sub,
+            self.ctrl_tun.x,
+            tun_ready,
+            Action::ToggleTun,
+        );
 
         // 开机自启动：整行磁贴，开启后写入当前用户 Run 键，关闭时移除
         draw_control_tile(
@@ -5255,10 +5301,8 @@ fn paint_home(
             Action::ToggleAutostart,
         );
 
-        // 左侧下方：Clash 状态卡（客户端 / 实时速率 / 模式分段 / 当前加速地区节点与延迟）
-        if controls.clash_running {
-            self.paint_clash_card(p, controls);
-        }
+        // 左侧下方：代理状态卡（客户端 / 实时速率 / 模式分段 / 当前加速地区节点与延迟）
+        self.paint_clash_card(p, controls);
         // 节点选择浮层最后绘制，命中区优先
         if self.node_menu_open {
             self.paint_clash_menu(p, controls);
@@ -5266,13 +5310,13 @@ fn paint_home(
     }
 
     fn paint_clash_card(&self, p: &mut Painter, controls: &ControlsState) {
-        let card = controls_card_rect();
         let create = p.theme == ThemeKind::Create;
-        p.card_rect(card, false, 18.0);
-        let row1_y = card.y + CTRL_CARD_PAD_Y;
-        let open_r = controls_open_rect();
+        let card = controls_card_rect_for(create);
+        p.card_rect(card, false, if create { 6.0 } else { 18.0 });
+        let row1_y = card.y + controls_card_pad_y(create);
+        let open_r = controls_open_rect_for(create);
         let client = if controls.clash_client.is_empty() {
-            "Clash Verge"
+            "代理客户端"
         } else {
             controls.clash_client.as_str()
         };
@@ -5283,7 +5327,7 @@ fn paint_home(
             13.0,
             CTRL_ROW1_H,
             true,
-            TEXT,
+            if create { CR_INK } else { TEXT },
             130.0,
             0,
         );
@@ -5293,39 +5337,79 @@ fn paint_home(
                 fmt_rate(controls.clash_up),
                 fmt_rate(controls.clash_down)
             )
-        } else {
+        } else if controls.clash_running {
             "仅系统代理".to_string()
+        } else {
+            "未运行".to_string()
         };
         p.text(
-            speed,
+            &speed,
             open_r.x - 6.0,
             row1_y,
             11.5,
             CTRL_ROW1_H,
             false,
-            TEXT2,
+            if create { CR_INK2 } else { TEXT2 },
             190.0,
             2,
         );
         // 打开代理客户端（旧版圆形 IconButton ±hover 底）
-        if p.hover == Some(Action::ClashOpenApp) {
-            p.rect(open_r, [255, 255, 255, 36], CTRL_ROW1_H * 0.5);
+        if create {
+            let hov = p.hover == Some(Action::ClashOpenApp);
+            p.rect_border(
+                open_r,
+                if hov { CR_CREAM } else { CR_PAPER },
+                CTRL_ROW1_H * 0.5,
+                if hov { CR_COPPER_LIGHT } else { CR_COPPER },
+                1.0,
+            );
+            p.icon(
+                "\u{E8A7}",
+                open_r.cx(),
+                open_r.cy(),
+                13.0,
+                CR_COPPER,
+            );
+        } else {
+            if p.hover == Some(Action::ClashOpenApp) {
+                p.rect(open_r, [255, 255, 255, 36], CTRL_ROW1_H * 0.5);
+            }
+            p.icon(
+                "\u{E8A7}",
+                open_r.cx(),
+                open_r.cy(),
+                13.0,
+                [246, 250, 255, 230],
+            );
         }
-        p.icon(
-            "\u{E8A7}",
-            open_r.cx(),
-            open_r.cy(),
-            13.0,
-            [246, 250, 255, 230],
-        );
         p.hit(open_r, Action::ClashOpenApp);
 
         if !controls.clash_api {
+            let hint = if controls.clash_running {
+                "启动代理后可切换模式与节点"
+            } else {
+                "点击右上角按钮打开客户端"
+            };
+            p.text(
+                hint,
+                card.x + CTRL_CARD_PAD_L,
+                row1_y + CTRL_ROW1_H + CTRL_ROW_GAP,
+                11.5,
+                CTRL_ROW2_H,
+                false,
+                if create {
+                    with_a(CR_INK3, 200)
+                } else {
+                    [246, 250, 255, 150]
+                },
+                (card.w - CTRL_CARD_PAD_L - CTRL_CARD_PAD_R).max(40.0),
+                0,
+            );
             return;
         }
 
         // 第二行左：规则 / 全局 / 直连 分段选择（弹性滑块对齐旧版 Segmented）
-        let seg = controls_seg_rect();
+        let seg = controls_seg_rect_for(create);
         let seg_w = seg.w / 3.0;
         let sel = match controls.clash_mode.as_str() {
             "global" => 1usize,
@@ -5341,7 +5425,7 @@ fn paint_home(
         );
         if create {
             p.rect_border(seg, CR_STEEL, 4.0, CR_OUTLINE, 1.0);
-            p.rect_border(pill, CR_BRASS, 3.0, CR_OUTLINE, 1.0);
+            p.rect_border(pill, CR_COPPER_LIGHT, 3.0, CR_OUTLINE, 1.0);
         } else {
             p.rect(pill, [255, 255, 255, 150], pill.h * 0.5);
         }
@@ -5350,7 +5434,7 @@ fn paint_home(
             let r = Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h);
             let active = i == sel;
             let col = if create {
-                if active { CR_INK } else { CR_CREAM }
+                if active { CR_CREAM } else { CR_INK }
             } else if active {
                 DARK
             } else {
@@ -5371,15 +5455,25 @@ fn paint_home(
         }
 
         // 第二行右：当前节点胶囊（地区 / 节点名 + 延迟）
-        let node_r = controls_node_rect(controls);
+        let node_r = controls_node_rect_for(create, controls);
         let node_hover = p.hover == Some(Action::ClashNodeMenu);
-        p.card_rect(node_r, node_hover, node_r.h * 0.5);
+        if create {
+            p.rect_border(
+                node_r,
+                if node_hover { CR_CREAM } else { CR_PAPER_LIGHT },
+                4.0,
+                if node_hover { CR_COPPER_LIGHT } else { CR_COPPER },
+                1.0,
+            );
+        } else {
+            p.card_rect(node_r, node_hover, node_r.h * 0.5);
+        }
         p.icon(
             "\u{E774}",
             node_r.x + 21.0,
             node_r.cy(),
             13.0,
-            [246, 250, 255, 235],
+            if create { CR_COPPER } else { [246, 250, 255, 235] },
         );
         // 节点名 + 延迟：宽度不足时自动脱掉「2x专线-」这类前缀，始终保留地区与延迟
         let full = short_node(&controls.clash_node);
@@ -5410,7 +5504,7 @@ fn paint_home(
             12.5,
             node_r.h,
             false,
-            [246, 250, 255, 235],
+            if create { CR_INK } else { [246, 250, 255, 235] },
             name_budget,
             0,
         );
@@ -5422,7 +5516,7 @@ fn paint_home(
                 11.5,
                 node_r.h,
                 false,
-                [246, 250, 255, 196],
+                if create { CR_COPPER } else { [246, 250, 255, 196] },
                 delay_w + 2.0,
                 2,
             );
@@ -5484,7 +5578,7 @@ fn paint_home(
                 p.rect(
                     rr,
                     if create {
-                        with_a(CR_BRASS, 70)
+                        with_a(CR_COPPER_LIGHT, 55)
                     } else {
                         [255, 255, 255, 34]
                     },
@@ -5494,7 +5588,7 @@ fn paint_home(
                 p.rect(
                     rr,
                     if create {
-                        with_a(CR_BRASS, 125)
+                        with_a(CR_COPPER_LIGHT, 95)
                     } else {
                         [121, 216, 255, 34]
                     },
@@ -5550,7 +5644,7 @@ fn paint_home(
             p.rect(
                 fr,
                 if create {
-                    with_a(CR_BRASS, 70)
+                    with_a(CR_COPPER_LIGHT, 55)
                 } else {
                     [255, 255, 255, 34]
                 },
@@ -5691,7 +5785,7 @@ fn draw_control_slider(
     let create = p.theme == ThemeKind::Create;
     if create {
         // Create：冷钢槽 + 紫铜平涂填充 + 1px 深笔描边，无发光/渐变
-        p.rect_border(r, CR_STEEL, 4.0, CR_OUTLINE, 1.0);
+        p.rect_border(r, CR_STEEL, 5.0, CR_OUTLINE, 1.0);
         let mut fill_right = r.x;
         if v > 0.001 && available {
             let fw = (r.w * v).max(r.h).min(r.w);
@@ -5699,16 +5793,16 @@ fn draw_control_slider(
             p.rect(
                 Rect::new(r.x + 1.0, r.y + 1.0, (fw - 2.0).max(0.0), r.h - 2.0),
                 CR_COPPER_LIGHT,
-                3.0,
+                4.0,
             );
             p.rect(
-                Rect::new(r.x + r.h * 0.5, r.y + 4.0, (fw - r.h).max(0.0), 1.0),
+                Rect::new(r.x + 8.0, r.y + 5.0, (fw - 16.0).max(0.0), 1.0),
                 with_a(CR_CREAM, 110),
                 0.5,
             );
         }
-        let icon_cx = r.x + r.h * 0.55;
-        let on_fill = fill_right >= icon_cx + 5.0;
+        let icon_cx = r.x + 26.0;
+        let on_fill = fill_right >= icon_cx + 8.0;
         let icon_col = if !available {
             with_a(CR_INK2, 130)
         } else if on_fill {
@@ -5716,7 +5810,7 @@ fn draw_control_slider(
         } else {
             CR_INK
         };
-        p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
+        p.icon(glyph, icon_cx, r.cy(), 20.0, icon_col);
         let label_col = if !available {
             with_a(CR_INK2, 150)
         } else if v > 0.9 {
@@ -5726,13 +5820,13 @@ fn draw_control_slider(
         };
         p.text(
             label,
-            r.x + r.w - 15.0,
-            r.y + (r.h - 16.0) * 0.5 - 0.5,
-            11.5,
-            16.0,
+            r.x + r.w - 18.0,
+            r.y + (r.h - 18.0) * 0.5 - 0.5,
+            13.5,
+            18.0,
             true,
             label_col,
-            90.0,
+            110.0,
             2,
         );
         return;
@@ -5799,36 +5893,106 @@ fn draw_control_tile(
     let hovered = p.hover == Some(action);
     let create = p.theme == ThemeKind::Create;
     if create {
-        p.card_rect(r, hovered, 6.0);
-        // 图标缩到 26px 放左上角，把下半行整行留给设备名称（SSID / 蓝牙设备名）
-        let d = 26.0;
-        let circle = Rect::new(r.x + 9.0, r.y + 4.0, d, d);
+        // Create：羊皮纸卡片 + 紫铜描边；悬停只提亮卡片并把内细线换成紫铜，不再使用亮黄
+        let fill = if hovered { CR_CREAM } else { CR_PAPER_LIGHT };
+        p.rect_border(
+            r,
+            fill,
+            6.0,
+            if hovered { CR_COPPER_LIGHT } else { CR_COPPER },
+            1.0,
+        );
+        if r.w > 12.0 && r.h > 12.0 {
+            let inner = Rect::new(r.x + 2.2, r.y + 2.2, r.w - 4.4, r.h - 4.4);
+            p.rect_border(
+                inner,
+                fill,
+                4.4,
+                if hovered {
+                    with_a(CR_COPPER_LIGHT, 190)
+                } else {
+                    with_a(CR_CREAM, 190)
+                },
+                0.8,
+            );
+        }
+        // Create 78px 行高：窄磁贴图标居左上、名称与设备信息分两行；
+        // 整行宽的「开机自启动」改为图标在左、两行文字在右的横向布局。
+        let wide = r.w > 180.0;
+        let d = 32.0;
+        let circle = Rect::new(
+            r.x + 11.0,
+            if wide {
+                r.y + (r.h - d) * 0.5
+            } else {
+                r.y + 11.0
+            },
+            d,
+            d,
+        );
         let t = on_spring.clamp(0.0, 1.0);
-        let col = if t > 0.5 { CR_BRASS } else { CR_STEEL };
+        let col = if t > 0.5 { CR_COPPER_LIGHT } else { CR_STEEL };
         p.rect_border(circle, col, d * 0.42, CR_OUTLINE, 1.0);
         p.icon(
             glyph,
             circle.cx(),
             circle.cy(),
-            13.5,
-            if enabled { CR_INK } else { with_a(CR_INK2, 140) },
+            16.0,
+            if t > 0.5 {
+                CR_CREAM
+            } else if enabled {
+                CR_INK
+            } else {
+                with_a(CR_INK2, 140)
+            },
         );
-        let tx = circle.x + circle.w + 8.0;
-        let tw = (r.x + r.w - 7.0 - tx).max(20.0);
+        let tx = circle.x + circle.w + 9.0;
+        let tw = (r.x + r.w - 11.0 - tx).max(20.0);
         let a: u8 = if enabled { 255 } else { 130 };
+        if wide {
+            p.text(
+                title,
+                tx,
+                r.y + 20.0,
+                14.0,
+                20.0,
+                true,
+                with_a(CR_INK, a),
+                tw,
+                0,
+            );
+            let sub_txt = if estimate_text_width(sub, 12.0) > tw {
+                truncate_to_width(sub, 12.0, tw)
+            } else {
+                sub.to_string()
+            };
+            p.text(
+                &sub_txt,
+                tx,
+                r.y + 41.0,
+                12.0,
+                16.0,
+                false,
+                with_a(CR_INK2, a),
+                tw,
+                0,
+            );
+            p.hit(r, action);
+            return;
+        }
         p.text(
             title,
             tx,
-            r.y + 7.0,
-            12.5,
-            17.0,
+            r.y + 15.0,
+            13.5,
+            20.0,
             true,
             with_a(CR_INK, a),
             tw,
             0,
         );
-        let sub_w = (r.w - 20.0).max(24.0);
-        let sub_size = if estimate_text_width(sub, 11.0) > sub_w { 10.0 } else { 11.0 };
+        let sub_w = (r.w - 24.0).max(24.0);
+        let sub_size: f32 = if estimate_text_width(sub, 11.5) > sub_w { 10.5 } else { 11.5 };
         let sub_txt = if estimate_text_width(sub, sub_size) > sub_w {
             truncate_to_width(sub, sub_size, sub_w)
         } else {
@@ -5836,10 +6000,10 @@ fn draw_control_tile(
         };
         p.text(
             &sub_txt,
-            r.x + 10.0,
-            r.y + 30.5,
+            r.x + 12.0,
+            r.y + 50.0,
             sub_size,
-            15.0,
+            16.0,
             false,
             with_a(CR_INK2, a),
             sub_w,
