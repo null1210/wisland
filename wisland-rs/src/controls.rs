@@ -1296,6 +1296,13 @@ mod sysproxy {
 
     const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct ProxySnapshot {
+        pub enabled: bool,
+        pub server: String,
+        pub override_raw: String,
+    }
+
     #[link(name = "wininet")]
     unsafe extern "system" {
         fn InternetSetOptionW(
@@ -1344,8 +1351,7 @@ mod sysproxy {
         }
     }
 
-    /// 读取 ProxyServer（如 127.0.0.1:7897）；旧版系统代理磁贴开启时直接显示它。
-    pub fn read_server() -> String {
+    fn read_sz_raw(name: &str) -> String {
         unsafe {
             let mut hkey = HKEY::default();
             let key = wide(INET_KEY);
@@ -1354,7 +1360,7 @@ mod sysproxy {
             {
                 return String::new();
             }
-            let name = wide("ProxyServer");
+            let name = wide(name);
             let mut ty = REG_VALUE_TYPE::default();
             let mut size: u32 = 0;
             let mut res = RegQueryValueExW(
@@ -1386,7 +1392,21 @@ mod sysproxy {
         }
     }
 
-    pub fn write_enabled(enable: bool, port: u16) -> bool {
+    /// 读取 ProxyServer（如 127.0.0.1:7897）；旧版系统代理磁贴开启时直接显示它。
+    pub fn read_server() -> String {
+        read_sz_raw("ProxyServer")
+    }
+
+    pub fn read_snapshot() -> ProxySnapshot {
+        ProxySnapshot {
+            enabled: read_enabled(),
+            server: read_server(),
+            override_raw: read_sz_raw("ProxyOverride"),
+        }
+    }
+
+    /// 写回注册表；server/override 传 None 表示保留原值（兼容旧版只开关 ProxyEnable 的行为）。
+    fn write_raw(enable: bool, server: Option<&str>, override_raw: Option<&str>) -> bool {
         unsafe {
             let mut hkey = HKEY::default();
             let key = wide(INET_KEY);
@@ -1406,26 +1426,623 @@ mod sysproxy {
                 REG_DWORD,
                 Some(&bytes),
             ) == ERROR_SUCCESS;
-            if enable && ok {
-                let name_server = wide("ProxyServer");
-                let server = wide(&format!("127.0.0.1:{port}"));
-                let server_bytes = std::slice::from_raw_parts(
-                    server.as_ptr() as *const u8,
-                    server.len() * std::mem::size_of::<u16>(),
-                );
-                ok = RegSetValueExW(
-                    hkey,
-                    PCWSTR(name_server.as_ptr()),
-                    None,
-                    REG_SZ,
-                    Some(server_bytes),
-                ) == ERROR_SUCCESS;
+            if ok {
+                if let Some(server) = server {
+                    let name_server = wide("ProxyServer");
+                    let wide_val = wide(server);
+                    let server_bytes = std::slice::from_raw_parts(
+                        wide_val.as_ptr() as *const u8,
+                        wide_val.len() * std::mem::size_of::<u16>(),
+                    );
+                    ok = RegSetValueExW(
+                        hkey,
+                        PCWSTR(name_server.as_ptr()),
+                        None,
+                        REG_SZ,
+                        Some(server_bytes),
+                    ) == ERROR_SUCCESS;
+                }
+            }
+            if ok {
+                if let Some(override_raw) = override_raw {
+                    let name_override = wide("ProxyOverride");
+                    let wide_val = wide(override_raw);
+                    let override_bytes = std::slice::from_raw_parts(
+                        wide_val.as_ptr() as *const u8,
+                        wide_val.len() * std::mem::size_of::<u16>(),
+                    );
+                    ok = RegSetValueExW(
+                        hkey,
+                        PCWSTR(name_override.as_ptr()),
+                        None,
+                        REG_SZ,
+                        Some(override_bytes),
+                    ) == ERROR_SUCCESS;
+                }
             }
             let _ = RegCloseKey(hkey);
             if ok {
                 notify_wininet();
             }
             ok
+        }
+    }
+
+    pub fn write_enabled(enable: bool, port: u16) -> bool {
+        if enable {
+            write_raw(true, Some(&format!("127.0.0.1:{port}")), None)
+        } else {
+            write_raw(false, None, None)
+        }
+    }
+
+    /// 对齐 Rclash Windows apply_proxy：同时写入服务器与合并后的绕过列表。
+    pub fn apply_proxy(host: &str, port: u16, bypass: &[String]) -> bool {
+        let server = format!("{host}:{port}");
+        let override_raw = bypass.join(";");
+        write_raw(true, Some(&server), Some(&override_raw))
+    }
+
+    /// 对齐 Rclash restore_snapshot（Windows 单 NIC 快照）。
+    pub fn restore_proxy_values(enabled: bool, server: &str, override_raw: &str) -> bool {
+        write_raw(enabled, Some(server), Some(override_raw))
+    }
+}
+
+/// Rclash 的 CrashSafeSystemProxy 在 runtime 目录维护 sysproxy_backup.json + sysproxy_dirty.lock，
+/// 并在 preferences.toml 记录 sysproxy_enabled。只改注册表会让 Rclash 的快照/恢复错误覆盖外部开关，
+/// 所以检测到 Rclash 时同步写这三处，让 Rclash 自身的退出清理与崩溃恢复保持同一份状态。
+mod rclash_sysproxy {
+    use super::sysproxy;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const DEFAULT_BYPASS: &[&str] = &[
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "*.local",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ];
+
+    struct RclashPaths {
+        prefs: PathBuf,
+        runtime: PathBuf,
+        backup: PathBuf,
+        lock: PathBuf,
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn locate() -> Option<RclashPaths> {
+        for dir in ["%APPDATA%\\Rclash", "%LOCALAPPDATA%\\Rclash"] {
+            let dir = super::expand_env_path(dir);
+            let prefs = dir.join("preferences.toml");
+            if prefs.is_file() {
+                let runtime = dir.join("runtime");
+                return Some(RclashPaths {
+                    prefs,
+                    backup: runtime.join("sysproxy_backup.json"),
+                    lock: runtime.join("sysproxy_dirty.lock"),
+                    runtime,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn is_active(cfg: &super::ClashCfg, procs: &HashSet<String>) -> bool {
+        cfg.client_hint == "Rclash"
+            || procs.iter().any(|p| {
+                matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "rclash_app.exe" | "rclash_service.exe"
+                )
+            })
+    }
+
+    fn atomic_write(path: &Path, bytes: &[u8]) -> bool {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_file_name(format!(
+            "{}.wisland.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::write(&tmp, bytes).is_err() {
+            return false;
+        }
+        if std::fs::rename(&tmp, path).is_ok() {
+            return true;
+        }
+        let ok = std::fs::write(path, bytes).is_ok();
+        let _ = std::fs::remove_file(&tmp);
+        ok
+    }
+
+    /// 读取 preferences.toml 顶层字符串数组（如 sysproxy_bypass），保留 TOML 里的 `\` 转义。
+    fn parse_toml_string_array(text: &str, key: &str) -> Option<Vec<String>> {
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, raw) in lines.iter().enumerate() {
+            let line = raw.trim_start();
+            if line.starts_with('[') {
+                break;
+            }
+            let Some(rest) = line.strip_prefix(key) else {
+                continue;
+            };
+            let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let mut block = after_eq.to_string();
+            let mut j = i;
+            while !block.contains(']') && j + 1 < lines.len() {
+                j += 1;
+                block.push('\n');
+                block.push_str(lines[j]);
+            }
+            let inner = &block[..block.find(']')?];
+            let mut out = Vec::new();
+            let mut chars = inner.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    let mut s = String::new();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                if let Some(esc) = chars.next() {
+                                    match esc {
+                                        'n' => s.push('\n'),
+                                        't' => s.push('\t'),
+                                        'r' => s.push('\r'),
+                                        '\\' => s.push('\\'),
+                                        '"' => s.push('"'),
+                                        other => {
+                                            s.push('\\');
+                                            s.push(other);
+                                        }
+                                    }
+                                }
+                            }
+                            '"' => break,
+                            other => s.push(other),
+                        }
+                    }
+                    out.push(s);
+                } else if c == '\'' {
+                    let mut s = String::new();
+                    for ch in chars.by_ref() {
+                        if ch == '\'' {
+                            break;
+                        }
+                        s.push(ch);
+                    }
+                    out.push(s);
+                }
+            }
+            return Some(out);
+        }
+        None
+    }
+
+    /// 只改顶层 sysproxy_enabled，不重排或解析其余 TOML（保留注释/表顺序/换行风格）。
+    fn write_prefs_enabled(prefs: &Path, enabled: bool) -> bool {
+        let Ok(text) = std::fs::read_to_string(prefs) else {
+            return false;
+        };
+        let replacement = format!("sysproxy_enabled = {enabled}");
+        let mut out = String::with_capacity(text.len() + 32);
+        let mut replaced = false;
+        let mut in_section = false;
+        for raw in text.split_inclusive('\n') {
+            let body = raw.trim_end_matches(['\r', '\n']);
+            let trimmed = body.trim_start();
+            if !in_section && trimmed.starts_with('[') {
+                in_section = true;
+            }
+            if !in_section && trimmed.starts_with("sysproxy_enabled") {
+                if trimmed
+                    .strip_prefix("sysproxy_enabled")
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+                {
+                    let nl = if raw.ends_with("\r\n") {
+                        "\r\n"
+                    } else if raw.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&replacement);
+                    out.push_str(nl);
+                    replaced = true;
+                    continue;
+                }
+            }
+            out.push_str(raw);
+        }
+        if !replaced {
+            let mut with_line = String::with_capacity(out.len() + replacement.len() + 2);
+            let mut inserted = false;
+            let mut in_sec = false;
+            for raw in out.split_inclusive('\n') {
+                let trimmed = raw.trim_start();
+                if !inserted && !in_sec && trimmed.starts_with('[') {
+                    with_line.push_str(&replacement);
+                    with_line.push('\n');
+                    inserted = true;
+                }
+                if trimmed.starts_with('[') {
+                    in_sec = true;
+                }
+                with_line.push_str(raw);
+            }
+            if !inserted {
+                if !with_line.is_empty() && !with_line.ends_with('\n') {
+                    with_line.push('\n');
+                }
+                with_line.push_str(&replacement);
+                with_line.push('\n');
+            }
+            out = with_line;
+        }
+        atomic_write(prefs, out.as_bytes())
+    }
+
+    fn json_string_array(v: Option<&Value>) -> Vec<String> {
+        v.and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn backup_interfaces(path: &Path) -> Option<Vec<Value>> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let value: Value = serde_json::from_str(&raw).ok()?;
+        Some(
+            value
+                .get("interfaces")?
+                .as_array()?
+                .iter()
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn backup_original_bypass(path: &Path) -> Option<Vec<String>> {
+        let interfaces = backup_interfaces(path)?;
+        Some(json_string_array(
+            interfaces.first().and_then(|nic| nic.get("bypass_domains")),
+        ))
+    }
+
+    fn restore_from_backup(path: &Path) -> Option<bool> {
+        let interfaces = backup_interfaces(path)?;
+        let Some(nic) = interfaces.first() else {
+            return Some(sysproxy::write_enabled(false, 0));
+        };
+        let enabled = nic
+            .get("http_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let host = nic
+            .get("http_server")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let port = nic
+            .get("http_port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+        let server = if !host.is_empty() && port > 0 {
+            format!("{host}:{port}")
+        } else {
+            String::new()
+        };
+        let bypass = json_string_array(nic.get("bypass_domains")).join(";");
+        Some(sysproxy::restore_proxy_values(enabled, &server, &bypass))
+    }
+
+    fn expand_ipv4(rule: &str, add: &mut impl FnMut(String)) {
+        let cidr = rule
+            .split_once('/')
+            .and_then(|(ip, bits)| Some((ip.parse::<Ipv4Addr>().ok()?, bits.parse::<u8>().ok()?)));
+        let Some((ip, bits @ 0..=32)) = cidr else {
+            add(rule.to_owned());
+            return;
+        };
+        // 与 Rclash windows_bypass::expand_ipv4 一致：/8 只展开被覆盖的那个字节。
+        let mut octets = ip.octets();
+        let index = usize::from(bits.saturating_sub(1) / 8);
+        let count = 1u16 << ((index + 1) * 8 - usize::from(bits));
+        let first = u16::from(octets[index]) & !(count - 1);
+        for value in first..first + count {
+            octets[index] = value as u8;
+            let [a, b, c, d] = octets;
+            add(match index {
+                0 => format!("{a}.*"),
+                1 => format!("{a}.{b}.*"),
+                2 => format!("{a}.{b}.{c}.*"),
+                _ => format!("{a}.{b}.{c}.{d}"),
+            });
+        }
+    }
+
+    fn merge_bypass(configured: &[String], original: &[String], add_windows_defaults: bool) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        let mut add = |rule: String| {
+            if !rule.is_empty() && seen.insert(rule.to_ascii_lowercase()) {
+                result.push(rule);
+            }
+        };
+        for raw in original.iter().chain(configured.iter()) {
+            for rule in raw.split(';') {
+                let rule = rule.trim();
+                if !rule.is_empty() {
+                    expand_ipv4(rule, &mut add);
+                }
+            }
+        }
+        if add_windows_defaults {
+            add("127.*".into());
+            add("<local>".into());
+        }
+        result
+    }
+
+    fn is_local_proxy_server(server: &str, port: u16) -> bool {
+        let Some((host, p)) = server.rsplit_once(':') else {
+            return false;
+        };
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+            && p.trim().parse::<u16>().ok() == Some(port)
+    }
+
+    fn enable(paths: &RclashPaths, port: u16) -> bool {
+        let _ = std::fs::create_dir_all(&paths.runtime);
+        let prefs_text = std::fs::read_to_string(&paths.prefs).unwrap_or_default();
+        let default_bypass: Vec<String> = DEFAULT_BYPASS.iter().map(|s| s.to_string()).collect();
+        let configured = parse_toml_string_array(&prefs_text, "sysproxy_bypass")
+            .unwrap_or_else(|| default_bypass.clone());
+        let add_windows_defaults = configured == default_bypass;
+
+        let existing_backup = backup_original_bypass(&paths.backup);
+        let has_existing = paths.lock.exists() && existing_backup.is_some();
+        let mut rollback_snapshot = None;
+        let original = if has_existing {
+            existing_backup.unwrap_or_default()
+        } else {
+            let snap = sysproxy::read_snapshot();
+            // 旧版 Wisland 只写注册表留下的“已开启但无备份”状态不能当成用户的原始开启态，
+            // 否则关闭时会把代理恢复成开启；若当前指向本地代理端口，按关闭态记录快照。
+            let captured_enabled =
+                if snap.enabled && is_local_proxy_server(&snap.server, port) {
+                    false
+                } else {
+                    snap.enabled
+                };
+            let (host, server_port) = snap
+                .server
+                .rsplit_once(':')
+                .map(|(h, p)| (h.to_string(), p.parse::<u16>().unwrap_or(0)))
+                .unwrap_or((snap.server.clone(), 0));
+            let bypass_domains: Vec<String> = snap
+                .override_raw
+                .split(';')
+                .map(str::to_owned)
+                .collect();
+            let backup = json!({
+                "schema_version": 1,
+                "captured_at_secs": now_secs(),
+                "interfaces": [{
+                    "interface_name": "HKCU-InternetSettings",
+                    "http_enabled": captured_enabled,
+                    "http_server": host,
+                    "http_port": server_port,
+                    "https_enabled": false,
+                    "https_server": "",
+                    "https_port": 0,
+                    "socks_enabled": false,
+                    "socks_server": "",
+                    "socks_port": 0,
+                    "bypass_domains": bypass_domains,
+                }],
+            });
+            let Ok(bytes) = serde_json::to_vec_pretty(&backup) else {
+                return false;
+            };
+            if !atomic_write(&paths.backup, &bytes) {
+                return false;
+            }
+            rollback_snapshot = Some(snap);
+            bypass_domains
+        };
+
+        let effective_bypass = merge_bypass(&configured, &original, add_windows_defaults);
+        let lock = json!({
+            "pid": std::process::id(),
+            "host": "127.0.0.1",
+            "port": port,
+            "created_at_secs": now_secs(),
+        });
+        let Ok(lock_bytes) = serde_json::to_vec_pretty(&lock) else {
+            if let Some(snap) = &rollback_snapshot {
+                let _ = std::fs::remove_file(&paths.lock);
+                let _ = std::fs::remove_file(&paths.backup);
+                let _ = sysproxy::restore_proxy_values(snap.enabled, &snap.server, &snap.override_raw);
+            }
+            return false;
+        };
+        if !atomic_write(&paths.lock, &lock_bytes) {
+            if let Some(snap) = &rollback_snapshot {
+                let _ = std::fs::remove_file(&paths.lock);
+                let _ = std::fs::remove_file(&paths.backup);
+                let _ = sysproxy::restore_proxy_values(snap.enabled, &snap.server, &snap.override_raw);
+            }
+            return false;
+        }
+        if !sysproxy::apply_proxy("127.0.0.1", port, &effective_bypass) {
+            if let Some(snap) = &rollback_snapshot {
+                let _ = sysproxy::restore_proxy_values(snap.enabled, &snap.server, &snap.override_raw);
+                let _ = std::fs::remove_file(&paths.lock);
+                let _ = std::fs::remove_file(&paths.backup);
+            }
+            return false;
+        }
+        let _ = write_prefs_enabled(&paths.prefs, true);
+        true
+    }
+
+    fn disable(paths: &RclashPaths, port: u16) -> bool {
+        let ok = match restore_from_backup(&paths.backup) {
+            Some(ok) => ok,
+            None => sysproxy::write_enabled(false, port),
+        };
+        if ok {
+            let _ = std::fs::remove_file(&paths.lock);
+            let _ = std::fs::remove_file(&paths.backup);
+            let _ = write_prefs_enabled(&paths.prefs, false);
+        }
+        ok
+    }
+
+    /// 仅在找到 Rclash 配置目录时返回 Some；false 表示写注册表/文件失败。
+    pub fn set_enabled(turn_on: bool, port: u16) -> Option<bool> {
+        let paths = locate()?;
+        Some(if turn_on {
+            enable(&paths, port)
+        } else {
+            disable(&paths, port)
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_bypass_array_handles_multiline() {
+            let text = r#"schema_version = 2
+sysproxy_enabled = false
+sysproxy_bypass = [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "10.0.0.0/8",
+]
+tun_enabled = false
+"#;
+            assert_eq!(
+                parse_toml_string_array(text, "sysproxy_bypass"),
+                Some(vec![
+                    "localhost".to_string(),
+                    "127.0.0.1".to_string(),
+                    "::1".to_string(),
+                    "10.0.0.0/8".to_string(),
+                ])
+            );
+        }
+
+        #[test]
+        fn write_prefs_only_touches_sysproxy_enabled() {
+            let dir = std::env::temp_dir().join(format!(
+                "wisland-rclash-test-{}-{}",
+                std::process::id(),
+                now_secs()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let prefs = dir.join("preferences.toml");
+            let original = "schema_version = 2\nmanaged_mixed_port = 7897\nsysproxy_enabled = false\nsysproxy_bypass = [\n    \"localhost\",\n]\n\n[custom_theme.light]\n";
+            std::fs::write(&prefs, original).unwrap();
+            assert!(write_prefs_enabled(&prefs, true));
+            let updated = std::fs::read_to_string(&prefs).unwrap();
+            assert!(updated.contains("sysproxy_enabled = true\n"));
+            assert!(updated.contains("managed_mixed_port = 7897\n"));
+            assert!(updated.contains("    \"localhost\",\n"));
+            assert!(updated.contains("[custom_theme.light]\n"));
+            assert!(write_prefs_enabled(&prefs, false));
+            let back = std::fs::read_to_string(&prefs).unwrap();
+            assert!(back.contains("sysproxy_enabled = false\n"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn merge_bypass_dedups_and_expands_private_ranges() {
+            let original = [
+                "*.ts.net",
+                "<LOCAL>",
+                "192.168.*",
+                "10.*",
+            ]
+            .map(String::from);
+            let configured: Vec<String> = DEFAULT_BYPASS.iter().map(|s| s.to_string()).collect();
+            let rules = merge_bypass(&configured, &original, true);
+            for rule in [
+                "*.ts.net",
+                "<local>",
+                "127.*",
+                "192.168.*",
+                "10.*",
+                "::1",
+            ] {
+                assert_eq!(
+                    rules.iter().filter(|s| s.eq_ignore_ascii_case(rule)).count(),
+                    1,
+                    "rule {rule} in {rules:?}"
+                );
+            }
+            assert!(rules.iter().any(|s| s == "172.16.*"));
+            assert!(rules.iter().any(|s| s == "172.31.*"));
+            assert!(!rules.iter().any(|s| s.contains('/')));
+            assert!(!rules.iter().any(|s| s == "172.15.*" || s == "172.32.*"));
+        }
+
+        #[test]
+        fn backup_json_matches_rclash_schema() {
+            let dir = std::env::temp_dir().join(format!(
+                "wisland-rclash-backup-{}-{}",
+                std::process::id(),
+                now_secs()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("sysproxy_backup.json");
+            let doc = json!({
+                "schema_version": 1,
+                "captured_at_secs": 123,
+                "interfaces": [{
+                    "interface_name": "HKCU-InternetSettings",
+                    "http_enabled": false,
+                    "http_server": "127.0.0.1",
+                    "http_port": 7890,
+                    "https_enabled": false,
+                    "https_server": "",
+                    "https_port": 0,
+                    "socks_enabled": false,
+                    "socks_server": "",
+                    "socks_port": 0,
+                    "bypass_domains": ["localhost", "::1"],
+                }],
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            assert_eq!(
+                backup_original_bypass(&path),
+                Some(vec!["localhost".to_string(), "::1".to_string()])
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -2022,8 +2639,18 @@ fn proxy_thread(
             Ok(cmd) => match cmd {
                 ProxyCmd::Set(enable) => {
                     let port = cfg.port;
-                    let ok = sysproxy::write_enabled(enable, port);
-                    debug_log(format!("proxy set enable={enable} port={port} -> {ok}"));
+                    let rclash = if rclash_sysproxy::is_active(&cfg, &procs) {
+                        rclash_sysproxy::set_enabled(enable, port)
+                    } else {
+                        None
+                    };
+                    let ok = match rclash {
+                        Some(ok) => ok,
+                        None => sysproxy::write_enabled(enable, port),
+                    };
+                    debug_log(format!(
+                        "proxy set enable={enable} port={port} rclash={rclash:?} -> {ok}"
+                    ));
                     let real = sysproxy::read_enabled();
                     let srv = sysproxy::read_server();
                     publish(&state, &version, |s| {
