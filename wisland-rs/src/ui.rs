@@ -338,10 +338,13 @@ const CTRL_TILE_GAP: f32 = 8.0;
 const CTRL_SLIDER_H: f32 = 34.0;
 const CTRL_SLIDER_GAP: f32 = 8.0;
 const CTRL_CARD_H: f32 = 82.0;
-/// Create 主题控制页精确铺满 252px 内容区：左右两栏共用 78px 行高 + 9px 行距（78×3+9×2=252）。
-/// 左栏为音量 / 亮度 / 代理卡，右栏为 WLAN+蓝牙 / 系统代理+TUN / 开机自启动。
-const CTRL_CREATE_ROW_H: f32 = 78.0;
-const CTRL_CREATE_GAP: f32 = 9.0;
+/// Create 主题控制页紧凑排布：左栏 42+8+42+10+84，右栏 56×3+9×2。
+const CTRL_CREATE_SLIDER_H: f32 = 42.0;
+const CTRL_CREATE_SLIDER_GAP: f32 = 8.0;
+const CTRL_CREATE_CARD_GAP: f32 = 10.0;
+const CTRL_CREATE_CARD_H: f32 = 84.0;
+const CTRL_CREATE_TILE_H: f32 = 56.0;
+const CTRL_CREATE_TILE_GAP: f32 = 9.0;
 const CTRL_SEG_W: f32 = 156.0;
 const CTRL_CARD_PAD_L: f32 = 14.0;
 const CTRL_CARD_PAD_R: f32 = 10.0;
@@ -363,27 +366,15 @@ fn controls_left_w(c: &Rect) -> f32 {
 pub fn controls_slider_rects_for(create: bool) -> (Rect, Rect) {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
-    if create {
-        (
-            Rect::new(c.x, c.y, w, CTRL_CREATE_ROW_H),
-            Rect::new(
-                c.x,
-                c.y + CTRL_CREATE_ROW_H + CTRL_CREATE_GAP,
-                w,
-                CTRL_CREATE_ROW_H,
-            ),
-        )
+    let (h, gap) = if create {
+        (CTRL_CREATE_SLIDER_H, CTRL_CREATE_SLIDER_GAP)
     } else {
-        (
-            Rect::new(c.x, c.y, w, CTRL_SLIDER_H),
-            Rect::new(
-                c.x,
-                c.y + CTRL_SLIDER_H + CTRL_SLIDER_GAP,
-                w,
-                CTRL_SLIDER_H,
-            ),
-        )
-    }
+        (CTRL_SLIDER_H, CTRL_SLIDER_GAP)
+    };
+    (
+        Rect::new(c.x, c.y, w, h),
+        Rect::new(c.x, c.y + h + gap, w, h),
+    )
 }
 
 /// 代理卡片（左侧滑块下方）：客户端名 + 速率 + 打开按钮 / 模式分段 + 节点胶囊。
@@ -391,20 +382,14 @@ fn controls_card_rect_for(create: bool) -> Rect {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
     if create {
-        let y = c.y + (CTRL_CREATE_ROW_H + CTRL_CREATE_GAP) * 2.0;
-        Rect::new(c.x, y, w, CTRL_CREATE_ROW_H)
+        let y = c.y
+            + CTRL_CREATE_SLIDER_H * 2.0
+            + CTRL_CREATE_SLIDER_GAP
+            + CTRL_CREATE_CARD_GAP;
+        Rect::new(c.x, y, w, CTRL_CREATE_CARD_H)
     } else {
         let y = c.y + (CTRL_SLIDER_H + CTRL_SLIDER_GAP) * 2.0;
         Rect::new(c.x, y, w, CTRL_CARD_H)
-    }
-}
-
-fn controls_card_pad_y(create: bool) -> f32 {
-    if create {
-        // 8 + 28 + 6 + 28 + 8 = 78，正好与左右两栏的行高对齐。
-        8.0
-    } else {
-        CTRL_CARD_PAD_Y
     }
 }
 
@@ -413,7 +398,7 @@ fn controls_seg_rect_for(create: bool) -> Rect {
     let card = controls_card_rect_for(create);
     Rect::new(
         card.x + CTRL_CARD_PAD_L,
-        card.y + controls_card_pad_y(create) + CTRL_ROW1_H + CTRL_ROW_GAP,
+        card.y + CTRL_CARD_PAD_Y + CTRL_ROW1_H + CTRL_ROW_GAP,
         CTRL_SEG_W,
         CTRL_ROW2_H,
     )
@@ -423,7 +408,7 @@ fn controls_open_rect_for(create: bool) -> Rect {
     let card = controls_card_rect_for(create);
     Rect::new(
         card.x + card.w - CTRL_CARD_PAD_R - CTRL_ROW1_H,
-        card.y + controls_card_pad_y(create),
+        card.y + CTRL_CARD_PAD_Y,
         CTRL_ROW1_H,
         CTRL_ROW1_H,
     )
@@ -468,12 +453,11 @@ fn controls_node_rect_for(create: bool, controls: &ControlsState) -> Rect {
 }
 
 /// 右侧磁贴网格：WLAN / 蓝牙 / 系统代理 / TUN 模式 + 整行「开机自启动」。
-/// Create 用 56px 高磁贴与 9px 间距把整列铺满内容区，和左栏上下边缘对齐。
 fn controls_tile_rects_for(create: bool) -> (Rect, Rect, Rect, Rect, Rect) {
     let c = controls_content_rect();
     let grid_x = c.x + c.w - CTRL_TILE_W;
     let (th, gap) = if create {
-        (CTRL_CREATE_ROW_H, CTRL_CREATE_GAP)
+        (CTRL_CREATE_TILE_H, CTRL_CREATE_TILE_GAP)
     } else {
         (CTRL_TILE_H, CTRL_TILE_GAP)
     };
@@ -5313,7 +5297,7 @@ fn paint_home(
         let create = p.theme == ThemeKind::Create;
         let card = controls_card_rect_for(create);
         p.card_rect(card, false, if create { 6.0 } else { 18.0 });
-        let row1_y = card.y + controls_card_pad_y(create);
+        let row1_y = card.y + CTRL_CARD_PAD_Y;
         let open_r = controls_open_rect_for(create);
         let client = if controls.clash_client.is_empty() {
             "代理客户端"
@@ -5785,7 +5769,7 @@ fn draw_control_slider(
     let create = p.theme == ThemeKind::Create;
     if create {
         // Create：冷钢槽 + 紫铜平涂填充 + 1px 深笔描边，无发光/渐变
-        p.rect_border(r, CR_STEEL, 5.0, CR_OUTLINE, 1.0);
+        p.rect_border(r, CR_STEEL, 4.0, CR_OUTLINE, 1.0);
         let mut fill_right = r.x;
         if v > 0.001 && available {
             let fw = (r.w * v).max(r.h).min(r.w);
@@ -5793,16 +5777,16 @@ fn draw_control_slider(
             p.rect(
                 Rect::new(r.x + 1.0, r.y + 1.0, (fw - 2.0).max(0.0), r.h - 2.0),
                 CR_COPPER_LIGHT,
-                4.0,
+                3.0,
             );
             p.rect(
-                Rect::new(r.x + 8.0, r.y + 5.0, (fw - 16.0).max(0.0), 1.0),
+                Rect::new(r.x + r.h * 0.5, r.y + 4.0, (fw - r.h).max(0.0), 1.0),
                 with_a(CR_CREAM, 110),
                 0.5,
             );
         }
-        let icon_cx = r.x + 26.0;
-        let on_fill = fill_right >= icon_cx + 8.0;
+        let icon_cx = r.x + r.h * 0.55;
+        let on_fill = fill_right >= icon_cx + 5.0;
         let icon_col = if !available {
             with_a(CR_INK2, 130)
         } else if on_fill {
@@ -5810,7 +5794,7 @@ fn draw_control_slider(
         } else {
             CR_INK
         };
-        p.icon(glyph, icon_cx, r.cy(), 20.0, icon_col);
+        p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
         let label_col = if !available {
             with_a(CR_INK2, 150)
         } else if v > 0.9 {
@@ -5820,13 +5804,13 @@ fn draw_control_slider(
         };
         p.text(
             label,
-            r.x + r.w - 18.0,
-            r.y + (r.h - 18.0) * 0.5 - 0.5,
-            13.5,
-            18.0,
+            r.x + r.w - 15.0,
+            r.y + (r.h - 16.0) * 0.5 - 0.5,
+            11.5,
+            16.0,
             true,
             label_col,
-            110.0,
+            90.0,
             2,
         );
         return;
@@ -5916,20 +5900,9 @@ fn draw_control_tile(
                 0.8,
             );
         }
-        // Create 78px 行高：窄磁贴图标居左上、名称与设备信息分两行；
-        // 整行宽的「开机自启动」改为图标在左、两行文字在右的横向布局。
-        let wide = r.w > 180.0;
-        let d = 32.0;
-        let circle = Rect::new(
-            r.x + 11.0,
-            if wide {
-                r.y + (r.h - d) * 0.5
-            } else {
-                r.y + 11.0
-            },
-            d,
-            d,
-        );
+        // 图标缩到 26px 放左上角，把下半行整行留给设备名称（SSID / 蓝牙设备名）
+        let d = 26.0;
+        let circle = Rect::new(r.x + 9.0, r.y + 6.0, d, d);
         let t = on_spring.clamp(0.0, 1.0);
         let col = if t > 0.5 { CR_COPPER_LIGHT } else { CR_STEEL };
         p.rect_border(circle, col, d * 0.42, CR_OUTLINE, 1.0);
@@ -5937,7 +5910,7 @@ fn draw_control_tile(
             glyph,
             circle.cx(),
             circle.cy(),
-            16.0,
+            13.5,
             if t > 0.5 {
                 CR_CREAM
             } else if enabled {
@@ -5946,53 +5919,22 @@ fn draw_control_tile(
                 with_a(CR_INK2, 140)
             },
         );
-        let tx = circle.x + circle.w + 9.0;
-        let tw = (r.x + r.w - 11.0 - tx).max(20.0);
+        let tx = circle.x + circle.w + 8.0;
+        let tw = (r.x + r.w - 7.0 - tx).max(20.0);
         let a: u8 = if enabled { 255 } else { 130 };
-        if wide {
-            p.text(
-                title,
-                tx,
-                r.y + 20.0,
-                14.0,
-                20.0,
-                true,
-                with_a(CR_INK, a),
-                tw,
-                0,
-            );
-            let sub_txt = if estimate_text_width(sub, 12.0) > tw {
-                truncate_to_width(sub, 12.0, tw)
-            } else {
-                sub.to_string()
-            };
-            p.text(
-                &sub_txt,
-                tx,
-                r.y + 41.0,
-                12.0,
-                16.0,
-                false,
-                with_a(CR_INK2, a),
-                tw,
-                0,
-            );
-            p.hit(r, action);
-            return;
-        }
         p.text(
             title,
             tx,
-            r.y + 15.0,
-            13.5,
-            20.0,
+            r.y + 8.5,
+            12.5,
+            17.0,
             true,
             with_a(CR_INK, a),
             tw,
             0,
         );
-        let sub_w = (r.w - 24.0).max(24.0);
-        let sub_size: f32 = if estimate_text_width(sub, 11.5) > sub_w { 10.5 } else { 11.5 };
+        let sub_w = (r.w - 20.0).max(24.0);
+        let sub_size: f32 = if estimate_text_width(sub, 11.0) > sub_w { 10.0 } else { 11.0 };
         let sub_txt = if estimate_text_width(sub, sub_size) > sub_w {
             truncate_to_width(sub, sub_size, sub_w)
         } else {
@@ -6000,10 +5942,10 @@ fn draw_control_tile(
         };
         p.text(
             &sub_txt,
-            r.x + 12.0,
-            r.y + 50.0,
+            r.x + 10.0,
+            r.y + 33.0,
             sub_size,
-            16.0,
+            15.0,
             false,
             with_a(CR_INK2, a),
             sub_w,
