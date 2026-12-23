@@ -2,7 +2,7 @@
 
 仓库地址：<https://github.com/null1210/wisland>
 
-本仓库同时包含旧 Python 版（根目录）和 **Rust 原生版（`wisland-rs/`）**。如果要安装的是 Rust 原生灵动岛，请以本说明为准，**不要运行根目录的 Python `setup.bat`**。
+本仓库为 **Wisland Rust 原生版（`wisland-rs/`）**，请按本说明安装。
 
 ## 一句话安装
 
@@ -47,9 +47,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Destination "
 
 当用户说「将 `https://github.com/null1210/wisland` 上的项目安装到 `D:/某目录` 并且创建快捷方式」时：
 
-1. 这是 Windows Rust 原生灵动岛项目，不是根目录的 Python 版；
+1. 这是 Windows Rust 原生灵动岛项目；
 2. 将仓库克隆（或下载 `https://github.com/null1210/wisland/archive/refs/heads/main.zip` 并解压）到临时目录；
 3. 在仓库根目录运行：
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Destination "<用户指定目录>"`
 4. 确认脚本输出 `Installed:`、`Shortcut:` 且退出码为 0；如果下载 Release 失败，按上一节保留仓库源码让脚本走 Cargo 编译兜底；
-5. 不要自行运行 `setup.bat`（那是 Python 版），也不要覆盖用户已有的 `data\`。
+5. 不要覆盖用户已有的 `data\`。

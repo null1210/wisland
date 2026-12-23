@@ -19,7 +19,6 @@
 
 ## 第三方组件与数据致谢
 
-- **YishengTranslator-White**：实时字幕与单词本流水线移植自 <https://github.com/kayson-39/YishengTranslator-White>，MIT License，Copyright (c) 2026 kayson-39；许可全文见 [wisland/live/LICENSE-YishengTranslator.txt](wisland/live/LICENSE-YishengTranslator.txt)。
 - **SenseVoice**：多语言语音识别模型。
 - **AreaCity-JsSpider-StatsGov**：中国省市区县三级中心坐标索引提取自 <https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov> 的开源数据（版本 2025.251231.260403，仅保留名称、层级与中心点）。
 
