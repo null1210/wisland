@@ -713,6 +713,9 @@ const MUSIC_MAX_W: f32 = 880.0;
 /// Create 收起态音乐胶囊更紧凑的宽度区间（不含右侧天气栏），歌词过长时缩小字号完整显示。
 const MUSIC_MIN_W_CREATE: f32 = 250.0;
 const MUSIC_MAX_W_CREATE: f32 = 340.0;
+/// 收起态音乐/下载/消息右侧沿用与空闲车票一致的天气+日期两行文案（不再只放天气图标）。
+const WEATHER_INFO_W: f32 = 76.0;
+const WEATHER_INFO_PAD: f32 = 16.0;
 const MUSIC_FONT: f32 = 13.0;
 const MUSIC_TEXT_PAD: f32 = 24.0;
 
@@ -3022,7 +3025,7 @@ impl Ui {
                         );
                     }
                 }
-                self.paint_compact_weather_icon(&mut p, base_row);
+                self.paint_compact_weather_info(&mut p, base_row);
             }
             CompactMode::Music => {
                 self.paint_compact_music(&mut p, &base_row, now, media, lyrics, cover);
@@ -3389,24 +3392,52 @@ impl Ui {
         }
     }
 
-    /// 收起态横向主岛右侧天气区域的宽度：右侧留白 + 24px 像素图标 + 左侧间距，
-    /// 遇到炎热/大雾时再加上图标左移的避让距离。消息/音乐/下载态都靠它把天气图标接在右侧。
+    /// 收起态横向主岛右侧天气信息区的宽度：空闲车票与音乐/下载/消息共用同一块天气+日期文案区，
+/// 遇到炎热/大雾时让出特效距离。消息/音乐/下载态都靠它把天气信息接在右侧。
     fn compact_weather_slot(&self) -> f32 {
         if self.theme != ThemeKind::Create || self.is_side_edge() {
             return 0.0;
         }
-        37.0 + self.weather_icon_shift()
+        WEATHER_INFO_W + WEATHER_INFO_PAD + self.weather_icon_shift()
     }
 
-    /// 横向收起态右侧的天气图标：始终贴在所属行最右侧，炎热/大雾时自动给特效让位。
-    fn paint_compact_weather_icon(&self, p: &mut Painter, row: Rect) {
+    /// 收起态音乐/下载/消息右侧的天气+日期两行文案（与空闲车票右侧保持同一套信息）。
+    fn paint_compact_weather_info(&self, p: &mut Painter, row: Rect) {
         if self.is_side_edge() || self.theme != ThemeKind::Create {
             return;
         }
-        let size = 24.0;
-        let x = row.x + row.w - size - 7.0 - self.weather_icon_shift();
-        let y = row.y + (row.h - size) * 0.5;
-        paint_weather_icon(p, x, y, size, self.weather_icon_kind());
+        let weather = self.weather_display_text();
+        let (_, _, mo, day, wd) = local_time_parts();
+        let date = compact_date_label(local_year_short(), mo, day, wd);
+        let right = row.x + row.w - 8.0 - self.weather_icon_shift();
+        let cx = right - WEATHER_INFO_W * 0.5;
+        let wsize = if estimate_text_width(&weather, 11.0) > WEATHER_INFO_W {
+            9.2
+        } else {
+            11.0
+        };
+        p.text(
+            weather,
+            cx,
+            row.y + 2.5,
+            wsize,
+            15.5,
+            true,
+            TEXT,
+            WEATHER_INFO_W,
+            1,
+        );
+        p.text(
+            date,
+            cx,
+            row.y + 17.5,
+            8.8,
+            12.5,
+            false,
+            TEXT2,
+            WEATHER_INFO_W,
+            1,
+        );
     }
 
     fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
@@ -3808,7 +3839,7 @@ impl Ui {
         }
         if !stacked {
             // 单行消息：右侧同样接出天气图标（与空闲车票右侧一致）
-            self.paint_compact_weather_icon(
+            self.paint_compact_weather_info(
                 p,
                 Rect::new(body.x, header_y, body.w, COMPACT_H.min(body.h).max(1.0)),
             );
@@ -4242,7 +4273,7 @@ fn paint_compact_music(
         // 右侧追加天气图标栏：原有封面/歌词/律动条/播放键整体保持原布局，天气图标接在最右侧
         let content_w = (body.w - self.compact_weather_slot()).max(1.0);
         let content_right = body.x + content_w;
-        self.paint_compact_weather_icon(p, *body);
+        self.paint_compact_weather_info(p, *body);
 
         // 右侧播放 / 暂停键（位于天气图标栏左侧）
         let pr = Rect::new(content_right - 36.0, cy - 14.0, 28.0, 28.0);
@@ -7072,14 +7103,17 @@ mod tests {
         assert!(body.w > COMPACT_W + 20.0, "音乐胶囊应加宽出右侧天气栏");
         assert!(!ui.show_split_clock, "放歌收起态不再额外叠加时间存根");
         assert!(
-            scene
-                .shapes
-                .iter()
-                .any(|s| s.rect[0] >= body.x + body.w - 34.0),
-            "音乐态右侧应有天气图标色块"
+            scene.texts.iter().any(|t| t.text == "测试区 小雨"),
+            "音乐态右侧应显示天气文案"
+        );
+        let (_, _, mo, day, wd) = local_time_parts();
+        let expected_date = compact_date_label(local_year_short(), mo, day, wd);
+        assert!(
+            scene.texts.iter().any(|t| t.text == expected_date),
+            "音乐态右侧应完整显示日期"
         );
 
-        // 新消息状态（无媒体）：天气特效保留，右侧仍接天气图标，消息正文留在图标左侧
+        // 新消息状态（无媒体）：天气特效保留，右侧显示与空闲车票一致的天气+日期文案
         ui.set_compact_view(CompactView::Clock);
         let plain_media = MediaSnapshot::default();
         ui.on_wechat_message(
@@ -7122,11 +7156,14 @@ mod tests {
         assert!(body.w > MSG_COMPACT_W + 20.0, "消息态应加宽出右侧天气栏");
         assert!(!ui.show_split_clock, "消息预览收起态不再额外叠加时间存根");
         assert!(
-            scene
-                .shapes
-                .iter()
-                .any(|s| s.rect[0] >= body.x + body.w - 34.0),
-            "消息态右侧应有天气图标色块"
+            scene.texts.iter().any(|t| t.text == "测试区 小雨"),
+            "消息态右侧应显示天气文案"
+        );
+        let (_, _, mo, day, wd) = local_time_parts();
+        let expected_date = compact_date_label(local_year_short(), mo, day, wd);
+        assert!(
+            scene.texts.iter().any(|t| t.text == expected_date),
+            "消息态右侧应完整显示日期"
         );
     }
 
