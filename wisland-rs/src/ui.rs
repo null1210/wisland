@@ -338,15 +338,15 @@ const CTRL_TILE_GAP: f32 = 8.0;
 const CTRL_SLIDER_H: f32 = 34.0;
 const CTRL_SLIDER_GAP: f32 = 8.0;
 const CTRL_CARD_H: f32 = 82.0;
-/// Create 主题控制页紧凑排布：左右两栏块高均为 208，在 252 内容区内上下各留 22。
-/// 左栏 42+20+42+20+84，右栏 56+20+56+20+56。
+/// Create 主题控制页紧凑排布：左右两栏块高均为 186，在 252 内容区内上下各留 33。
+/// 左栏 42+8+42+10+84，右栏 56+9+56+9+56。
 const CTRL_CREATE_SLIDER_H: f32 = 42.0;
-const CTRL_CREATE_SLIDER_GAP: f32 = 20.0;
-const CTRL_CREATE_CARD_GAP: f32 = 20.0;
+const CTRL_CREATE_SLIDER_GAP: f32 = 8.0;
+const CTRL_CREATE_CARD_GAP: f32 = 10.0;
 const CTRL_CREATE_CARD_H: f32 = 84.0;
 const CTRL_CREATE_TILE_H: f32 = 56.0;
-const CTRL_CREATE_TILE_GAP: f32 = 20.0;
-const CTRL_CREATE_PAD_Y: f32 = 22.0;
+const CTRL_CREATE_TILE_GAP: f32 = 9.0;
+const CTRL_CREATE_PAD_Y: f32 = 33.0;
 const CTRL_SEG_W: f32 = 156.0;
 const CTRL_CARD_PAD_L: f32 = 14.0;
 const CTRL_CARD_PAD_R: f32 = 10.0;
