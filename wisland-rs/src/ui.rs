@@ -311,6 +311,7 @@ pub enum Action {
     ClashMode(u8),
     ClashOpenApp,
     ClashNodeMenu,
+    ClashMenuClose,
     ClashPickNode(usize),
     ClashTestDelay,
 }
@@ -856,21 +857,9 @@ fn controls_tile_rects_for(create: bool) -> (Rect, Rect, Rect, Rect, Rect) {
 }
 
 /// 节点选择浮层：像旧版 QMenu 一样弹在灵动岛上方，最多显示 5 行、滚轮滚动。
+/// 节点选择面板内嵌在控制页内容区（与「捕获设置」同一网格与高度），每页 5 行。
 const CLASH_MENU_ROWS: usize = 5;
-const CLASH_MENU_ROW_H: f32 = 30.0;
-const CLASH_MENU_H: f32 = 8.0 + CLASH_MENU_ROWS as f32 * CLASH_MENU_ROW_H + 9.0 + CLASH_MENU_ROW_H + 8.0;
-
-fn clash_menu_rect_for(rows: usize) -> Rect {
-    let rows = rows.clamp(1, CLASH_MENU_ROWS);
-    let h = 8.0 + rows as f32 * CLASH_MENU_ROW_H + 9.0 + CLASH_MENU_ROW_H + 8.0;
-    // 面板顶部 = WIN_H - 318；浮层悬在面板上方 8px，与旧版弹出菜单一致不遮挡控制页
-    Rect::new(PANEL_X + 150.0, WIN_H - 318.0 - h - 8.0, 340.0, h)
-}
-
-/// 浮层最大包围盒（用于交互区与悬停留驻判定）。
-fn clash_menu_zone() -> Rect {
-    Rect::new(PANEL_X + 146.0, WIN_H - 318.0 - CLASH_MENU_H - 14.0, 348.0, CLASH_MENU_H + 14.0)
-}
+const CLASH_MENU_ROW_STEP: f32 = 34.0;
 
 /// 旧版 fmt_bytes(n, True) 同款速率格式：0B/s、12.3K/s、1.5M/s。
 fn fmt_rate(v: f64) -> String {
@@ -1650,20 +1639,6 @@ impl Ui {
         home_media_rect().shift(dx, dy + HOME_LAYOUT_SHIFT)
     }
 
-    /// 节点浮层实际占据的区域（顶边吸附时浮层改到面板下方）。
-    fn node_menu_zone_actual(&self) -> Rect {
-        let z = clash_menu_zone();
-        let (dx, dy) = self.content_offset();
-        let mut r = z.shift(dx, dy);
-        if r.y < 4.0 {
-            let ph = panel_h_for(Page::Controls, self.stash_has_items);
-            let (_, py) = self.panel_origin_for_h(ph);
-            let want = py + ph + 8.0;
-            r.y = want;
-        }
-        r
-    }
-
     /// 本体几何：综合边吸附、回弹挤压、展开时的沿边夹紧与自由拖动。
     fn body_geom(&self, target_h: f32) -> Rect {
         let base_w = self.sw.x.max(1.0);
@@ -1846,17 +1821,8 @@ impl Ui {
 
     pub fn interactive_rect(&self) -> Rect {
         if self.expanded_target {
-            let panel = self.expanded_stamp_target_rect().inflate(6.0);
-            if self.node_menu_open {
-                // 浮层位于面板上方（顶边吸附时在下方），需要一并纳入可点击区域
-                let mz = self.node_menu_zone_actual();
-                let x0 = panel.x.min(mz.x);
-                let y0 = panel.y.min(mz.y);
-                let x1 = (panel.x + panel.w).max(mz.x + mz.w);
-                let y1 = (panel.y + panel.h).max(mz.y + mz.h);
-                return Rect::new(x0, y0, x1 - x0, y1 - y0);
-            }
-            panel
+            // 节点菜单内嵌在主面板内，不再向外扩展交互区或触发点击穿透
+            self.expanded_stamp_target_rect().inflate(6.0)
         } else {
             // 收起态 / 小箱子打开 / 微信预览 / 拖动：本体矩形（含展开的箱体弹簧）外扩一点
             let base = self.body_rect();
@@ -1988,6 +1954,9 @@ impl Ui {
         }
         let max_scroll = total.saturating_sub(CLASH_MENU_ROWS);
         self.node_menu_scroll = selected.unwrap_or(0).min(max_scroll);
+        self.capture_settings_open = false;
+        self.leave_since = None;
+        self.menu_grace_until = None;
         self.node_menu_open = true;
     }
 
@@ -2393,17 +2362,12 @@ impl Ui {
             self.leave_since = None;
         } else { if self.expanded_target {
             let zone = self.expanded_stamp_target_rect().inflate(10.0);
-            let menu_zone = self.node_menu_zone_actual();
             let grace = self
                 .menu_grace_until
                 .map(|t| now < t)
                 .unwrap_or(false);
             let inside = cursor_local
-                .map(|(x, y)| {
-                    zone.contains(x, y)
-                        || (self.node_menu_open && menu_zone.contains(x, y))
-                        || grace
-                })
+                .map(|(x, y)| zone.contains(x, y) || grace)
                 .unwrap_or(false);
             if inside {
                 self.leave_since = None;
@@ -5987,6 +5951,10 @@ fn paint_home(
     }
 
     fn paint_controls(&self, p: &mut Painter, panel: Rect, controls: &ControlsState) {
+        if self.node_menu_open {
+            self.paint_clash_menu(p, panel, controls);
+            return;
+        }
         if self.capture_settings_open {
             self.paint_capture_settings(p, panel);
             return;
@@ -6144,10 +6112,6 @@ fn paint_home(
 
         // 左侧下方：代理状态卡（客户端 / 实时速率 / 模式分段 / 当前加速地区节点与延迟）
         self.paint_clash_card(p, controls);
-        // 节点选择浮层最后绘制，命中区优先
-        if self.node_menu_open {
-            self.paint_clash_menu(p, controls);
-        }
     }
 
     /// 控制页“捕获设置”浮层：替换控制页内容区，分「截图 / 录制 / 滤镜 / 输出」四页；
@@ -6759,159 +6723,136 @@ fn paint_home(
         p.hit(node_r, Action::ClashNodeMenu);
     }
 
-    fn paint_clash_menu(&self, p: &mut Painter, controls: &ControlsState) {
+    /// 节点选择内嵌面板：直接替换控制页内容区（与「捕获设置」同一 616×252 网格），
+    /// 不超出车票主边框，因此鼠标从列表任何位置移动都不会离开灵动岛悬停判定区。
+    fn paint_clash_menu(&self, p: &mut Painter, panel: Rect, controls: &ControlsState) {
         let total = controls.clash_nodes.len().min(60);
         if total == 0 {
             return;
         }
-        let rows = total.min(CLASH_MENU_ROWS);
+        let c = content_rect(panel);
+        p.text("选择节点", c.x, c.y, 15.5, 22.0, true, CR_INK, 110.0, 0);
+        p.text(
+            format!("共 {} 个节点", total),
+            c.x + 88.0,
+            c.y + 4.0,
+            11.0,
+            16.0,
+            false,
+            CR_INK2,
+            120.0,
+            0,
+        );
+        let close_r = Rect::new(c.x + c.w - 58.0, c.y + 2.0, 58.0, 24.0);
+        let delay_r = Rect::new(close_r.x - 8.0 - 88.0, c.y + 2.0, 88.0, 24.0);
+        p.button(delay_r, "测试延迟", Action::ClashTestDelay, false);
+        p.button(close_r, "关闭", Action::ClashMenuClose, false);
+
+        // 主体卡片：与捕获设置完全相同的高度（252 - 32 - 8 - 26 = 186）
+        let body = Rect::new(c.x, c.y + 32.0, c.w, (c.h - 32.0 - 8.0 - 26.0).max(140.0));
+        p.card_rect(body, false, { 0.0 });
+
         let max_scroll = total.saturating_sub(CLASH_MENU_ROWS);
         let scroll = self.node_menu_scroll.min(max_scroll);
-        let menu = clash_menu_rect_for(rows);
-        // 顶边吸附时菜单原本在面板上方会跑出屏幕，改放到面板下方；并防止面板靠上时溢出顶边
-        let actual_y = menu.y + p.oy;
-        let mut extra_y = 0.0;
-        if actual_y < 4.0 {
-            let ph = panel_h_for(Page::Controls, self.stash_has_items);
-            let (_, py) = self.panel_origin_for_h(ph);
-            extra_y = (py + ph + 8.0) - actual_y;
-            p.oy += extra_y;
-        }
-        // 深色浮层底上保持浅色字，不参与背景自适应墨色翻转
-        let saved_lums = p.ink_lums;
-        p.ink_lums = None;
-        
-        {
-            // Create：奶油羊皮纸浮层 + 1px 深描边 + 内侧细线，纯平涂无渐变
-            p.rect_border(menu, CR_CREAM, 8.0, CR_OUTLINE, 1.0);
-            p.rect_border(
-                Rect::new(menu.x + 3.0, menu.y + 3.0, menu.w - 6.0, menu.h - 6.0),
-                CR_CREAM,
-                6.0,
-                with_a(CR_COPPER, 160),
-                0.8,
-            );
-        }
-        let row_w = menu.w - 16.0;
-        let dur_radius = { 4.0 };
+        let rows = total.min(CLASH_MENU_ROWS);
+        let row_x = body.x + 12.0;
+        let row_w = body.w - 40.0;
         for r in 0..rows {
             let idx = scroll + r;
             let Some(name) = controls.clash_nodes.get(idx) else {
                 break;
             };
             let rr = Rect::new(
-                menu.x + 8.0,
-                menu.y + 8.0 + r as f32 * CLASH_MENU_ROW_H,
+                row_x,
+                body.y + 8.0 + r as f32 * CLASH_MENU_ROW_STEP + 1.0,
                 row_w,
-                CLASH_MENU_ROW_H,
+                CLASH_MENU_ROW_STEP - 3.0,
             );
             let act = Action::ClashPickNode(idx);
             let is_cur = *name == controls.clash_node;
-            if p.hover == Some(act) {
-                p.rect(
-                    rr,
-                    {
-                        with_a(CR_COPPER_LIGHT, 55)
-                    },
-                    dur_radius,
-                );
-            } else { if is_cur {
-                p.rect(
-                    rr,
-                    {
-                        with_a(CR_COPPER_LIGHT, 95)
-                    },
-                    dur_radius,
-                );
-            } }
-            let short = short_node(name);
-            let label = if let Some((prefix, _)) = name.split_once('@') {
-                format!("{short}    {prefix}")
+            let hovered = p.hover == Some(act);
+            if is_cur {
+                p.px_box(rr, CR_BRASS_PALE, CR_CREAM, CR_PARCH_DK, CR_OUTLINE);
+                p.rect(Rect::new(rr.x, rr.y, 3.0, rr.h), CR_COPPER, 0.0);
+            } else if hovered {
+                p.px_box(rr, CR_PAPER_LIGHT, CR_CREAM, CR_PARCH_SH, CR_COPPER);
             } else {
-                short
-            };
+                p.rect_border(rr, CR_PAPER_LIGHT, 0.0, with_a(CR_COPPER, 95), 1.0);
+            }
+
             if is_cur {
                 p.icon(
                     "\u{E73E}",
-                    rr.x + 18.0,
+                    rr.x + 15.0,
                     rr.cy(),
-                    11.0,
+                    12.0,
                     { CR_COPPER },
                 );
             }
+            // 单行文字严格限制在 max_w 内，防止 cosmic-text 折行叠到下一行
+            let max_label_w = (rr.w - 44.0).max(40.0);
+            let mut chars: Vec<char> = short_node(name).chars().collect();
+            while chars.len() > 4 {
+                let cur: String = chars.iter().collect();
+                if estimate_text_width(&cur, 12.0) <= max_label_w {
+                    break;
+                }
+                chars.pop();
+            }
+            let label: String = chars.into_iter().collect();
             p.text(
                 label,
-                rr.x + 32.0,
+                rr.x + 28.0,
                 rr.y,
                 12.0,
                 rr.h,
-                is_cur,
-                { CR_INK },
-                (rr.w - 44.0).max(20.0),
+                is_cur || hovered,
+                CR_INK,
+                max_label_w,
                 0,
             );
             p.hit(rr, act);
         }
-        let sep_y = menu.y + 8.0 + rows as f32 * CLASH_MENU_ROW_H + 4.0;
-        p.rect(
-            Rect::new(menu.x + 12.0, sep_y, menu.w - 24.0, 1.0),
-            {
-                with_a(CR_COPPER, 90)
-            },
-            0.5,
-        );
-        let fr = Rect::new(
-            menu.x + 8.0,
-            sep_y + 5.0,
-            row_w,
-            CLASH_MENU_ROW_H,
-        );
-        let footer_hover = p.hover == Some(Action::ClashTestDelay);
-        if footer_hover {
-            p.rect(
-                fr,
-                {
-                    with_a(CR_COPPER_LIGHT, 55)
-                },
-                dur_radius,
+
+        if max_scroll > 0 {
+            let sb = Rect::new(body.x + body.w - 16.0, body.y + 10.0, 8.0, body.h - 20.0);
+            p.rect_border(sb, CR_PARCH_SH, 0.0, CR_OUTLINE, 1.0);
+            let thumb_h = (sb.h * rows as f32 / total as f32).max(20.0);
+            let thumb_y = sb.y + (sb.h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
+            p.px_box(
+                Rect::new(sb.x, thumb_y, sb.w, thumb_h),
+                CR_BRASS,
+                CR_BRASS_HI,
+                CR_BRASS_DARK,
+                CR_OUTLINE,
             );
         }
+
+        // 底部提示与范围（与捕获设置底部提示同一行）
+        let footer_y = body.y + body.h + 8.0;
+        let hint = if max_scroll > 0 {
+            "滚轮翻页 · 点击节点立即切换"
+        } else {
+            "点击节点立即切换 · 点关闭或 Tab 收起列表"
+        };
+        p.text(hint, c.x + 2.0, footer_y + 5.0, 11.0, 18.0, false, CR_INK2, c.w - 160.0, 0);
+        let range_txt = if max_scroll > 0 {
+            let end = (scroll + rows).min(total);
+            format!("{}-{} / {}", scroll + 1, end, total)
+        } else {
+            format!("共 {} 项", total)
+        };
         p.text(
-            "测试当前节点延迟",
-            fr.x + 32.0,
-            fr.y,
-            12.0,
-            fr.h,
+            range_txt,
+            c.x + c.w - 2.0,
+            footer_y + 6.0,
+            11.0,
+            16.0,
             false,
-            { CR_INK },
-            (fr.w - 44.0).max(20.0),
-            0,
+            CR_INK2,
+            140.0,
+            2,
         );
-        p.hit(fr, Action::ClashTestDelay);
-        if total > CLASH_MENU_ROWS {
-            let track_x = menu.x + menu.w - 6.0;
-            let track_y = menu.y + 10.0;
-            let track_h = rows as f32 * CLASH_MENU_ROW_H - 4.0;
-            p.rect(
-                Rect::new(track_x, track_y, 2.0, track_h),
-                {
-                    with_a(CR_COPPER, 55)
-                },
-                1.0,
-            );
-            let thumb_h = (track_h * rows as f32 / total as f32).max(16.0);
-            let thumb_y = track_y
-                + (track_h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
-            p.rect(
-                Rect::new(track_x, thumb_y, 2.0, thumb_h),
-                {
-                    CR_COPPER
-                },
-                1.0,
-            );
-        }
-        p.oy -= extra_y;
-        p.ink_lums = saved_lums;
     }
 
     fn paint_settings(&self, p: &mut Painter, panel: Rect) {
@@ -9776,6 +9717,99 @@ mod tests {
             for pg in 0..3usize {
                 ui.capture_scroll = pg;
                 audit(&mut ui, "capture sub");
+            }
+        }
+
+        // 内嵌节点选择面板：超长节点名也不允许折行超宽
+        let mut long_controls = controls.clone();
+        long_controls.clash_nodes = (0..20)
+            .map(|i| format!("2x专线-超长海外中继节点名称测试-{i}-abcdefgh@香港精品延迟优化线路标签"))
+            .collect();
+        long_controls.clash_node = long_controls.clash_nodes[0].clone();
+        ui.capture_settings_open = false;
+        ui.node_menu_open = true;
+        for sc in 0..3usize {
+            ui.node_menu_scroll = sc;
+            let scene = ui.build_scene(crate::model::now_unix(), &[], &[], 0.25, &[0.25; 24], 1.0, &media, None, None, &long_controls);
+            for t in &scene.texts {
+                if t.font == 1 { continue; }
+                let w = estimate_text_width(&t.text, t.size);
+                assert!(w <= t.max_w + 2.0, "节点菜单文本超宽会折行: {:?} est={:.1} max_w={:.1}", t.text, w, t.max_w);
+            }
+        }
+    }
+
+    #[test]
+    fn node_menu_embedded_in_panel_and_keeps_hover_on_all_edges() {
+        let media = MediaSnapshot::default();
+        let mut controls = ControlsState::default();
+        controls.clash_api = true;
+        controls.clash_nodes = (0..18).map(|i| format!("测试节点-{i}")).collect();
+        controls.clash_node = controls.clash_nodes[0].clone();
+
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            for along in [80.0, 450.0, 820.0] {
+                let mut ui = Ui::new(false);
+                ui.edge = edge;
+                ui.body_along = along;
+                ui.pinned = true; // 先展开到目标态再关闭 pinned 测真实悬停留驻
+                ui.set_page(Page::Controls);
+                let t0 = Instant::now();
+                let mut now = t0;
+                ui.tick(0.03, now, Some((450.0, 150.0)), &[], 0, &media, None, 0.0, &controls);
+                let panel_c = (ui.expanded_stamp_target_rect().cx(), ui.expanded_stamp_target_rect().cy());
+                ui.pinned = false;
+                for i in 0..80 {
+                    now = t0 + Duration::from_millis(60 + i * 30);
+                    ui.tick(0.03, now, Some(panel_c), &[], 0, &media, None, 0.0, &controls);
+                }
+                assert!(ui.expanded_target, "{edge:?} along={along} 未展开");
+
+                ui.toggle_node_menu(18, Some(0));
+                assert!(ui.node_menu_open);
+                let _ = ui.build_scene(crate::model::now_unix(), &[], &[], 0.25, &[0.25; 24], 1.0, &media, None, None, &controls);
+
+                let stamp = ui.expanded_stamp_target_rect();
+                let ir = ui.interactive_rect();
+                assert!(ir.contains(stamp.x, stamp.y) && ir.contains(stamp.x + stamp.w, stamp.y + stamp.h));
+
+                // 菜单里所有可点击矩形必须完整落在展开面板内，且位于 interactive_rect（不穿透）内
+                let menu_hits: Vec<(Rect, Action)> = ui
+                    .hits
+                    .iter()
+                    .filter(|(_, a)| matches!(a, Action::ClashPickNode(_) | Action::ClashTestDelay | Action::ClashMenuClose))
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    menu_hits.iter().filter(|(_, a)| matches!(a, Action::ClashPickNode(_))).count(),
+                    5,
+                    "{edge:?} along={along} 应显示 5 个节点行"
+                );
+                for (r, _) in &menu_hits {
+                    assert!(
+                        stamp.contains(r.x, r.y) && stamp.contains(r.x + r.w, r.y + r.h),
+                        "{edge:?} along={along} 菜单命中区超出主面板: {:?} vs {:?}",
+                        r,
+                        stamp
+                    );
+                    assert!(
+                        ir.contains(r.x, r.y) && ir.contains(r.x + r.w, r.y + r.h),
+                        "{edge:?} along={along} 菜单命中区不在交互区（会被点击穿透）: {:?} vs {:?}",
+                        r,
+                        ir
+                    );
+                }
+
+                // 鼠标停留在每个菜单项中心超过 1 秒也不收起、不关菜单、不累积 leave_since
+                for (r, _) in &menu_hits {
+                    for _ in 0..40 {
+                        now += Duration::from_millis(30);
+                        ui.tick(0.03, now, Some((r.cx(), r.cy())), &[], 0, &media, None, 0.0, &controls);
+                        assert!(ui.expanded_target, "{edge:?} 鼠标移到菜单项上导致收起");
+                        assert!(ui.node_menu_open, "{edge:?} 鼠标移到菜单项上导致菜单关闭");
+                    }
+                    assert!(ui.leave_since.is_none(), "{edge:?} 鼠标在菜单内仍在累计离开计时");
+                }
             }
         }
     }

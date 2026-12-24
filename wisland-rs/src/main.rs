@@ -449,6 +449,10 @@ impl App {
             Action::ClashOpenApp => {
                 st.controls.open_clash_app();
             }
+            Action::ClashMenuClose => {
+                st.ui.close_node_menu();
+                st.wants_redraw = true;
+            }
             Action::ClashNodeMenu => {
                 let total = st.controls_state.clash_nodes.len().min(60);
                 let selected = st
@@ -1134,7 +1138,12 @@ impl App {
         if st.ui.node_menu_visible() {
             if let Some(act) = st.ui.hit_test(lx, ly) {
                 match act {
-                    Action::ClashPickNode(_) | Action::ClashTestDelay => {
+                    Action::ClashPickNode(_) | Action::ClashTestDelay | Action::ClashMenuClose => {
+                        self.handle_action(el, act);
+                    }
+                    Action::Nav(_) => {
+                        // 底部 Tab 栏在面板内始终可见：单击直接切 Tab 并收起节点选择面板
+                        st.ui.close_node_menu();
                         self.handle_action(el, act);
                     }
                     _ => {
