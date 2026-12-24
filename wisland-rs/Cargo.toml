@@ -1,6 +1,6 @@
 [package]
 name = "wisland-rs"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Wisland - Create pixel ticket dynamic island for Windows"
 
