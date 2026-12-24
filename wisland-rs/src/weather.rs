@@ -14,7 +14,7 @@ const RETRY_SECS: u64 = 45;
 pub struct WeatherSnapshot {
     pub place: String,
     pub desc: String,
-    /// WMO weather_code，用于选择天气图标与雨雪效果
+    /// WMO weather_code，用于分类天气并挑选车票像素特效
     pub code: i64,
     /// 当前气温（摄氏度），用于判断炎热烧角效果
     pub temp_c: Option<f32>,

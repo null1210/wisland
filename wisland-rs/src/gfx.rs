@@ -851,7 +851,9 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     // 羊皮纸大底 #e4cca9、紫铜存根 #875a4d，天气像素动效全部保留并收在像素框内。
     if (u.extra.y > 0.5) {
         let cell = 2.0 * sc;
-        let be = floor(u.half / cell + 0.5) * cell;
+        // half 已由 glass_uniform_for 按「整格原点 + 整格数」对齐物理像素网格，直接作为格线基准；
+        // 收起态待机呼吸按 1 格（2px）整格改变 half，格线仍落在偶数物理像素上。
+        let be = u.half;
         let nx = i32(floor(2.0 * be.x / cell + 0.5));
         let ny = i32(floor(2.0 * be.y / cell + 0.5));
         let ix = i32(floor((p.x + be.x) / cell));
@@ -881,11 +883,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         let line_seg = is_seam_line && !hole_square && smoothstep(0.3, 0.8, u.seam.z) > 0.5;
 
         let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
-        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        let dark = vec3<f32>(69.0, 51.0, 44.0) / 255.0; // #45332c 暖炭褐外描边（比纯黑柔和，贴羊皮纸/紫铜都不过分刺眼）
         let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // #875a4d 存根紫铜
-        let copper_main = vec3<f32>(113.0, 74.0, 64.0) / 255.0; // #714a40 主票内框紫铜线
+        let copper_main = vec3<f32>(153.0, 116.0, 98.0) / 255.0; // #997462 主票内框柔和紫铜线
+        let stub_band = vec3<f32>(208.0, 168.0, 146.0) / 255.0; // #d0a892 存根内框柔和奶油线
         let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
-        let tear_ink = vec3<f32>(74.0, 45.0, 49.0) / 255.0; // #4a2d31 撕线深紫铜
+        let tear_ink = vec3<f32>(92.0, 60.0, 58.0) / 255.0; // #5c3c3a 撕线柔和深紫铜
 
         var in_stub = false;
         if (has_seam) {
@@ -907,7 +910,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 
         var col = select(paper, copper, in_stub);
         if (is_band) {
-            col = select(copper_main, cream, in_stub);
+            col = select(copper_main, stub_band, in_stub);
         }
         if (is_rim) {
             col = dark;
@@ -1180,7 +1183,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 
         // 天气像素动效绘制完成后重描内框细线、外框黑边与撕线齿孔，保证边框与打孔撕线始终利落不被雨雪盖住
         if (is_band) {
-            col = select(copper_main, cream, in_stub);
+            col = select(copper_main, stub_band, in_stub);
         }
         if (is_rim) {
             col = dark;
@@ -1536,17 +1539,19 @@ pub struct Renderer {
 }
 
 fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_backdrop: bool) -> GlassUniform {
-    // Create 像素票面的 2px 像素格必须与物理像素网格严格对齐：中心与半宽半高取 cell 整数倍，
-    // 消除亚像素中心把每格拆到 3 列物理像素产生的灰边；拼接缝按全局位置回算保持对齐边界。
+    // Create 像素票面的 2px 像素格必须与物理像素网格严格对齐：左上角（格线原点）与整格数量都取 cell 整数倍，
+    // 消除亚像素中心把每格拆到 3 列物理像素产生的灰边，同时允许收起态呼吸按 1 格（2px）整格改变票面高度；
+    // 拼接缝按全局位置回算保持对齐边界。
     let cell = 2.0 * scale;
     let qcell = |v: f32| (v / cell).round() * cell;
     let (cx, cy, hw, hh) = if g.solid {
-        (
-            qcell(g.cx * scale),
-            qcell(g.cy * scale),
-            qcell(g.half_w * scale),
-            qcell(g.half_h * scale),
-        )
+        let ox = qcell((g.cx - g.half_w) * scale);
+        let oy = qcell((g.cy - g.half_h) * scale);
+        let nx = ((2.0 * g.half_w * scale) / cell).round().max(1.0);
+        let ny = ((2.0 * g.half_h * scale) / cell).round().max(1.0);
+        let hw = nx * cell * 0.5;
+        let hh = ny * cell * 0.5;
+        (ox + hw, oy + hh, hw, hh)
     } else {
         (g.cx * scale, g.cy * scale, g.half_w * scale, g.half_h * scale)
     };

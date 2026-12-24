@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub const WIN_W: f32 = 900.0;
 pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
-/// Create 主题收起空闲态右侧主岛宽度（不含右侧天气图标避让）：比通用胶囊更紧凑。
+/// Create 主题收起空闲态右侧主岛宽度（不含天气特效让位）：比通用胶囊更紧凑。
 const COMPACT_W_CREATE: f32 = 136.0;
 pub const COMPACT_H: f32 = 48.0;
 const MSG_COMPACT_W: f32 = 348.0;
@@ -114,8 +114,6 @@ const CR_SLATE_LIGHT: [u8; 4] = [64, 64, 64, 255]; // #404040
 const CR_STEEL: [u8; 4] = [141, 143, 141, 255]; // #8d8f8d 冷钢
 const CR_TEAL: [u8; 4] = [47, 93, 98, 255]; // #2f5d62 深青点缀
 const CR_OUTLINE: [u8; 4] = [16, 12, 10, 255]; // #100c0a 1px 深色描边
-// 天气图标/天气特效补充色（仍收在 Create 低饱和硬边色块体系里）
-const CR_WEATHER_BLUE: [u8; 4] = [104, 132, 159, 255]; // #68849f 冷青蓝
 // 像素游戏风斜棱 / 凹槽平涂补充色（全不透明硬边，纳入色板防 create_map 二次映射）
 const CR_PARCH_SH: [u8; 4] = [206, 178, 136, 255]; // #ceb288 羊皮纸暗面 / 凹槽底
 const CR_PARCH_DK: [u8; 4] = [176, 146, 104, 255]; // #b09268 深羊皮纸阴影
@@ -207,7 +205,7 @@ fn create_map(c: [u8; 4]) -> [u8; 4] {
     c
 }
 
-/// 收起态天气图标形状
+/// 天气形状分类（图标字模已移除，仅用于挑选车票上的像素天气特效）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeatherIconKind {
     Clear,
@@ -1152,7 +1150,7 @@ const MUSIC_MAX_W: f32 = 880.0;
 /// Create 收起态音乐胶囊更紧凑的宽度区间（不含右侧天气栏），歌词过长时缩小字号完整显示。
 const MUSIC_MIN_W_CREATE: f32 = 250.0;
 const MUSIC_MAX_W_CREATE: f32 = 340.0;
-/// 收起态音乐/下载/消息右侧沿用与空闲车票一致的天气+日期两行文案（不再只放天气图标）。
+/// 收起态音乐/下载/消息右侧沿用与空闲车票一致的天气+日期两行文案（不放天气图标）。
 const WEATHER_INFO_W: f32 = 76.0;
 const WEATHER_INFO_PAD: f32 = 16.0;
 const MUSIC_FONT: f32 = 13.0;
@@ -1328,7 +1326,7 @@ fn home_lyric_scroll_target(rows: &[HomeLyricRow], idx: i32) -> f32 {
 
 /// 给定歌词文本，返回 (胶囊目标宽度, 字号)。
 /// 常见句保持 13px 并让胶囊随句子长度伸缩；超过胶囊上限的长句整体缩小字号，保证整句完整显示不省略。
-/// extra_chrome 为右侧追加内容（Create 收起态天气图标栏）预留的宽度，总宽仍不超过 MUSIC_MAX_W。
+/// extra_chrome 为右侧追加内容（Create 收起态右侧天气文字栏）预留的宽度，总宽仍不超过 MUSIC_MAX_W。
 fn music_lyric_layout_bounds(
     text: &str,
     extra_chrome: f32,
@@ -1508,10 +1506,16 @@ pub struct Ui {
     pub weather_desc: String,
     pub weather_code: Option<i64>,
     pub weather_temp: Option<f32>,
-    /// 主页“天气动效”开关：关闭后不显示车票天气特效（图标与天气文案保留），默认开启
+    /// 主页“天气动效”开关：关闭后不显示车票天气特效（天气文案保留），默认开启
     pub weather_fx_enabled: bool,
     /// 上一帧是否启用了需要持续重绘的天气特效动画（由 build_scene 写入）
     weather_fx_anim: bool,
+    /// 收起态待机“呼吸”包络弹簧（Create 主题：稳定停靠时趋 1，展开/拖拽/箱子介入时回 0）
+    breath_env: Spring,
+    /// 当前这一拍呼吸是否已胀出 1 个像素格（整格硬边，只在整格切换时请求重绘）
+    breath_swell: bool,
+    /// 呼吸整格切换置脏标记，由主线程取走触发重绘
+    breath_dirty: bool,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
     pub edge: Edge,
     /// 灵动岛视觉整体（主岛 + 车票存根）的沿边中点（窗口逻辑坐标）；主线程按屏幕比例换算后写入
@@ -1642,6 +1646,9 @@ impl Ui {
             weather_temp: None,
             weather_fx_enabled: true,
             weather_fx_anim: false,
+            breath_env: Spring::new(0.0, 150.0, 1.0),
+            breath_swell: false,
+            breath_dirty: false,
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
             body_gap: 0.0,
@@ -2657,6 +2664,22 @@ impl Ui {
             self.node_menu_open = false;
         }
 
+        // 收起态待机呼吸：只在 Create 主题稳定停靠在边上（无展开、拖拽、暂存箱、悬停按压、尺寸过渡）时上包络
+        let breath_calm = self.theme == ThemeKind::Create
+            && !self.expanded_target
+            && !self.body_free
+            && !self.drag_hover
+            && !self.stash_box_show
+            && !self.stash_box_active
+            && self.box_open.x < 0.02
+            && self.box_open.target < 0.02
+            && self.body_gap.abs() < 0.05
+            && self.compact_a.x > 0.98
+            && !self.poke.active()
+            && !self.sw.active()
+            && !self.sh.active();
+        self.breath_env.to(if breath_calm { 1.0 } else { 0.0 }, 150.0, 1.0);
+
         // 步进所有弹簧
         self.box_open.step(dt);
         self.sw.step(dt);
@@ -2685,6 +2708,12 @@ impl Ui {
         self.ctrl_mode.step(dt);
         self.home_lyr_scroll.step(dt);
         self.split_clock.step(dt);
+        self.breath_env.step(dt);
+        let swell = self.compact_breath(now_unix) >= 0.5;
+        if swell != self.breath_swell {
+            self.breath_swell = swell;
+            self.breath_dirty = true;
+        }
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -2808,6 +2837,7 @@ impl Ui {
             || self.home_lyr_scroll.active()
             || self.nav_px_animating()
             || self.split_clock.active()
+            || self.breath_env.active()
             || self.expanded_target && !self.perp_started
     }
 
@@ -2903,19 +2933,19 @@ impl Ui {
         let base_w = if base == CompactMode::Music {
             self.music_base_width(media)
         } else if base == CompactMode::Download && slot > 0.0 {
-            // 下载胶囊右侧同样追加一个天气图标栏位
+            // 下载胶囊右侧同样追加一个天气文字栏位
             COMPACT_W + slot
         } else if self.theme == ThemeKind::Create && !self.is_side_edge() {
             // 空闲车票：天气/日期所需宽度有限，主岛收短，避免整颗灵动岛被拉得过长；
-            // 炎热/大雾时随图标避让距离补回，保证文字与特效不挤在一起。
-            COMPACT_W_CREATE + self.weather_icon_shift()
+            // 炎热/大雾时随特效让位距离补回，保证文字与烧角/灯笼不挤在一起。
+            COMPACT_W_CREATE + self.weather_fx_avoid()
         } else {
             COMPACT_W
         };
         if self.msg.is_some() {
             let msg_w = MSG_COMPACT_W + slot;
             if base == CompactMode::Clock {
-                // 只有时钟时空闲：消息作为单行卡片直接替换显示，右侧保留天气图标栏
+                // 只有时钟时空闲：消息作为单行卡片直接替换显示，右侧保留天气文字栏
                 msg_w
             } else {
                 // 底部已有音乐/视频胶囊或下载进度：宽度同时容纳底部内容与上方消息预览
@@ -3027,7 +3057,7 @@ impl Ui {
         (width, height)
     }
 
-    /// 收起态播放 / 暂停键的可点按区：横向在右侧（天气图标栏左侧），侧边纵向在封面下方居中。
+    /// 收起态播放 / 暂停键的可点按区：横向在右侧（天气文字栏左侧），侧边纵向在封面下方居中。
     fn compact_play_zone_for(&self, base_row: Rect) -> Rect {
         if self.is_side_edge() {
             Rect::new(
@@ -3311,6 +3341,21 @@ impl Ui {
                 seam_axis = 0.0;
             }
         }
+        // 收起态待机呼吸：Create 像素票面按 1 格（2px）整格缓慢胀大再收回，硬边像素不变形。
+        // 贴边一侧锚定不动向画布内侧鼓：上边与侧边向下鼓 1 格，底边向上鼓 1 格。
+        let breath = if solid && self.breath_swell && compact_visible && !self.expanded_target {
+            1.0
+        } else {
+            0.0
+        };
+        if breath > 0.0 {
+            if self.edge == Edge::Bottom {
+                gcy -= breath;
+            } else {
+                gcy += breath;
+            }
+            ghh += breath;
+        }
         let weather_fx = if solid
             && compact_visible
             && !self.expanded_target
@@ -3587,23 +3632,14 @@ impl Ui {
 
         match mode {
             CompactMode::Clock => {
-                // 时间已在左侧车票存根里绘制；右侧主岛放两行文案（天气 / 日期星期），天气图标靠右
+                // 时间已在左侧车票存根里绘制；右侧主岛只放两行文案（天气 / 日期星期），不再画天气图标
                 let weather = self.weather_display_text();
                 let (_, _, mo, day, wd) = local_time_parts();
                 let yy = local_year_short();
                 let date = compact_date_label(yy, mo, day, wd);
-                let icon_size = 24.0;
-                let icon_x = base_row.x + base_row.w - icon_size - 7.0 - self.weather_icon_shift();
-                let icon_y = base_row.y + (base_row.h - icon_size) * 0.5;
-                paint_weather_icon(
-                    &mut p,
-                    icon_x,
-                    icon_y,
-                    icon_size,
-                    self.weather_icon_kind(),
-                );
+                // 文案在主票面内水平居中，仅炎热/大雾时为右上角烧缺/灯笼让位
                 let text_left = base_row.x + 9.0;
-                let text_right = icon_x - 4.0;
+                let text_right = base_row.x + base_row.w - 9.0 - self.weather_fx_avoid();
                 let text_cx = (text_left + text_right) * 0.5;
                 let max_w = (text_right - text_left).max(24.0);
                 let wsize = if estimate_text_width(&weather, 12.5) > max_w {
@@ -3986,6 +4022,24 @@ impl Ui {
         self.weather_fx_anim
     }
 
+    /// 收起态待机“呼吸”的连续幅度（0..1）：3.6 秒一吸一呼，乘以包络后只在 ≥0.5 时胀出整格。
+    fn compact_breath(&self, now: f64) -> f32 {
+        if self.theme != ThemeKind::Create {
+            return 0.0;
+        }
+        let env = self.breath_env.x.clamp(0.0, 1.0);
+        if env <= 0.001 {
+            return 0.0;
+        }
+        let ph = now.rem_euclid(3.6) / 3.6 * std::f64::consts::TAU;
+        env * (0.5 - 0.5 * ph.cos()) as f32
+    }
+
+    /// 取走“呼吸整格切换”置脏标记（主线程据此在 30Hz 空闲轮询里补一帧重绘）。
+    pub fn take_breath_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.breath_dirty)
+    }
+
     fn weather_icon_kind(&self) -> WeatherIconKind {
         let desc = self.weather_desc.trim();
         let code = self.weather_code.unwrap_or(-1);
@@ -4077,8 +4131,8 @@ impl Ui {
         }
     }
 
-    /// 天气特效需要给右上角烧缺 / 灯笼让位时，天气图标额外左移的距离。
-    fn weather_icon_shift(&self) -> f32 {
+    /// 天气特效需要给右上角烧缺 / 灯笼让位时，右侧天气文字额外左让的距离。
+    fn weather_fx_avoid(&self) -> f32 {
         if self.theme != ThemeKind::Create {
             return 0.0;
         }
@@ -4095,7 +4149,7 @@ impl Ui {
         if self.theme != ThemeKind::Create || self.is_side_edge() {
             return 0.0;
         }
-        WEATHER_INFO_W + WEATHER_INFO_PAD + self.weather_icon_shift()
+        WEATHER_INFO_W + WEATHER_INFO_PAD + self.weather_fx_avoid()
     }
 
     /// 收起态音乐/下载/消息右侧的天气+日期两行文案（与空闲车票右侧保持同一套信息）。
@@ -4106,7 +4160,7 @@ impl Ui {
         let weather = self.weather_display_text();
         let (_, _, mo, day, wd) = local_time_parts();
         let date = compact_date_label(local_year_short(), mo, day, wd);
-        let right = row.x + row.w - 8.0 - self.weather_icon_shift();
+        let right = row.x + row.w - 8.0 - self.weather_fx_avoid();
         let cx = right - WEATHER_INFO_W * 0.5;
         let wsize = if estimate_text_width(&weather, 11.0) > WEATHER_INFO_W {
             9.2
@@ -4140,7 +4194,7 @@ impl Ui {
     fn paint_compact_clock_vertical(&self, p: &mut Painter, body: &Rect) {
         let cx = body.cx();
         let (_, _, mo, day, wd) = local_time_parts();
-        paint_weather_icon(p, cx - 12.0, body.y + 4.0, 24.0, self.weather_icon_kind());
+        // 不再画天气图标：天气 / 日期 / 星期整块在主票面内垂直居中
         let weather = self.weather_display_text();
         let wsize = if estimate_text_width(&weather, 11.5) > body.w - 8.0 {
             9.5
@@ -4150,7 +4204,7 @@ impl Ui {
         p.text(
             weather,
             cx,
-            body.y + 31.0,
+            body.y + 25.0,
             wsize,
             15.0,
             true,
@@ -4164,7 +4218,7 @@ impl Ui {
             [255, 255, 255, 34]
         };
         p.rect(
-            Rect::new(body.x + 12.0, body.y + 48.0, body.w - 24.0, 1.0),
+            Rect::new(body.x + 12.0, body.y + 47.0, body.w - 24.0, 1.0),
             line,
             0.5,
         );
@@ -4183,7 +4237,7 @@ impl Ui {
         p.text(
             weekday_cn(wd),
             cx,
-            body.y + 70.0,
+            body.y + 72.0,
             11.0,
             15.0,
             false,
@@ -4535,7 +4589,7 @@ impl Ui {
             );
         }
         if !stacked {
-            // 单行消息：右侧同样接出天气图标（与空闲车票右侧一致）
+            // 单行消息：右侧同样接出天气+日期两行文案（与空闲车票右侧一致）
             self.paint_compact_weather_info(
                 p,
                 Rect::new(body.x, header_y, body.w, COMPACT_H.min(body.h).max(1.0)),
@@ -4967,12 +5021,12 @@ fn paint_compact_music(
             draw_note(p, cr.cx(), cr.cy(), 14.0, [246, 250, 255, 205]);
         }
 
-        // 右侧追加天气图标栏：原有封面/歌词/律动条/播放键整体保持原布局，天气图标接在最右侧
+        // 右侧追加天气文字栏：原有封面/歌词/律动条/播放键整体保持原布局，天气+日期文案接在最右侧
         let content_w = (body.w - self.compact_weather_slot()).max(1.0);
         let content_right = body.x + content_w;
         self.paint_compact_weather_info(p, *body);
 
-        // 右侧播放 / 暂停键（位于天气图标栏左侧）
+        // 右侧播放 / 暂停键（位于天气文字栏左侧）
         let pr = Rect::new(content_right - 36.0, cy - 14.0, 28.0, 28.0);
         if p.hover == Some(Action::MediaPlayPause) {
             p.rect(Rect::new(pr.x, pr.y, pr.w, pr.h), [255, 255, 255, 56], 14.0);
@@ -7748,237 +7802,6 @@ pub struct Painter<'a> {
     pub theme: ThemeKind,
 }
 
-// 太阳：圆润的 6×6 金盘 + 居中的奶油亮芯，八向短光芒（四向细条 + 四角斜线）与盘体分离，不再像齿轮
-const ICON_SUN: [&str; 12] = [
-    "..Y......Y..",
-    ".Y...YY...Y.",
-    "............",
-    "....KYYK....",
-    "...KYYYYK...",
-    "Y..KYLLYK..Y",
-    "Y..KYLLYK..Y",
-    "...KYYYYK...",
-    "....KYYK....",
-    "............",
-    ".Y...YY...Y.",
-    "..Y......Y..",
-];
-
-const ICON_PARTLY: [&str; 12] = [
-    "............",
-    ".....KK.....",
-    "....KYYK....",
-    "..K.KYYK.K..",
-    "...KYYYYK...",
-    "..YYYLLYYY..",
-    "..KYYYYYYK..",
-    ".KKKKKKKKKK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-];
-
-const ICON_CLOUDY: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWWGGGGWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "............",
-    "............",
-];
-
-const ICON_RAIN: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "..B..B..B...",
-    "..B..B..B...",
-    "............",
-];
-
-const ICON_SNOW: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "...B....B...",
-    "..BBB..BBB..",
-    "...B....B...",
-];
-
-const ICON_THUNDER: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "....YYY.....",
-    "...YYY......",
-    "..YYY.......",
-];
-
-const ICON_HAIL: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "..BB..BB....",
-    "..BB..BB....",
-    "............",
-];
-
-const ICON_SLEET: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    ".B...W...B..",
-    ".B..WWW..B..",
-    ".B...W...B..",
-];
-
-const ICON_FOG: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KWWWWK...",
-    "..KWWWWWWK..",
-    ".KWWWWWWWWK.",
-    "KWWWWWWWWWWK",
-    "KWWGGGGGGWWK",
-    ".KGGGGGGGGK.",
-    "..KKKKKKKK..",
-    "BBBBBBBBBBBB",
-    ".BBBBBBBBBB.",
-    "..BBBBBBBB..",
-];
-
-const ICON_HAZE: [&str; 12] = [
-    "............",
-    "....KKKK....",
-    "...KYYYYK...",
-    "..KYYLLYYK..",
-    "..KYYYYYYK..",
-    "...KYYYYK...",
-    "....KKKK....",
-    ".GGGGGGGGGG.",
-    "GGGGGGGGGGGG",
-    "..GGGGGGGG..",
-    "............",
-    "............",
-];
-
-fn weather_icon_sprite(kind: WeatherIconKind) -> &'static [&'static str; 12] {
-    match kind {
-        WeatherIconKind::Clear => &ICON_SUN,
-        WeatherIconKind::Partly => &ICON_PARTLY,
-        WeatherIconKind::Cloudy => &ICON_CLOUDY,
-        WeatherIconKind::Fog => &ICON_FOG,
-        WeatherIconKind::Haze => &ICON_HAZE,
-        WeatherIconKind::Rain => &ICON_RAIN,
-        WeatherIconKind::Sleet => &ICON_SLEET,
-        WeatherIconKind::Snow => &ICON_SNOW,
-        WeatherIconKind::Hail => &ICON_HAIL,
-        WeatherIconKind::Thunder => &ICON_THUNDER,
-    }
-}
-
-/// 收起态天气图标：12×12 像素方块字模（Minecraft 风格），Create 主题用黄铜/奶油/冷钢/青蓝硬边色块。
-fn paint_weather_icon(p: &mut Painter, x: f32, y: f32, size: f32, kind: WeatherIconKind) {
-    let create = p.theme == ThemeKind::Create;
-    let colors: [[u8; 4]; 6] = if create {
-        [
-            CR_OUTLINE,
-            CR_BRASS,
-            CR_CREAM,
-            CR_CREAM,
-            CR_STEEL,
-            CR_WEATHER_BLUE,
-        ]
-    } else {
-        [
-            [10, 22, 38, 190],
-            [245, 205, 110, 255],
-            [255, 240, 190, 255],
-            [242, 249, 255, 255],
-            [166, 196, 224, 255],
-            [150, 210, 255, 255],
-        ]
-    };
-    let rows = weather_icon_sprite(kind);
-    let cell = size / 12.0;
-    for (r, row) in rows.iter().enumerate() {
-        let chars: Vec<char> = row.chars().collect();
-        let mut c = 0usize;
-        while c < 12 {
-            let ch = chars.get(c).copied().unwrap_or('.');
-            if ch == '.' || ch == ' ' {
-                c += 1;
-                continue;
-            }
-            let start = c;
-            while c < 12 {
-                let cur = chars.get(c).copied().unwrap_or('.');
-                if cur != ch {
-                    break;
-                }
-                c += 1;
-            }
-            let idx = match ch {
-                'K' => 0,
-                'Y' => 1,
-                'L' => 2,
-                'W' => 3,
-                'G' => 4,
-                'B' => 5,
-                _ => continue,
-            };
-            let run = (c - start) as f32;
-            p.rect(
-                Rect::new(
-                    x + start as f32 * cell,
-                    y + r as f32 * cell,
-                    run * cell,
-                    cell,
-                ),
-                colors[idx],
-                0.0,
-            );
-        }
-    }
-}
-
 impl<'a> Painter<'a> {
     /// 派生一个共享绘制缓冲、但透明度独立的子 Painter（alpha 为该层的绝对透明度，不再乘父层）。
     pub fn sub(&mut self, alpha: f32) -> Painter<'_> {
@@ -8650,6 +8473,77 @@ mod tests {
     }
 
     #[test]
+    fn create_compact_ticket_breathes_one_pixel_cell_at_rest() {
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Top;
+        ui.body_along = WIN_W * 0.5;
+        // 呼吸周期 3.6s：1.8s 是波峰，3.6s 是波谷；先停在波峰相位把包络拉满
+        for i in 0..90 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                Some((40.0, 400.0)),
+                &[],
+                0,
+                &media,
+                None,
+                1.8,
+                &controls,
+            );
+            let _ = ui.take_breath_dirty();
+        }
+        assert!(ui.breath_swell, "稳定收起态呼吸应在波峰胀出一整格");
+        let body = ui.body_rect();
+        let on = ui.build_scene(
+            1.8,
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        // 顶边吸附：顶边锚定不动，整张票面向下鼓 1 格（2px）→ 半高 +1、中心 +1
+        assert!((on.glass.half_h - (body.h * 0.5 + 1.0)).abs() < 0.01);
+        assert!((on.glass.cy - (body.cy() + 1.0)).abs() < 0.01);
+        for i in 0..90 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis((90 + i) * 16),
+                Some((40.0, 400.0)),
+                &[],
+                0,
+                &media,
+                None,
+                3.6,
+                &controls,
+            );
+            let _ = ui.take_breath_dirty();
+        }
+        assert!(!ui.breath_swell, "波谷相位应收回到静止高度");
+        let off = ui.build_scene(
+            3.6,
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        assert!((off.glass.half_h - body.h * 0.5).abs() < 0.01);
+        assert!((off.glass.cy - body.cy()).abs() < 0.01);
+    }
+
+    #[test]
     fn island_midpoint_uses_stub_and_body_as_one_stamp() {
         let t0 = Instant::now();
         let media = MediaSnapshot::default();
@@ -8872,7 +8766,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_clock_weather_icon_and_fx_reach_glass_scene() {
+    fn idle_clock_weather_text_and_fx_reach_glass_scene_without_icon() {
         let mut ui = Ui::new(false, true, ThemeKind::Create);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
@@ -8912,37 +8806,26 @@ mod tests {
         assert_eq!(scene.glass.fx_k, 1.0);
         assert!(scene.glass.time >= 0.0 && scene.glass.time < 3600.0);
         assert!(ui.weather_fx_animating());
-        assert!(scene.texts.iter().any(|t| t.text == "测试区 小雨"));
-        // 12×12 像素天气图标（描边+云+雨滴）作为色块进入场景
-        assert!(scene.shapes.len() >= 8, "shapes={}", scene.shapes.len());
-        // 天气图标在右侧主岛（收起态时钟布局），不再挤在文字左边
-        let body = ui.body_rect();
-        let icon_left = body.x + body.w - 35.0;
+        // 天气图标已移除：收起态时钟票面不再画任何像素色块，只保留玻璃票面与两行文案
         assert!(
-            scene.shapes.iter().all(|s| s.rect[0] >= icon_left - 1.0),
-            "图标外出现额外色块"
+            scene.shapes.is_empty(),
+            "不应再绘制天气图标，shapes={}",
+            scene.shapes.len()
         );
-        assert!(scene
-            .shapes
+        // 去掉图标后天气文案铺满主票面并水平居中（不再为右侧图标留位）
+        let body = ui.body_rect();
+        let wtxt = scene
+            .texts
             .iter()
-            .all(|s| s.rect[0] + s.rect[2] <= body.x + body.w + 1.0));
-        // 像素字模每张都是 12 行 × 12 列
-        for kind in [
-            WeatherIconKind::Clear,
-            WeatherIconKind::Partly,
-            WeatherIconKind::Cloudy,
-            WeatherIconKind::Fog,
-            WeatherIconKind::Haze,
-            WeatherIconKind::Rain,
-            WeatherIconKind::Sleet,
-            WeatherIconKind::Snow,
-            WeatherIconKind::Hail,
-            WeatherIconKind::Thunder,
-        ] {
-            let sprite = weather_icon_sprite(kind);
-            assert_eq!(sprite.len(), 12);
-            assert!(sprite.iter().all(|row| row.chars().count() == 12));
-        }
+            .find(|t| t.text == "测试区 小雨")
+            .expect("天气文案应进入场景");
+        assert!(
+            (wtxt.x - body.cx()).abs() < 0.6,
+            "天气文案应居中于主票面: x={} body_cx={}",
+            wtxt.x,
+            body.cx()
+        );
+        assert!(wtxt.max_w >= body.w - 20.0, "文案可用宽={}", wtxt.max_w);
     }
 
     #[test]
@@ -8994,13 +8877,17 @@ mod tests {
         assert_eq!(scene.glass.fx, 0.0);
         assert_eq!(scene.glass.fx_k, 0.0);
         assert!(!ui.weather_fx_animating());
-        // 关闭动效后仍保留天气文案与像素天气图标
+        // 关闭动效后仍保留天气文案，但不再绘制像素天气图标
         assert!(scene.texts.iter().any(|t| t.text == "测试区 小雨"));
-        assert!(scene.shapes.len() >= 8, "icon shapes={}", scene.shapes.len());
+        assert!(
+            scene.shapes.is_empty(),
+            "不应再绘制天气图标，shapes={}",
+            scene.shapes.len()
+        );
     }
 
     #[test]
-    fn weather_fx_and_right_icon_stay_in_music_and_message_states() {
+    fn weather_fx_and_right_info_stay_in_music_and_message_states() {
         let mut ui = Ui::new(false, false, ThemeKind::Create);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
@@ -9018,7 +8905,7 @@ mod tests {
         let controls = ControlsState::default();
         let t0 = Instant::now();
 
-        // 放歌状态：天气特效保留，右侧追加天气图标栏
+        // 放歌状态：天气特效保留，右侧追加天气文字栏
         ui.set_compact_view(CompactView::Music);
         for i in 0..30 {
             ui.tick(
@@ -9981,6 +9868,12 @@ mod tests {
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
         let t0 = Instant::now();
+        // 固定展开并跑到稳态，确保下面检查的是真正展开后的各 Tab（天气图标移除后，收起空闲票面只剩文字，没有像素色块）
+        ui.pinned = true;
+        for i in 0..120 {
+            ui.tick(0.016, t0 + Duration::from_millis(i * 16), None, &[], 0, &media, None, 0.0, &controls);
+        }
+        assert!(ui.expanded_target, "各 Tab 场景检查前应处于展开稳态");
 
         let check_scene = |ui: &mut Ui, label: &str| {
             let scene = ui.build_scene(

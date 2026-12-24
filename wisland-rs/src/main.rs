@@ -1010,6 +1010,10 @@ impl App {
         if st.ui.animating() || was_animating || msg_before != st.ui.msg_preview_active() {
             st.wants_redraw = true;
         }
+        // 收起态呼吸整格切换：空闲轮询（30Hz）里只要检测到切换就补一帧，不常驻 60fps 渲染
+        if st.ui.take_breath_dirty() {
+            st.wants_redraw = true;
+        }
 
         // 点击穿透：光标在灵动岛交互区外时穿透给桌面
         let interactive = match cursor {
