@@ -14,8 +14,8 @@ pub const WIN_W: f32 = 900.0;
 pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
 /// Create 主题收起空闲态右侧主岛宽度（不含天气特效让位）：比通用胶囊更紧凑。
-const COMPACT_W_CREATE: f32 = 136.0;
-pub const COMPACT_H: f32 = 48.0;
+const COMPACT_W_CREATE: f32 = 180.0;
+pub const COMPACT_H: f32 = 64.0;
 const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
 /// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
@@ -1060,7 +1060,7 @@ fn estimate_text_width(s: &str, size: f32) -> f32 {
 
 // ─────────────── 收起态音乐胶囊：按当前歌词完整显示的尺寸 ───────────────
 /// 左右固定元素（封面、间距、律动条、播放键）占用的宽度：文本可用宽 = 胶囊宽 - 122
-const MUSIC_TEXT_CHROME: f32 = 122.0;
+const MUSIC_TEXT_CHROME: f32 = 126.0;
 const MUSIC_MIN_W: f32 = 334.0;
 /// 窗口逻辑宽 900，胶囊最宽 880，左右各留 10px 安全边
 const MUSIC_MAX_W: f32 = 880.0;
@@ -3249,6 +3249,27 @@ impl Ui {
             fx_k: if fx_id > 0.5 { 1.0 } else { 0.0 },
             time: now.rem_euclid(3600.0) as f32,
             breath: self.compact_breath(now),
+            ticket_k: if solid && compact_visible && !self.expanded_target {
+                1.0
+            } else {
+                0.0
+            },
+            ticket_deco: if solid
+                && compact_visible
+                && !self.expanded_target
+                && !self.is_side_edge()
+                && matches!(mode, CompactMode::Clock)
+                && self.msg.is_none()
+            {
+                1.0
+            } else {
+                0.0
+            },
+            punch_offset: [
+                body_paint.x + body_paint.w - 18.0 - union_r.x,
+                body_paint.cy() - union_r.y,
+            ],
+            bar_offset_x: body_paint.x - union_r.x + 12.0,
         };
         let aux_glass = None;
 
@@ -3485,53 +3506,37 @@ impl Ui {
 
         match mode {
             CompactMode::Clock => {
-                // 时间已在左侧车票存根里绘制；右侧主岛只放两行文案（天气 / 日期星期），不再画天气图标
+                // 时间已在左侧车票存根里绘制；车票条码/齿孔/内框/检票孔全由玻璃 shader 票面绘制（shapes 层保持为空，绝无天气图标色块）。
                 let weather = self.weather_display_text();
                 let (_, _, mo, day, wd) = local_time_parts();
                 let yy = local_year_short();
                 let date = compact_date_label(yy, mo, day, wd);
-                // 文案在主票面内水平居中，仅炎热/大雾时为右上角烧缺/灯笼让位
-                let text_left = base_row.x + 9.0;
-                let text_right = base_row.x + base_row.w - 9.0 - self.weather_fx_avoid();
-                let text_cx = {
-                    ((text_left + text_right) * 0.5).round()
-                };
-                let max_w = (text_right - text_left).max(24.0);
-                let wsize = if estimate_text_width(&weather, 12.5) > max_w {
-                    10.0
-                } else {
-                    12.5
-                };
-                let wcol = { CR_INK };
-                let dcol = { CR_INK3 };
-                p.text(
-                    weather,
-                    text_cx,
-                    (base_cy - 16.0).round(),
-                    wsize,
-                    16.0,
-                    true,
-                    wcol,
-                    max_w,
-                    1,
-                );
-                p.text(
-                    date,
-                    text_cx,
-                    (base_cy + 1.5).round(),
-                    10.0,
-                    13.5,
-                    false,
-                    dcol,
-                    max_w,
-                    1,
-                );
+                // 文案居中于主票中心（呼吸时随主票 cy 同步微移）；安全净宽保护使其不碰左侧条码与右侧检票孔。
+                let text_cx = body.cx();
+                let max_w = (body.w - 20.0 - self.weather_fx_avoid()).max(24.0);
+                let safe_w = (body.w - 96.0 - self.weather_fx_avoid()).max(32.0);
+                let cy_text = if (body.h - base_row.h).abs() < 6.0 { body.cy() } else { base_cy };
+                let mut wsize = 13.0f32;
+                while wsize > 8.5 && estimate_text_width(&weather, wsize) > safe_w {
+                    wsize -= 0.5;
+                }
+                let mut dsize = 11.0f32;
+                while dsize > 8.0 && estimate_text_width(&date, dsize) > safe_w {
+                    dsize -= 0.5;
+                }
+                p.text(weather, text_cx, (cy_text - 19.0).round(), wsize, 17.0, true, CR_INK, max_w, 1);
+                p.text(date, text_cx, (cy_text + 2.0).round(), dsize, 14.0, false, CR_INK3, max_w, 1);
                 if self.stash_count > 0 {
-                    // 暂存架有内容：主岛左侧小状态点
+                    // 暂存架有内容：黄铜小方灯放在检票孔下方空白处（避开正文）
                     p.rect(
-                        Rect::new(base_row.x + 7.5, base_cy + 1.0, 5.0, 5.0),
-                        ACCENT_SOFT,
-                        2.5,
+                        Rect::new(
+                            (body.x + body.w - 20.5).round(),
+                            (cy_text + 12.0).round(),
+                            5.0,
+                            5.0,
+                        ),
+                        CR_BRASS,
+                        0.0,
                     );
                 }
             }
@@ -3543,37 +3548,42 @@ impl Ui {
                     } else {
                         0.0
                     };
-                    let name = truncate_chars(&d.name, 16);
-                    // 左侧小圆点 + 文件名
-                    p.rect(Rect::new(base_row.x + 14.0, base_cy - 3.0, 6.0, 6.0), ACCENT, 3.0);
-                    p.text(name, base_row.x + 26.0, base_row.y + 9.0, 11.5, 16.0, false, TEXT, 98.0, 0);
+                    let track_x = (base_row.x + 14.0).round();
+                    let track_w = (base_content_w - 28.0).max(16.0);
+                    let pct_reserve = 52.0f32;
+                    let name_max_w = (base_right - (track_x + 10.0) - pct_reserve).clamp(24.0, track_w.max(24.0));
+                    let mut nchars = 16usize;
+                    let mut name = truncate_chars(&d.name, nchars);
+                    while nchars > 1 && estimate_text_width(&name, 11.5) > name_max_w {
+                        nchars -= 1;
+                        name = truncate_chars(&d.name, nchars);
+                    }
+                    let text_y = (base_cy - 14.0).round();
+                    p.px_raw(Rect::new(track_x, (text_y + 5.0).round(), 4.0, 4.0), CR_COPPER_DARK);
+                    p.text(name, track_x + 10.0, text_y, 11.5, 16.0, false, TEXT, name_max_w, 0);
                     let pct = if d.total > 0 {
                         format!("{:.0}%", frac * 100.0)
                     } else {
                         "下载中".to_string()
                     };
-                    p.text(pct, base_right, base_row.y + 9.0, 11.5, 16.0, true, TEXT, 48.0, 2);
-                    // 底部进度条
-                    let track_x = base_row.x + 14.0;
-                    let track_w = (base_content_w - 28.0).max(8.0);
-                    let track_y = base_row.y + base_row.h - 8.0;
-                    p.rect(Rect::new(track_x, track_y, track_w, 3.0), [255, 255, 255, 46], 1.5);
+                    p.text(pct, base_right, text_y, 11.5, 16.0, true, TEXT, 48.0, 2);
+                    let track_y = (base_cy + 6.0).round();
+                    p.px_raw(Rect::new(track_x, track_y, track_w, 5.0), CR_PARCH_DK);
                     if d.total > 0 {
-                        let fw = (track_w * frac).max(3.0);
-                        p.rect(
-                            Rect::new(track_x, track_y, fw, 3.0),
-                            [200, 235, 255, 235],
-                            1.5,
-                        );
+                        let fw = (track_w * frac).clamp(0.0, track_w);
+                        if fw > 0.5 {
+                            p.px_raw(Rect::new(track_x, track_y, fw.round(), 5.0), CR_COPPER_LIGHT);
+                        }
                     } else {
                         let tt = (now * 0.55).fract() as f32;
-                        let fw = track_w * 0.34;
-                        let fx = track_x + (track_w - fw) * (0.5 - 0.5 * (tt * std::f32::consts::TAU).cos());
-                        p.rect(
-                            Rect::new(fx, track_y, fw, 3.0),
-                            [200, 235, 255, 220],
-                            1.5,
-                        );
+                        let w = track_w * 0.34;
+                        let x0 = track_x + (track_w - w) * (0.5 - 0.5 * (tt * std::f32::consts::TAU).cos());
+                        p.px_raw(Rect::new(x0.round(), track_y, w.round(), 5.0), CR_COPPER_LIGHT);
+                    }
+                    let mut gx = track_x + 12.0;
+                    while gx < track_x + track_w - 2.0 {
+                        p.px_raw(Rect::new(gx.round(), track_y, 2.0, 5.0), CR_PARCH_DK);
+                        gx += 12.0;
                     }
                 }
                 self.paint_compact_weather_info(&mut p, base_row);
@@ -3798,25 +3808,14 @@ impl Ui {
         };
         // 车票存根排版：上方当日票号小字、下方大号时间，整块在存根内留白居中，不贴内外框线。
         let (serial_y, time_y, serial_size, time_size) = if !self.is_side_edge() {
-            ((mr.cy() - 16.0).round(), (mr.cy() - 4.0).round(), 7.5, 15.0)
+            ((mr.cy() - 16.0).round(), (mr.cy() - 2.0).round(), 7.5, 14.0)
         } else {
             ((mr.cy() - 12.4).round(), (mr.cy() - 4.5).round(), 7.2, 14.2)
         };
-        let serial_w = (mr.w - 12.0).max(16.0);
-        let time_w = (mr.w - 8.0).max(16.0);
+        let serial_w = if !self.is_side_edge() { (mr.w - 14.0).max(16.0) } else { (mr.w - 12.0).max(16.0) };
+        let time_w = if !self.is_side_edge() { (mr.w - 14.0).max(16.0) } else { (mr.w - 8.0).max(16.0) };
         {
             // 奶油字压在紫铜底上，1px 整数偏移深色投影保证小字号清晰
-            p.text(
-                serial.clone(),
-                mr.cx() + 1.0,
-                serial_y + 1.0,
-                serial_size,
-                10.0,
-                true,
-                with_a(CR_OUTLINE, 120),
-                serial_w,
-                1,
-            );
             p.text(
                 time_str.clone(),
                 mr.cx() + 1.0,
@@ -4901,7 +4900,7 @@ fn paint_compact_music(
         let has_media = media.has_session && !media.title.is_empty();
         let cy = body.cy();
         // 左侧专辑封面
-        let cr = Rect::new(body.x + 8.0, cy - 13.0, 26.0, 26.0);
+        let cr = Rect::new(body.x + 12.0, cy - 13.0, 26.0, 26.0);
         let mut drew_cover = false;
         if has_media && cover.is_some() {
             p.cover(cr, 7.0, 1.0);
@@ -8050,7 +8049,7 @@ mod tests {
         let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
-        ui.weather_place = "潞州区".into();
+        ui.weather_place = "上党区".into();
         ui.weather_desc = "阴".into();
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
@@ -8093,7 +8092,7 @@ mod tests {
             None,
             &controls,
         );
-        assert!(scene.texts.iter().any(|t| t.text == "潞州区 阴"));
+        assert!(scene.texts.iter().any(|t| t.text == "上党区 阴"));
         let (hh, mm, mo, day, wd) = local_time_parts();
         let time = format!("{:02}:{:02}", hh, mm);
         let date = compact_date_label(local_year_short(), mo, day, wd);
@@ -8201,13 +8200,13 @@ mod tests {
         assert!(top_high.abs() < 0.05, "顶边贴屏幕侧必须锚定不动，实际 top={top_high}");
 
         assert!(
-            (s_low.glass.half_h - 24.0).abs() < 0.05,
-            "波谷票面半高应回到静止 24，实际 {}",
+            (s_low.glass.half_h - COMPACT_H * 0.5).abs() < 0.05,
+            "波谷票面半高应回到静止 COMPACT_H/2，实际 {}",
             s_low.glass.half_h
         );
         assert!(
-            (s_high.glass.half_h - 26.0).abs() < 0.05,
-            "吸气峰值票面半高应平滑涨到 26（+2 半高 = +4px 全高），实际 {}",
+            (s_high.glass.half_h - (COMPACT_H * 0.5 + 2.0)).abs() < 0.05,
+            "吸气峰值票面半高应平滑涨 2px（+4px 全高），实际 {}",
             s_high.glass.half_h
         );
         let dw = s_high.glass.half_w - s_low.glass.half_w;
@@ -8360,6 +8359,101 @@ mod tests {
     }
 
     #[test]
+    fn create_compact_ticket_has_train_ticket_barcode_and_punch_hole() {
+        let mut ui = Ui::new(false);
+        ui.edge = Edge::Top;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "上党区".into();
+        ui.weather_desc = "晴".into();
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..120 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                Some((80.0, 500.0)),
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        assert!(scene.glass.ticket_k > 0.5, "收起态应开启车票骨架增强");
+        assert!(scene.glass.ticket_deco > 0.5, "空闲单层车票应开启检票孔细节");
+        assert_eq!(scene.glass.radii, [0.0; 4], "像素车票玻璃外框 radii 必须为 0");
+        assert!(
+            (scene.glass.half_h * 2.0 - COMPACT_H).abs() < 4.1,
+            "收起态主票高应接近新票高 COMPACT_H={}"
+            , COMPACT_H
+        );
+        // 条形码与检票孔在玻璃 shader 票面层绘制，shapes 层保持为空（无天气图标色块）
+        assert!(scene.shapes.is_empty(), "车票票面细节应在 shader 绘制，shapes 应保持为空");
+        // 所有文字不超出 max_w（不折行），且主票正文文字在条码右侧、检票孔左侧
+        for t in &scene.texts {
+            assert!(
+                estimate_text_width(&t.text, t.size) <= t.max_w + 2.0,
+                "文字 {:?} 估算宽超 max_w={}",
+                t.text,
+                t.max_w
+            );
+        }
+        let weather_t = scene.texts.iter().find(|t| t.text == "上党区 晴").expect("应有天气文字");
+        let (_, _, _, _, _) = local_time_parts();
+        assert!(weather_t.x > ui.body_rect().x + 30.0);
+        assert!(weather_t.x < ui.body_rect().x + ui.body_rect().w - 20.0);
+
+        // 放歌态保留车票骨架但不画检票孔（避免与歌词/律动条/暂停键重叠）
+        let mut media_on = MediaSnapshot::default();
+        media_on.has_session = true;
+        media_on.title = "Snow Halation".into();
+        media_on.artist = "μ's".into();
+        media_on.playing = true;
+        ui.compact_view = CompactView::Music;
+        for i in 0..60 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(3000 + i * 16),
+                Some((80.0, 500.0)),
+                &[],
+                0,
+                &media_on,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let scene_m = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media_on,
+            None,
+            None,
+            &controls,
+        );
+        assert!(scene_m.glass.ticket_k > 0.5, "放歌态也应保持车票骨架");
+        assert!(scene_m.glass.ticket_deco < 0.5, "放歌态不画检票孔避免压歌词");
+    }
+
+    #[test]
     fn compact_date_label_matches_requested_format() {
         assert_eq!(compact_date_label(26, 12, 22, 2), "（26/12/22）周二");
         assert_eq!(compact_date_label(5, 1, 4, 0), "（05/01/04）周日");
@@ -8370,7 +8464,7 @@ mod tests {
         let mut ui = Ui::new(false);
         ui.edge = Edge::Top;
         ui.body_along = WIN_W * 0.5;
-        ui.weather_place = "潞州区".into();
+        ui.weather_place = "上党区".into();
         ui.weather_desc = "阴".into();
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();

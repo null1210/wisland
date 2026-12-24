@@ -58,6 +58,14 @@ pub struct GlassParams {
     pub time: f32,
     /// 收起态呼吸强度（0..1 连续平滑值）：驱动整张票面羊皮纸/紫铜平涂暖光提亮
     pub breath: f32,
+    /// 收起态像素车票骨架增强：6px 阶梯切角、4px 纸边+主票/存根各自闭合内框、上下贯通的打孔齿孔与半圆撕口
+    pub ticket_k: f32,
+    /// 收起态空闲车票专属细节：右侧检票打孔圆孔（透底圆洞 + 柔和紫铜细圈）；0 表示不画
+    pub ticket_deco: f32,
+    /// 检票打孔圆孔中心相对玻璃左上角的逻辑像素 x 偏移（ui.rs 按当前呼吸外框推导传入，随呼吸一起微移）
+    pub punch_offset: [f32; 2],
+    /// 条形码第 0 列相对玻璃左上角的逻辑像素 x 偏移（ui.rs 按主票左边缘推导传入）
+    pub bar_offset_x: f32,
 }
 
 #[repr(C)]
@@ -117,6 +125,7 @@ struct GlassUniform {
     params: [f32; 4], // scale, k, valid, lum
     extra: [f32; 4],  // refraction, solid, fx(天气特效), fx_k
     seam: [f32; 4],   // seam_x, seam_y, notch_r（物理像素）, axis(0=竖缝,1=横缝)
+    ticket: [f32; 4], // ticket_k, ticket_deco, punch_lx_px, bar_start_lx_px（均相对玻璃左上角物理像素）
 }
 
 const GLASS_WGSL: &str = r#"
@@ -130,6 +139,7 @@ struct U {
     params: vec4<f32>,
     extra: vec4<f32>,
     seam: vec4<f32>,
+    ticket: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -240,12 +250,26 @@ fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>) -> f32 {
 // a 为沿票长方向格号（拼接缝法向），b 为跨票厚方向格号（沿拼接缝方向），seam_a 为拼接缝中心格号。
 // 外四角为 4-2-0 像素阶梯圆角（用户钦定存根外侧圆角与像素圆角语言统一）；
 // 拼接缝两端（b=0 与 b=nb-1 外缘）各切 2 格深、3→1 格收窄的像素半圆撕票缺口。
-fn create_cell_inside(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
+fn create_cell_inside(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool, ticket: bool) -> bool {
     if (a < 0 || b < 0 || a >= na || b >= nb) {
         return false;
     }
     let ad = min(a, na - 1 - a);
     let bd = min(b, nb - 1 - b);
+    if (ticket) {
+        // 车票裁切角：6px 像素 3-2-1 阶梯切角，比圆角更方正利落，像裁纸刀切出的纸票角
+        if (ad < 3 && bd < 3 && ad + bd <= 2) {
+            return false;
+        }
+        // 撕票半圆口：上下各 2 格深（上口宽 5 格 10px、下底宽 3 格 6px）的平底半圆 U 口
+        if (has_seam) {
+            let ds = abs(a - seam_a);
+            if ((bd == 0 && ds <= 2) || (bd == 1 && ds <= 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
     if ((ad == 0 && bd <= 1) || (bd == 0 && ad <= 1)) {
         return false;
     }
@@ -258,29 +282,45 @@ fn create_cell_inside(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: b
     return true;
 }
 
-// 1 格（2px）外黑框：凡与轮廓外部相邻的内部格即为外框（含圆角与缺口边缘）。
-fn create_cell_rim(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
-    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam)) {
+// 外框（2px 暖炭褐 #45332c）：凡与轮廓外部相邻的内部格即为外框（含切角与撕口边缘）。
+fn create_cell_rim(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool, ticket: bool) -> bool {
+    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam, ticket)) {
         return false;
     }
-    if (!create_cell_inside(a - 1, b, na, nb, seam_a, has_seam)) { return true; }
-    if (!create_cell_inside(a + 1, b, na, nb, seam_a, has_seam)) { return true; }
-    if (!create_cell_inside(a, b - 1, na, nb, seam_a, has_seam)) { return true; }
-    if (!create_cell_inside(a, b + 1, na, nb, seam_a, has_seam)) { return true; }
+    if (!create_cell_inside(a - 1, b, na, nb, seam_a, has_seam, ticket)) { return true; }
+    if (!create_cell_inside(a + 1, b, na, nb, seam_a, has_seam, ticket)) { return true; }
+    if (!create_cell_inside(a, b - 1, na, nb, seam_a, has_seam, ticket)) { return true; }
+    if (!create_cell_inside(a, b + 1, na, nb, seam_a, has_seam, ticket)) { return true; }
     return false;
 }
 
-// 2 格带中的第 2 格（内圈 2px 彩色细线）：只沿票面外周四边直走，不绕进拼接缺口形成 U 形台阶。
-fn create_cell_band(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
-    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam)) {
+// 内框细线：展开/非车票态沿用贴外周第 2 格直线；收起态车票改为离外框 4px 纸边处、存根与主票各自闭合的细线框。
+fn create_cell_band(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool, ticket: bool, in_stub: bool) -> bool {
+    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam, ticket)) {
         return false;
     }
-    if (create_cell_rim(a, b, na, nb, seam_a, has_seam)) {
+    if (create_cell_rim(a, b, na, nb, seam_a, has_seam, ticket)) {
         return false;
     }
-    let ad = min(a, na - 1 - a);
-    let bd = min(b, nb - 1 - b);
-    return min(ad, bd) == 1;
+    if (!ticket) {
+        let ad = min(a, na - 1 - a);
+        let bd = min(b, nb - 1 - b);
+        return min(ad, bd) == 1;
+    }
+    if (has_seam) {
+        if (in_stub) {
+            let v = (a == 3 || a == seam_a - 3) && b >= 3 && b <= nb - 4;
+            let h = (b == 3 || b == nb - 4) && a >= 3 && a <= seam_a - 3;
+            return v || h;
+        } else {
+            let v = (a == seam_a + 3 || a == na - 4) && b >= 3 && b <= nb - 4;
+            let h = (b == 3 || b == nb - 4) && a >= seam_a + 3 && a <= na - 4;
+            return v || h;
+        }
+    }
+    let v0 = (a == 3 || a == na - 4) && b >= 3 && b <= nb - 4;
+    let h0 = (b == 3 || b == nb - 4) && a >= 3 && a <= na - 4;
+    return v0 || h0;
 }
 
 // 平滑并集：让烧毁缺口由几块圆弧自然融合成一条连续柔和的不规则焦边
@@ -864,15 +904,30 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         nb = nx;
         seam_a = i32(floor((be.y + u.seam.y) / cell));
     }
-    let inside_cell = create_cell_inside(a, b, na, nb, seam_a, has_seam);
-    let is_rim = create_cell_rim(a, b, na, nb, seam_a, has_seam);
-    let is_band = create_cell_band(a, b, na, nb, seam_a, has_seam);
+    let ticket_on = u.ticket.x > 0.5;
+    var in_stub = false;
+    if (has_seam) {
+        if (is_vert_seam) {
+            in_stub = select(a > seam_a, a < seam_a, u.seam.x < 0.0);
+        } else {
+            in_stub = select(a > seam_a, a < seam_a, u.seam.y < 0.0);
+        }
+    }
+    let inside_cell = create_cell_inside(a, b, na, nb, seam_a, has_seam, ticket_on);
+    let is_rim = create_cell_rim(a, b, na, nb, seam_a, has_seam, ticket_on);
+    let is_band = create_cell_band(a, b, na, nb, seam_a, has_seam, ticket_on, in_stub);
     let is_seam_line = has_seam && inside_cell && !is_rim && abs(a - seam_a) == 0;
-    // 撕线打孔齿孔：深紫铜实线段之间夹奶油色方孔（孔位用高对比奶油色实填，深壁纸下也清晰如打孔亮孔），
-    // 孔距 6px（3 格），上下避开半圆缺口黑框并对称排布。
+    // 撕线打孔齿孔：深紫铜纸桥之间夹奶油色打孔方孔（孔位用高对比奶油色实填，深壁纸下也清晰如打孔亮孔）。
+    // 非车票态沿用 6px 间距；收起态车票齿孔加密为 4px 一组（2px 孔 + 2px 桥）并从顶撕口直贯底撕口。
     let is_hole_row = b >= 4 && b <= (nb - 5) && ((b - 4) % 3 == 0);
-    let hole_square = is_seam_line && is_hole_row && smoothstep(0.3, 0.8, u.seam.z) > 0.6;
-    let line_seg = is_seam_line && !hole_square && smoothstep(0.3, 0.8, u.seam.z) > 0.5;
+    let seam_vis = smoothstep(0.3, 0.8, u.seam.z);
+    var hole_square = is_seam_line && is_hole_row && seam_vis > 0.6;
+    var line_seg = is_seam_line && !hole_square && seam_vis > 0.5;
+    if (ticket_on) {
+        let perf_row = b >= 2 && b <= (nb - 3);
+        hole_square = is_seam_line && perf_row && ((b - 2) % 2 == 0) && seam_vis > 0.6;
+        line_seg = is_seam_line && perf_row && ((b - 2) % 2 != 0) && seam_vis > 0.5;
+    }
 
     let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
     let dark = vec3<f32>(69.0, 51.0, 44.0) / 255.0; // #45332c 暖炭褐外描边（比纯黑柔和，贴羊皮纸/紫铜都不过分刺眼）
@@ -882,14 +937,6 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
     let tear_ink = vec3<f32>(92.0, 60.0, 58.0) / 255.0; // #5c3c3a 撕线柔和深紫铜
 
-    var in_stub = false;
-    if (has_seam) {
-        if (is_vert_seam) {
-            in_stub = select(a > seam_a, a < seam_a, u.seam.x < 0.0);
-        } else {
-            in_stub = select(a > seam_a, a < seam_a, u.seam.y < 0.0);
-        }
-    }
     let wt = u.fx_time.x * 0.20943951;
     if (!inside_cell || (is_heat && burn < 0.0)) {
         // 纯像素硬边轮廓（含缺口与像素圆角）：外部完全透明
@@ -1191,6 +1238,41 @@ let br = clamp(u.fx_time.y, 0.0, 1.0);
     } else if (hole_square) {
         col = cream;
     }
+    // 收起态空闲车票票面细节（属票据印刷本体，不占 UI shapes 层）：
+    // 左侧 1px/2px 细粗交错像素条形码 + 底行数字点，右侧检票打孔圆孔（真透明圆洞 + 紫铜细环）。
+    if (u.ticket.y > 0.5) {
+        let lp = p + u.half;
+        // 条形码（仅横票，is_vert_seam=true 表示竖向撕线的横票）：起点像素列由 ui.rs 传入 ticket.w
+        if (is_vert_seam) {
+            let bk = i32(floor(lp.x)) - i32(round(u.ticket.w));
+            let pyi = i32(floor(lp.y));
+            if (bk >= 0 && bk < 20) {
+                let on = ((710445u >> u32(bk)) & 1u) == 1u;
+                if (on && pyi >= 17 && pyi < 43) {
+                    col = dark;
+                } else if (pyi >= 45 && pyi < 47 && (bk & 1) == 0 && (((710445u >> u32(bk)) & 1u) == 1u || ((710445u >> u32(bk + 1)) & 1u) == 1u)) {
+                    col = tear_ink;
+                }
+            }
+        }
+        // 检票打孔圆孔
+        let dh = length(vec2<f32>(lp.x - u.ticket.z, p.y));
+        if (dh < 5.2 * sc) {
+            let hole_bg = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            if (is_heat) {
+                return heat_ash_over(hole_bg, p, u.half, sc, wt, fxk);
+            }
+            return hole_bg;
+        }
+        if (dh < 7.2 * sc) {
+            let ring_col = band_main_b;
+            let ring_out = vec4<f32>(ring_col, 1.0);
+            if (is_heat) {
+                return heat_ash_over(ring_out, p, u.half, sc, wt, fxk);
+            }
+            return ring_out;
+        }
+    }
     var result = vec4<f32>(col, 1.0);
     if (is_heat) {
         result = heat_ash_over(result, p, u.half, sc, wt, fxk);
@@ -1435,6 +1517,12 @@ fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_ba
             seam_y,
             g.notch_r * scale,
             g.seam_axis,
+        ],
+        ticket: [
+            g.ticket_k,
+            g.ticket_deco,
+            g.punch_offset[0] * scale,
+            g.bar_offset_x * scale,
         ],
     }
 }
