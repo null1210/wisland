@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod annotate;
 mod autostart;
+mod capture;
 mod controls;
 mod drag;
 mod gfx;
@@ -17,6 +19,7 @@ mod wechat;
 use anim::Spring;
 use gfx::{Renderer, Scene};
 use model::{Config, DownloadMonitor, Downloads, Edge, Stash, ThemeKind};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,7 +48,7 @@ struct WindowPress {
     open_msg: bool,
 }
 
-/// 拖动窗口：grab_* 是按下点相对本体中心的偏移，vx/vy 为光标平滑速度（物理像素/秒）。
+/// 拖动窗口：grab_* 是按下点相对灵动岛视觉整体（含车票存根）中点的偏移，vx/vy 为光标平滑速度（物理像素/秒）。
 struct WindowDrag {
     grab_dx: f32,
     grab_dy: f32,
@@ -66,7 +69,7 @@ struct SnapAnim {
 /// 设置里的「吸附到这条边中间」：整窗沿当前吸附边滑到该边正中，用欠阻尼弹簧做 Q 弹过冲。
 struct CenterSnap {
     edge: Edge,
-    /// 岛体在窗口内的沿边中心（逻辑像素），滑行期间保持不变（面板/胶囊随窗口整体平移）
+    /// 岛体视觉整体（主岛 + 车票存根）在窗口内的沿边中点（逻辑像素），滑行期间保持不变（面板/胶囊随窗口整体平移）
     local_center: f32,
     screen_len: f32,
     along: Spring,
@@ -95,6 +98,8 @@ struct State {
     scale: f32,
     last_tick: Instant,
     last_topmost: Instant,
+    /// 定时重新呈现分层窗口，防止锁屏/休眠/显示驱动恢复后窗口停留在空白或旧帧
+    last_repaint: Instant,
     click_through: bool,
     wants_redraw: bool,
     window_pos: (i32, i32),
@@ -135,11 +140,54 @@ struct State {
     demo_wechat_at: Instant,
     demo_wechat_sent: bool,
     update_rx: Option<mpsc::Receiver<updater::UpdateEvent>>,
+    /// 截图 / 录屏后台线程写回的状态文案（最近一次捕获结果）
+    capture_status: Arc<Mutex<String>>,
     _tray: Option<TrayIcon>,
 }
 
 struct App {
     state: Option<State>,
+}
+
+/// 追加一行生命周期/异常日志到 data/wisland.log；发布版没有控制台，用它定位意外退出。
+fn wisland_log(msg: &str) {
+    let path = model::data_dir().join("wisland.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{ts}] [pid {}] {msg}", std::process::id());
+    }
+}
+
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".into()
+        };
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        wisland_log(&format!(
+            "PANIC thread={thread} location={location} payload={payload}"
+        ));
+        default_hook(info);
+    }));
 }
 
 impl App {
@@ -148,12 +196,158 @@ impl App {
         match act {
             Action::Nav(page) => {
                 st.slider_drag = None;
+                st.ui.capture_settings_open = false;
                 st.ui.set_page(page);
                 if page == ui::Page::Controls {
                     st.controls.refresh();
                     st.ui.autostart = autostart::is_enabled();
                 }
                 st.wants_redraw = true;
+            }
+            Action::Screenshot => {
+                if !st.ui.pinned {
+                    st.ui.begin_collapse();
+                    st.ui.lock_hover_until_leave();
+                }
+                let cfg = st.config.capture.clone();
+                let hwnd_raw = st.hwnd.0 as isize;
+                let status = st.capture_status.clone();
+                capture::set_status(&status, "正在准备截图…");
+                st.wants_redraw = true;
+                std::thread::spawn(move || capture::run_screenshot(cfg, hwnd_raw, status));
+            }
+            Action::StitchImages => {
+                if !st.ui.pinned {
+                    st.ui.begin_collapse();
+                    st.ui.lock_hover_until_leave();
+                }
+                let cfg = st.config.capture.clone();
+                let hwnd_raw = st.hwnd.0 as isize;
+                let status = st.capture_status.clone();
+                capture::set_status(&status, "请选择要拼接的图片…");
+                st.wants_redraw = true;
+                std::thread::spawn(move || capture::run_stitch(cfg, hwnd_raw, status));
+            }
+            Action::ScreenRecord => {
+                if !st.ui.pinned {
+                    st.ui.begin_collapse();
+                    st.ui.lock_hover_until_leave();
+                }
+                let cfg = st.config.capture.clone();
+                let status = st.capture_status.clone();
+                capture::set_status(&status, "正在准备录制…");
+                st.wants_redraw = true;
+                std::thread::spawn(move || capture::run_record(cfg, status));
+            }
+            Action::CaptureSettings => {
+                st.ui.capture_settings_open = !st.ui.capture_settings_open;
+                if st.ui.capture_settings_open {
+                    st.ui.node_menu_open = false;
+                    st.ui.capture_cfg = st.config.capture.clone();
+                    st.ui.capture_scroll = 0;
+                }
+                st.wants_redraw = true;
+            }
+            Action::CaptureSettingsClose => {
+                st.ui.capture_settings_open = false;
+                st.ui.capture_scroll = 0;
+                st.wants_redraw = true;
+            }
+            Action::CaptureTab(tab) => {
+                st.ui.set_capture_tab(tab);
+                st.wants_redraw = true;
+            }
+            Action::CaptureScrollPage(page) => {
+                st.ui.capture_scroll_to(page);
+                st.wants_redraw = true;
+            }
+            Action::CaptureShotMode(mode) => {
+                st.config.capture.shot_mode = mode;
+                sync_capture(st);
+            }
+            Action::CaptureShotDelay(secs) => {
+                st.config.capture.shot_delay_secs = secs;
+                sync_capture(st);
+            }
+            Action::CaptureShotFormat(format) => {
+                st.config.capture.shot_format = format;
+                sync_capture(st);
+            }
+            Action::CaptureFilter(filter) => {
+                st.config.capture.shot_filter = filter;
+                sync_capture(st);
+            }
+            Action::CaptureFilterStrength(strength) => {
+                st.config.capture.shot_filter_strength = strength;
+                sync_capture(st);
+            }
+            Action::CaptureVignette(level) => {
+                st.config.capture.shot_vignette = level;
+                sync_capture(st);
+            }
+            Action::CaptureGrain(level) => {
+                st.config.capture.shot_grain = level;
+                sync_capture(st);
+            }
+            Action::CaptureToggleCopy => {
+                st.config.capture.shot_copy = !st.config.capture.shot_copy;
+                sync_capture(st);
+            }
+            Action::CaptureToggleSave => {
+                st.config.capture.shot_save = !st.config.capture.shot_save;
+                sync_capture(st);
+            }
+            Action::CaptureToggleAnnotate => {
+                st.config.capture.shot_annotate = !st.config.capture.shot_annotate;
+                sync_capture(st);
+            }
+            Action::CaptureToggleRecSys => {
+                st.config.capture.rec_system_audio = !st.config.capture.rec_system_audio;
+                sync_capture(st);
+            }
+            Action::CaptureToggleRecMic => {
+                st.config.capture.rec_mic = !st.config.capture.rec_mic;
+                sync_capture(st);
+            }
+            Action::CaptureRecDelay(secs) => {
+                st.config.capture.rec_delay_secs = secs;
+                sync_capture(st);
+            }
+            Action::CaptureToggleRecCollect => {
+                st.config.capture.rec_collect = !st.config.capture.rec_collect;
+                sync_capture(st);
+            }
+            Action::CapturePickShotDir => {
+                if let Some(dir) = capture::pick_folder(st.hwnd.0 as isize, "选择截图保存目录") {
+                    st.config.capture.shot_dir = Some(dir.display().to_string());
+                    sync_capture(st);
+                }
+                st.wants_redraw = true;
+            }
+            Action::CapturePickRecDir => {
+                if let Some(dir) = capture::pick_folder(st.hwnd.0 as isize, "选择录制保存目录") {
+                    st.config.capture.rec_dir = Some(dir.display().to_string());
+                    sync_capture(st);
+                }
+                st.wants_redraw = true;
+            }
+            Action::CaptureOpenShotDir => {
+                let dir = capture::shot_dir(&st.config.capture);
+                if let Err(e) = capture::ensure_and_open(&dir) {
+                    capture::set_status(&st.capture_status, e);
+                }
+                st.wants_redraw = true;
+            }
+            Action::CaptureOpenRecDir => {
+                let dir = capture::rec_dir(&st.config.capture);
+                if let Err(e) = capture::ensure_and_open(&dir) {
+                    capture::set_status(&st.capture_status, e);
+                }
+                st.wants_redraw = true;
+            }
+            Action::CaptureResetDefaults => {
+                st.config.capture = model::CaptureConfig::default();
+                sync_capture(st);
             }
             Action::ToggleAutostart => {
                 let target = !st.ui.autostart;
@@ -248,13 +442,6 @@ impl App {
             Action::ToggleSysProxy => {
                 toggle_sysproxy(st);
             }
-            Action::ToggleTun => {
-                if st.controls_state.clash_api {
-                    st.controls.toggle_clash_tun();
-                    sync_controls(st);
-                    st.wants_redraw = true;
-                }
-            }
             Action::ClashMode(i) => {
                 let mode = match i {
                     1 => "global",
@@ -303,6 +490,17 @@ impl App {
         let dt = (now_inst - st.last_tick).as_secs_f32().clamp(0.0, 0.05);
         let now_unix = model::now_unix();
         st.last_tick = now_inst;
+
+        // 截图 / 录屏后台线程写回的最近状态
+        let cap_status = st
+            .capture_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        if st.ui.capture_status != cap_status {
+            st.ui.capture_status = cap_status;
+            st.wants_redraw = true;
+        }
 
         // 设置页更新器事件：进度文案 / 已是最新 / 失败 / 新版本已就位准备退出
         let mut update_restarting = false;
@@ -357,6 +555,7 @@ impl App {
             st.config.refraction = true;
             st.config.save(&st.data_dir);
             st.stash.flush(now_unix);
+            wisland_log("退出：更新完成，重启新版本");
             el.exit();
             return;
         }
@@ -461,7 +660,7 @@ impl App {
                         st.ui.begin_collapse();
                         (0.0, 0.0)
                     } else {
-                        let b = st.ui.body_rect();
+                        let b = st.ui.island_rect();
                         let bcx = st.window_pos.0 as f32 + b.cx() * st.scale;
                         let bcy = st.window_pos.1 as f32 + b.cy() * st.scale;
                         (bcx - p.gx as f32, bcy - p.gy as f32)
@@ -570,6 +769,7 @@ impl App {
             if id == "quit" {
                 st.config.save(&st.data_dir);
                 st.stash.flush(now_unix);
+                wisland_log("退出：托盘菜单选择退出");
                 el.exit();
                 return;
             } else if id == "toggle" {
@@ -833,6 +1033,13 @@ impl App {
             platform::keep_topmost(st.hwnd);
         }
 
+        // 保活重绘：锁屏、休眠唤醒、分辨率/DPI 变化或显卡驱动恢复后，
+        // 分层窗口可能丢失已提交的画面；空闲时也定期重新渲染并提交一次。
+        if now_inst.duration_since(st.last_repaint) >= Duration::from_secs(8) {
+            st.last_repaint = now_inst;
+            st.wants_redraw = true;
+        }
+
         // 背景采样节奏：展开动画/拖拽/光标靠近时提速，其余空闲降到低频
         let near_island = match cursor {
             Some((x, y)) => st.ui.interactive_rect().inflate(70.0).contains(x, y),
@@ -1049,15 +1256,16 @@ fn anchored_origin(
     }
 }
 
-/// 收起态胶囊在窗口画布内沿吸附边允许的中心范围（留 2px 边距，避免胶囊被窗口裁掉）。
+/// 收起态胶囊（含当前车票存根）在窗口画布内沿吸附边允许的中点范围（避免整体被窗口裁掉）。
 fn compact_along_range(st: &State, edge: Edge) -> (f32, f32) {
+    let stub = st.ui.island_stub_extent();
     let (half, win_len) = if edge.horizontal() {
-        ((st.ui.compact_w * 0.5).max(1.0), WIN_W)
+        (((st.ui.compact_w + stub) * 0.5).max(1.0), WIN_W)
     } else {
-        (st.ui.compact_h.max(1.0) * 0.5, WIN_H)
+        (((st.ui.compact_h + stub) * 0.5).max(1.0), WIN_H)
     };
-    let lo = half + 2.0;
-    let hi = (win_len - half - 2.0).max(lo);
+    let lo = half + 3.0;
+    let hi = (win_len - half - 3.0).max(lo);
     (lo, hi)
 }
 
@@ -1073,10 +1281,14 @@ fn move_drag_window(st: &mut State, drag: &mut WindowDrag, gx: i32, gy: i32, now
         drag.last_gy = gy;
         drag.last_t = now;
     }
-    // 拖动时让本体完整留在屏幕内（收起后的胶囊半宽/半高做边距）
-    let br = st.ui.body_rect();
-    let half_w = ((br.w * 0.5).min(st.ui.compact_w * 0.5).max(1.0) * scale).min(st.screen_w as f32 * 0.5);
-    let half_h = ((br.h * 0.5).min(st.ui.compact_h.max(1.0) * 0.5).max(1.0) * scale)
+    // 拖动时让整座灵动岛（主岛 + 车票存根）完整留在屏幕内，拖动中点取视觉总外框中点
+    let ir = st.ui.island_rect();
+    let stub = st.ui.island_stub_extent();
+    let compact_visual_w = st.ui.compact_w + if st.ui.edge.horizontal() { stub } else { 0.0 };
+    let compact_visual_h = st.ui.compact_h + if st.ui.edge.horizontal() { 0.0 } else { stub };
+    let half_w = ((ir.w * 0.5).min(compact_visual_w * 0.5).max(1.0) * scale)
+        .min(st.screen_w as f32 * 0.5);
+    let half_h = ((ir.h * 0.5).min(compact_visual_h * 0.5).max(1.0) * scale)
         .min(st.screen_h as f32 * 0.5);
     let target_cx = (gx as f32 + drag.grab_dx).clamp(half_w, (st.screen_w as f32 - half_w).max(half_w));
     let target_cy = (gy as f32 + drag.grab_dy).clamp(half_h, (st.screen_h as f32 - half_h).max(half_h));
@@ -1095,7 +1307,7 @@ fn finish_window_drag(st: &mut State, drag: WindowDrag) {
     st.window_press = None;
     st.ui.drag_hold = true;
     let scale = st.scale.max(0.25);
-    let r = st.ui.body_rect();
+    let r = st.ui.island_rect();
     let left = st.window_pos.0 as f32 + r.x * scale;
     let top = st.window_pos.1 as f32 + r.y * scale;
     let right = left + r.w * scale;
@@ -1173,13 +1385,13 @@ fn screen_along_max_origin(st: &State, edge: Edge) -> i32 {
     }
 }
 
-/// 把灵动岛沿当前吸附边平滑滑到这条边的正中间：移动整个窗口，岛体在窗口内位置不变，
-/// 结束后把新的 pos 写回配置（不改动「回原点」的 home_pos/home_edge）。
+/// 把灵动岛沿当前吸附边平滑滑到这条边的正中间：以整座灵动岛（主岛 + 车票存根）的
+/// 视觉中点对齐屏幕中点；移动整个窗口，结束后把新的 pos 写回配置（不改动「回原点」的 home_pos/home_edge）。
 fn snap_to_edge_center(st: &mut State) {
     let edge = st.ui.edge;
     let scale = st.scale.max(0.25);
-    let br = st.ui.body_rect();
-    let local_center = if edge.horizontal() { br.cx() } else { br.cy() };
+    let ir = st.ui.island_rect();
+    let local_center = if edge.horizontal() { ir.cx() } else { ir.cy() };
     let len = screen_along_len(st, edge).max(1.0);
     let target_global = len * 0.5;
     let max_origin = screen_along_max_origin(st, edge);
@@ -1244,7 +1456,9 @@ fn go_home(st: &mut State) {
     // 同一吸附边：窗口立即以原点为中心摆好，胶囊从当前位置沿边弹簧滑回原点
     // 不同吸附边：窗口直接定位到原点边，胶囊直接出现（旧版同款行为）
     let start_global = if same_edge {
-        window_along_origin(st.window_pos, home_edge) as f32 + st.ui.body_along * scale
+        let ir = st.ui.island_rect();
+        let local_center = if home_edge.horizontal() { ir.cx() } else { ir.cy() };
+        window_along_origin(st.window_pos, home_edge) as f32 + local_center * scale
     } else {
         home_global
     };
@@ -1302,6 +1516,14 @@ fn move_window_to(st: &mut State, x: i32, y: i32) {
 fn sync_controls(st: &mut State) {
     st.controls_state = st.controls.snapshot();
     st.controls_ver = st.controls.version();
+}
+
+/// 捕获设置变更：规整字段，同步给界面并写回 config.json。
+fn sync_capture(st: &mut State) {
+    st.config.capture.normalize();
+    st.ui.capture_cfg = st.config.capture.clone();
+    st.config.save(&st.data_dir);
+    st.wants_redraw = true;
 }
 
 fn apply_slider_value(st: &mut State, kind: SliderDrag, lx: f32) {
@@ -1618,6 +1840,7 @@ impl ApplicationHandler for App {
         let mut ui = Ui::new(config.pinned, config.refraction, config.theme);
         ui.autostart = autostart::is_enabled();
         ui.weather_fx_enabled = config.weather_fx;
+        ui.capture_cfg = config.capture.clone();
         ui.edge = edge;
         {
             let origin_along = window_along_origin((wx, wy), edge) as f32;
@@ -1688,6 +1911,7 @@ impl ApplicationHandler for App {
             scale,
             last_tick: Instant::now(),
             last_topmost: Instant::now(),
+            last_repaint: Instant::now(),
             click_through: false,
             wants_redraw: true,
             window_pos: (wx, wy),
@@ -1714,6 +1938,7 @@ impl ApplicationHandler for App {
             demo_wechat_at: Instant::now(),
             demo_wechat_sent: false,
             update_rx: None,
+            capture_status: Arc::new(Mutex::new("尚未执行捕获".to_string())),
             _tray: tray,
         });
 
@@ -1732,6 +1957,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 st.config.save(&st.data_dir);
                 st.stash.flush(model::now_unix());
+                wisland_log("退出：窗口收到 CloseRequested");
                 el.exit();
             }
             WindowEvent::Resized(size) => {
@@ -1759,6 +1985,14 @@ impl ApplicationHandler for App {
                     // 节点选择浮层：滚轮上下滚动列表
                     let total = st.controls_state.clash_nodes.len().min(60);
                     st.ui.scroll_node_menu(if dy < 0.0 { 1 } else { -1 }, total);
+                    st.wants_redraw = true;
+                } else if dy.abs() > 0.01
+                    && st.ui.expanded_target
+                    && st.ui.page == ui::Page::Controls
+                    && st.ui.capture_settings_open
+                {
+                    // 捕获设置：滚轮翻页查看超出内容
+                    st.ui.scroll_capture_settings(if dy < 0.0 { 1 } else { -1 });
                     st.wants_redraw = true;
                 } else if dy.abs() > 0.01
                     && !st.ui.expanded_target
@@ -1950,9 +2184,12 @@ fn copy_to_clipboard(text: &str) {
 }
 
 fn main() {
+    install_panic_logger();
+    wisland_log("启动");
     let event_loop = match EventLoop::new() {
         Ok(e) => e,
         Err(e) => {
+            wisland_log(&format!("创建事件循环失败: {e}"));
             eprintln!("[wisland] 创建事件循环失败: {e}");
             return;
         }
@@ -1960,8 +2197,10 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App { state: None };
     if let Err(e) = event_loop.run_app(&mut app) {
+        wisland_log(&format!("事件循环异常退出: {e}"));
         eprintln!("[wisland] 事件循环异常退出: {e}");
     }
+    wisland_log("事件循环结束");
 }
 #[cfg(test)]
 mod tray_icon_tests {

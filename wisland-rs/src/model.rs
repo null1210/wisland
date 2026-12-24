@@ -74,6 +74,208 @@ impl Edge {
     }
 }
 
+/// 截图范围：区域选择 / 当前屏幕 / 当前窗口（参考 Snow Shot 的捕获范围）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Region,
+    Fullscreen,
+    Window,
+    /// 滚动长截图：选区后自动向下滚动并拼接重叠区域
+    Scroll,
+}
+
+impl CaptureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Region => "区域",
+            CaptureMode::Fullscreen => "全屏",
+            CaptureMode::Window => "窗口",
+            CaptureMode::Scroll => "长截图",
+        }
+    }
+}
+
+/// 截图保存格式（PNG 无损 / JPG 高质量有损 / WebP 无损）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "PNG",
+            ImageFormat::Jpeg => "JPG",
+            ImageFormat::Webp => "WebP",
+        }
+    }
+}
+
+/// 截图捕获滤镜预设：在复制 / 保存 / 标注前统一样式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureFilter {
+    #[default]
+    None,
+    Warm,
+    Cool,
+    Mono,
+    Film,
+    Vintage,
+    Vivid,
+    Soft,
+}
+
+impl CaptureFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureFilter::None => "原图",
+            CaptureFilter::Warm => "暖调",
+            CaptureFilter::Cool => "冷调",
+            CaptureFilter::Mono => "黑白",
+            CaptureFilter::Film => "胶片",
+            CaptureFilter::Vintage => "复古",
+            CaptureFilter::Vivid => "鲜艳",
+            CaptureFilter::Soft => "柔和",
+        }
+    }
+}
+
+/// 截图 / 录屏捕获设置；所有字段带 serde 默认值，旧 config.json 缺省时自动补齐。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    /// 截图范围
+    #[serde(default)]
+    pub shot_mode: CaptureMode,
+    /// 截图延时（秒）：0 / 3 / 5 / 10
+    #[serde(default)]
+    pub shot_delay_secs: u8,
+    /// 截图后复制到剪贴板
+    #[serde(default = "default_true")]
+    pub shot_copy: bool,
+    /// 截图后自动保存文件
+    #[serde(default = "default_true")]
+    pub shot_save: bool,
+    /// 截图文件格式
+    #[serde(default)]
+    pub shot_format: ImageFormat,
+    /// 截图保存目录；None = 系统「图片\Screenshots」
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot_dir: Option<String>,
+    /// 截图完成后打开标注编辑器（矩形 / 椭圆 / 箭头 / 文字 / 序号 / 高亮 / 马赛克等）
+    #[serde(default = "default_true")]
+    pub shot_annotate: bool,
+    /// 截图滤镜预设（作用于保存、复制、标注预览、长截图与拼接截图）
+    #[serde(default)]
+    pub shot_filter: CaptureFilter,
+    /// 滤镜强度（百分比）：25 / 50 / 75 / 100
+    #[serde(default = "default_filter_strength")]
+    pub shot_filter_strength: u8,
+    /// 暗角强度：0 关闭 / 1 轻 / 2 中 / 3 强
+    #[serde(default)]
+    pub shot_vignette: u8,
+    /// 胶片颗粒强度：0 关闭 / 1 轻 / 2 中 / 3 强
+    #[serde(default)]
+    pub shot_grain: u8,
+    /// 录屏时开启系统声音
+    #[serde(default = "default_true")]
+    pub rec_system_audio: bool,
+    /// 录屏时开启麦克风
+    #[serde(default)]
+    pub rec_mic: bool,
+    /// 打开录屏选区前的延时（秒）：0 / 3 / 5 / 10
+    #[serde(default)]
+    pub rec_delay_secs: u8,
+    /// 录屏保存后自动归入 rec_dir
+    #[serde(default = "default_true")]
+    pub rec_collect: bool,
+    /// 录屏保存目录；None = 系统「视频\屏幕录制」
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rec_dir: Option<String>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            shot_mode: CaptureMode::Region,
+            shot_delay_secs: 0,
+            shot_copy: true,
+            shot_save: true,
+            shot_format: ImageFormat::Png,
+            shot_dir: None,
+            shot_annotate: true,
+            shot_filter: CaptureFilter::None,
+            shot_filter_strength: 100,
+            shot_vignette: 0,
+            shot_grain: 0,
+            rec_system_audio: true,
+            rec_mic: false,
+            rec_delay_secs: 0,
+            rec_collect: true,
+            rec_dir: None,
+        }
+    }
+}
+
+impl CaptureConfig {
+    /// 将延时与目录字段规整到 UI 可表示的范围。
+    pub fn normalize(&mut self) {
+        self.shot_delay_secs = normalize_delay(self.shot_delay_secs);
+        self.rec_delay_secs = normalize_delay(self.rec_delay_secs);
+        self.shot_dir = self
+            .shot_dir
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.rec_dir = self
+            .rec_dir
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.shot_filter_strength = match self.shot_filter_strength {
+            0..=37 => 25,
+            38..=62 => 50,
+            63..=87 => 75,
+            _ => 100,
+        };
+        self.shot_vignette = self.shot_vignette.min(3);
+        self.shot_grain = self.shot_grain.min(3);
+    }
+}
+
+fn default_filter_strength() -> u8 {
+    100
+}
+
+impl CaptureConfig {
+    pub fn has_filter(&self) -> bool {
+        self.shot_filter != CaptureFilter::None || self.shot_vignette > 0 || self.shot_grain > 0
+    }
+}
+
+pub fn normalize_delay(v: u8) -> u8 {
+    match v {
+        0 => 0,
+        1..=4 => 3,
+        5..=7 => 5,
+        _ => 10,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_pos")]
@@ -102,6 +304,9 @@ pub struct Config {
     pub weather_lat: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_lon: Option<f64>,
+    /// 截图 / 录屏捕获设置（缺省字段自动取默认值，兼容旧配置）
+    #[serde(default)]
+    pub capture: CaptureConfig,
 }
 
 fn default_pos() -> f64 {
@@ -128,6 +333,7 @@ impl Default for Config {
             weather_place: None,
             weather_lat: None,
             weather_lon: None,
+            capture: CaptureConfig::default(),
         }
     }
 }
@@ -199,6 +405,7 @@ impl Config {
                             if cfg.home_pos.is_none() {
                                 cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));
                             }
+                            cfg.capture.normalize();
                             return cfg;
                         }
                     }
@@ -231,6 +438,7 @@ impl Config {
         }
         // 折射已固定默认开启：旧配置里存过 false 也强制打开
         cfg.refraction = true;
+        cfg.capture.normalize();
         cfg
     }
 

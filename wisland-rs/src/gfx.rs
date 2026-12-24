@@ -155,13 +155,62 @@ fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
     return o;
 }
 
+// 连续曲率圆角（Squircle）：角落区域采用 n=4 超椭圆 x^4 + y^4 = r^4，
+// 从直边进入圆角时曲率由 0 连续增大、离开时再连续归零（G2 连续），
+// 消除普通 1/4 圆弧与直线接口处的曲率突变。
+// 输入 q 为角点中心坐标（两轴均 > 0），返回到超椭圆边界的近似欧氏有符号距离。
+fn sd_squircle_corner(q: vec2<f32>, rr: f32) -> f32 {
+    let inv = 1.0 / max(rr, 0.001);
+    let x = max(q.x, 0.0) * inv;
+    let y = max(q.y, 0.0) * inv;
+    let f0 = x * x * x * x + y * y * y * y;
+    // 先沿径向投到超椭圆上，再用 3 步牛顿迭代求最近点，保证描边/阴影距离准确
+    let radial = pow(max(f0, 1e-8), -0.25);
+    var u = max(x * radial, 1e-4);
+    var v = max(y * radial, 1e-4);
+    for (var i = 0; i < 3; i = i + 1) {
+        let u2 = u * u;
+        let v2 = v * v;
+        let u3 = u2 * u;
+        let v3 = v2 * v;
+        let g1 = u2 * u2 + v2 * v2 - 1.0;
+        let g2 = (x - u) * v3 - (y - v) * u3;
+        let j11 = 4.0 * u3;
+        let j12 = 4.0 * v3;
+        let j21 = -v3 - 3.0 * u2 * (y - v);
+        let j22 = 3.0 * v2 * (x - u) + u3;
+        let det = j11 * j22 - j12 * j21;
+        if (abs(det) > 1e-7) {
+            let du = (g1 * j22 - g2 * j12) / det;
+            let dv = (j11 * g2 - j21 * g1) / det;
+            u = clamp(u - du, 0.0, 2.0);
+            v = clamp(v - dv, 0.0, 2.0);
+        }
+    }
+    let sign_sd = select(1.0, -1.0, f0 < 1.0);
+    return length(vec2<f32>(x - u, y - v)) * rr * sign_sd;
+}
+
 fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
     var rr = r.x;
     if (p.x >= 0.0 && p.y < 0.0) { rr = r.y; }
     else if (p.x >= 0.0 && p.y >= 0.0) { rr = r.z; }
     else if (p.x < 0.0 && p.y >= 0.0) { rr = r.w; }
+    rr = min(rr, min(b.x, b.y));
     let q = abs(p) - b + vec2<f32>(rr, rr);
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+    if (rr <= 0.001) {
+        return max(q.x, q.y);
+    }
+    if (q.x <= 0.0 && q.y <= 0.0) {
+        return max(q.x, q.y) - rr;
+    }
+    if (q.x <= 0.0) {
+        return q.y - rr;
+    }
+    if (q.y <= 0.0) {
+        return q.x - rr;
+    }
+    return sd_squircle_corner(q, rr);
 }
 
 // 车票式轮廓：圆角矩形 + 拼接线两端的小内凹缺口。
@@ -183,6 +232,35 @@ fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>) -> f32 {
         sd = max(sd, -cut);
     }
     return sd;
+}
+
+// 像素游戏风车票内部深度场：q 为 2px 像素格中心坐标，返回像素内部深度（逻辑像素*sc）。
+// 在任意内部像素格中心，返回值恒为 sc 的奇数倍（s, 3s, 5s...），因此 2px 外框/内框线宽度精确无羽化。
+fn px_ticket_depth(q: vec2<f32>, b: vec2<f32>, seam: vec4<f32>, cell: f32) -> f32 {
+    let be = floor(b / cell + 0.5) * cell;
+    let qb = abs(q);
+    var d = min(be.x - qb.x, be.y - qb.y);
+    // 阶梯切角：45° 切线在 2px 格上量化为 1-2-3 阶梯角，d_cut 同样在格中心取奇数倍 s
+    let cut = 4.0 * cell;
+    let d_cut = (be.x + be.y - cut) - (qb.x + qb.y) + 0.5 * cell;
+    d = min(d, d_cut);
+    // 方形拼接缺口：sx/sy 落在格边界上，hw/depth 为 cell 整数倍，缺口壁间距离同样为奇数倍 s
+    if (seam.z > 0.3) {
+        let hw = max(floor(seam.z / cell + 0.5), 1.0) * cell;
+        let depth = 2.0 * cell;
+        if (seam.w < 0.5) {
+            let sx = round(seam.x / cell) * cell;
+            let n1 = max(abs(q.x - sx) - hw, abs(q.y - (-be.y)) - depth);
+            let n2 = max(abs(q.x - sx) - hw, abs(q.y - be.y) - depth);
+            d = min(d, min(n1, n2));
+        } else {
+            let sy = round(seam.y / cell) * cell;
+            let n1 = max(abs(q.y - sy) - hw, abs(q.x - (-be.x)) - depth);
+            let n2 = max(abs(q.y - sy) - hw, abs(q.x - be.x) - depth);
+            d = min(d, min(n1, n2));
+        }
+    }
+    return d;
 }
 
 // 平滑并集：让烧毁缺口由几块圆弧自然融合成一条连续柔和的不规则焦边
@@ -751,47 +829,80 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     }
     let mask = clamp(0.5 - sd, 0.0, 1.0);
 
-    // Create 主题：不透明羊皮纸大底 + 1px 深色描边 + 1px 内侧细线；无渐变/玻璃/柔光/厚投影。
+    // Create 主题（像素游戏风）：2px 像素格阶梯切角轮廓 + 方形拼接缺口 + 零抗锯齿像素双层框；
+    // 羊皮纸大底 #e4cca9、紫铜存根 #875a4d，天气像素动效全部保留并收在像素框内。
     if (u.extra.y > 0.5) {
-        let line_a = clamp(1.25 - abs(sd), 0.0, 1.0) * (245.0 / 255.0);
-        let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0; // 奶油 / 奶茶色描边
-        // 车票存根区域：与控制页亮度条填充同色（CR_COPPER_LIGHT #875a4d）
+        let cell = 2.0 * sc;
+        let q = floor(p / cell) * cell + vec2<f32>(0.5 * cell, 0.5 * cell);
+        let px_d = px_ticket_depth(q, u.half, u.seam, cell);
+        let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
+        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // #875a4d 存根紫铜
+        let copper_main = vec3<f32>(113.0, 74.0, 64.0) / 255.0; // #714a40 内框紫铜线
+        let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
+
         var in_stub = false;
+        var seam_line_coord = 0.0;
+        var stub_dir = -1.0;
         if (u.seam.z > 0.3) {
             if (u.seam.w < 0.5) {
-                in_stub = select(p.x > u.seam.x, p.x < u.seam.x, u.seam.x < 0.0);
+                let sx = round(u.seam.x / cell) * cell;
+                in_stub = select(q.x > sx, q.x < sx, u.seam.x < 0.0);
+                stub_dir = select(1.0, -1.0, u.seam.x < 0.0);
+                seam_line_coord = sx;
             } else {
-                in_stub = select(p.y > u.seam.y, p.y < u.seam.y, u.seam.y < 0.0);
+                let sy = round(u.seam.y / cell) * cell;
+                in_stub = select(q.y > sy, q.y < sy, u.seam.y < 0.0);
+                stub_dir = select(1.0, -1.0, u.seam.y < 0.0);
+                seam_line_coord = sy;
             }
         }
-        let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
-        let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // 紫铜红 #875a4d（存根底色）
-        // 最外沿统一黑色描边：灵动岛与存根的外轮廓高度保持一致。
-        let frame = dark;
-        let wt = u.fx_time.x * 0.20943951; // 30 秒一个基准周期，3600 秒整循环无缝
-        if (sd >= 1.0) {
-            let early = vec4<f32>(frame * line_a, line_a);
+        let wt = u.fx_time.x * 0.20943951;
+        if (px_d < 0.0 || (is_heat && burn < 0.0)) {
+            // 纯像素硬边轮廓：外部像素完全透明（无黑边抗锯齿灰边）
+            let empty = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             if (is_heat) {
-                // 缺口/面板外的透明区域也要能接住飘出来的灰烬
-                return heat_ash_over(early, p, u.half, sc, wt, fxk);
+                return heat_ash_over(empty, p, u.half, sc, wt, fxk);
             }
-            return early;
+            return empty;
         }
-        let d = max(-sd, 0.0);
-        let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // 羊皮纸 #e4cca9
+
         var col = select(paper, copper, in_stub);
-        // 内侧细线：存根保留奶油描边；右侧灵动岛/主面板改成和岛身一致的羊皮纸色（不再露出白线）
-        let inner_line = clamp(1.0 - abs(d - 3.5), 0.0, 1.0) * 0.92;
-        let inner_col = select(paper, cream, in_stub);
-        col = mix(col, inner_col, inner_line);
-        // 主描边：右侧灵动岛取存根的紫铜红；存根保持原来的黑色外框。
-        let primary = select(copper, dark, in_stub);
-        let edge_w = select(2.6, 1.15, in_stub);
-        let edge = clamp(edge_w - d, 0.0, 1.0);
-        col = mix(col, primary, edge);
-        // 右侧灵动岛最外沿保留一圈细黑边，与存根的黑色外轮廓对齐高度。
-        let hair = select(clamp(0.55 - d, 0.0, 1.0), 0.0, in_stub);
-        col = mix(col, dark, hair);
+        // 主体双层像素框：0..2px 黑边 + 2..4px 紫铜带；存根 0..2px 黑边 + 2..4px 奶油线
+        if (px_d < 2.0 * sc) {
+            col = dark;
+        } else if (!in_stub && px_d < 4.0 * sc) {
+            col = copper_main;
+        } else if (in_stub && px_d < 4.0 * sc) {
+            col = cream;
+        }
+
+        // 拼接分割线（2px 深紫铜竖线/横线）+ 存根侧 2×2 方形齿孔（每 8px 一枚，精确整格）
+        if (u.seam.z > 0.3) {
+            let seam_k = smoothstep(0.3, 0.8, u.seam.z);
+            if (seam_k > 0.01 && px_d >= 4.0 * sc) {
+                let divider_c = seam_line_coord - stub_dir * (0.5 * cell);
+                let hole_c = seam_line_coord + stub_dir * (1.5 * cell);
+                let pitch = 4.0 * cell;
+                if (u.seam.w < 0.5) {
+                    if (abs(q.x - divider_c) < 0.5 * cell) {
+                        col = mix(col, copper_main, seam_k);
+                    }
+                    let cy = floor(q.y / pitch) * pitch + 1.5 * cell;
+                    if (abs(q.x - hole_c) < 0.5 * cell && abs(q.y - cy) < 0.5 * cell) {
+                        col = mix(col, dark, seam_k);
+                    }
+                } else {
+                    if (abs(q.y - divider_c) < 0.5 * cell) {
+                        col = mix(col, copper_main, seam_k);
+                    }
+                    let cx = floor(q.x / pitch) * pitch + 1.5 * cell;
+                    if (abs(q.y - hole_c) < 0.5 * cell && abs(q.x - cx) < 0.5 * cell) {
+                        col = mix(col, dark, seam_k);
+                    }
+                }
+            }
+        }
 
         // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
         // 1) 雨天：12 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
@@ -1053,11 +1164,16 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             col = dust_wisp(col, px, py, w, h, 0.34, 0.86, 0.20, 8.0, wt, sc, fxk, dust_copper, paper, 0.26);
         }
 
-        let body = vec4<f32>(col, 1.0);
-        let outside = vec4<f32>(frame * line_a, line_a);
-        var result = mix(outside, body, mask);
+        // 天气像素动效绘制完成后重描外框带，保证雨雪/云雾不盖住像素外框（外框始终 100% 利落）
+        if (px_d < 2.0 * sc) {
+            col = dark;
+        } else if (!in_stub && px_d < 4.0 * sc) {
+            col = copper_main;
+        } else if (in_stub && px_d < 4.0 * sc) {
+            col = cream;
+        }
+        var result = vec4<f32>(col, 1.0);
         if (is_heat) {
-            // 烧毁区灰烬飘在纸面、缺口与面板外侧之上
             result = heat_ash_over(result, p, u.half, sc, wt, fxk);
         }
         return result;

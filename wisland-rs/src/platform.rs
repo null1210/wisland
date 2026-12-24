@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
 };
 
@@ -187,7 +187,8 @@ pub fn keep_topmost(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            // 每次置顶顺便重新显示：系统锁屏/休眠恢复或桌面切换后窗口即使被隐藏也能回来
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }
@@ -490,6 +491,271 @@ fn box_blur_3x3(px: &mut [u8], w: usize, h: usize) {
             px[o + 1] = (g / n) as u8;
             px[o + 2] = (b / n) as u8;
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordOptions {
+    pub microphone: bool,
+    pub system_audio: bool,
+}
+
+/// 调起 Windows 自带截图工具录屏覆盖层：先打开 `ms-screenclip:`，再用 UI Automation
+/// 把捕获模式切到“屏幕录制”，并在选区工具条出现后同步麦克风 / 系统声音开关。
+/// 返回是否成功拉起覆盖层。
+pub fn open_snipping_recording(options: RecordOptions) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let uri_w: Vec<u16> = "ms-screenclip:\0".encode_utf16().collect();
+    let launched = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(uri_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let opened = if launched.0 as isize > 32 {
+        true
+    } else {
+        std::process::Command::new("explorer")
+            .arg("ms-screenclip:")
+            .spawn()
+            .is_ok()
+    };
+    if !opened {
+        return false;
+    }
+    std::thread::spawn(move || snipping_prepare_recording(options));
+    true
+}
+
+/// 枚举当前运行的 SnippingTool.exe 进程 ID。
+fn snipping_tool_pids() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("SnippingTool.exe") {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+/// 根据截图工具按钮的无障碍名称推断当前是“开启”还是“关闭”。
+fn audio_enabled_from_name(name: &str, microphone: bool) -> Option<bool> {
+    let lower = name.to_ascii_lowercase();
+    if microphone {
+        if name.contains("选择以取消麦克风静音") || lower.contains("unmute microphone") {
+            return Some(false);
+        }
+        if name.contains("选择以将麦克风静音") || lower.contains("mute microphone") {
+            return Some(true);
+        }
+        if name.contains("麦克风") || lower.contains("microphone") {
+            let muted = (name.contains("已静音") && !name.contains("取消静音"))
+                || (lower.contains("muted") && !lower.contains("unmuted"));
+            return Some(!muted);
+        }
+    } else {
+        if name.contains("选择以取消系统音频静音") || lower.contains("unmute system audio") {
+            return Some(false);
+        }
+        if name.contains("选择以将系统音频静音") || lower.contains("mute system audio") {
+            return Some(true);
+        }
+        if name.contains("系统音频") || lower.contains("system audio") {
+            let muted = (name.contains("已静音") && !name.contains("取消静音"))
+                || (lower.contains("muted") && !lower.contains("unmuted"));
+            return Some(!muted);
+        }
+    }
+    None
+}
+
+/// 后台 UIA 协调：切到录屏模式，并在选区工具条出现后按设置同步麦克风 / 系统音频。
+fn snipping_prepare_recording(options: RecordOptions) {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::System::Variant::{VARIANT, VT_I4};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
+        ToggleState_On, TreeScope_Children, TreeScope_Descendants, UIA_InvokePatternId,
+        UIA_ProcessIdPropertyId, UIA_TogglePatternId,
+    };
+
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        let _ = (|| -> windows::core::Result<()> {
+            let automation: IUIAutomation = CoCreateInstance(
+                &CUIAutomation,
+                None::<&windows::core::IUnknown>,
+                CLSCTX_INPROC_SERVER,
+            )?;
+            let root = automation.GetRootElement()?;
+            let true_cond = automation.CreateTrueCondition()?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut record_mode_set = false;
+            let mut mic_done = false;
+            let mut sys_done = false;
+            let mut idle_after_overlay = 0u32;
+
+            loop {
+                let pids = snipping_tool_pids();
+                if pids.is_empty() && record_mode_set {
+                    break;
+                }
+                let mut saw_overlay = false;
+                let mut saw_audio_controls = false;
+                for pid in pids {
+                    let mut var = VARIANT::default();
+                    {
+                        let inner = &mut *var.Anonymous.Anonymous;
+                        inner.vt = VT_I4;
+                        inner.Anonymous.lVal = pid as i32;
+                    }
+                    let Ok(pid_cond) =
+                        automation.CreatePropertyCondition(UIA_ProcessIdPropertyId, &var)
+                    else {
+                        continue;
+                    };
+                    let Ok(windows_arr) = root.FindAll(TreeScope_Children, &pid_cond) else {
+                        continue;
+                    };
+                    let Ok(window_count) = windows_arr.Length() else {
+                        continue;
+                    };
+                    for wi in 0..window_count {
+                        let Ok(win) = windows_arr.GetElement(wi) else {
+                            continue;
+                        };
+                        let Ok(elements) = win.FindAll(TreeScope_Descendants, &true_cond) else {
+                            continue;
+                        };
+                        let Ok(count) = elements.Length() else {
+                            continue;
+                        };
+                        for i in 0..count {
+                            let Ok(el) = elements.GetElement(i) else {
+                                continue;
+                            };
+                            let Ok(aid_bstr) = el.CurrentAutomationId() else {
+                                continue;
+                            };
+                            let aid = aid_bstr.to_string();
+                            match aid.as_str() {
+                                "CaptureModeToggleSwitch" => {
+                                    saw_overlay = true;
+                                    if !record_mode_set {
+                                        if let Ok(toggle) =
+                                            el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                                UIA_TogglePatternId,
+                                            )
+                                        {
+                                            let on = toggle
+                                                .CurrentToggleState()
+                                                .map(|s| s == ToggleState_On)
+                                                .unwrap_or(false);
+                                            if !on {
+                                                let _ = toggle.Toggle();
+                                            }
+                                        }
+                                        record_mode_set = true;
+                                    }
+                                }
+                                "MicrophoneToggleButton" if !mic_done => {
+                                    saw_audio_controls = true;
+                                    if let Ok(name) = el.CurrentName() {
+                                        if let Some(on) =
+                                            audio_enabled_from_name(&name.to_string(), true)
+                                        {
+                                            if on != options.microphone {
+                                                if let Ok(invoke) = el
+                                                    .GetCurrentPatternAs::<
+                                                        IUIAutomationInvokePattern,
+                                                    >(UIA_InvokePatternId)
+                                                {
+                                                    let _ = invoke.Invoke();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    mic_done = true;
+                                }
+                                "SystemAudioToggleButton" if !sys_done => {
+                                    saw_audio_controls = true;
+                                    if let Ok(name) = el.CurrentName() {
+                                        if let Some(on) =
+                                            audio_enabled_from_name(&name.to_string(), false)
+                                        {
+                                            if on != options.system_audio {
+                                                if let Ok(invoke) = el
+                                                    .GetCurrentPatternAs::<
+                                                        IUIAutomationInvokePattern,
+                                                    >(UIA_InvokePatternId)
+                                                {
+                                                    let _ = invoke.Invoke();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    sys_done = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if record_mode_set && !saw_overlay && !saw_audio_controls {
+                    idle_after_overlay += 1;
+                    if idle_after_overlay >= 10 {
+                        break;
+                    }
+                } else {
+                    idle_after_overlay = 0;
+                }
+                if (mic_done && sys_done) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(())
+        })();
+        CoUninitialize();
     }
 }
 

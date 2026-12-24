@@ -27,7 +27,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Destination "
 
 - `-Launch`：安装完成后立即启动 Wisland；
 - `-NoShortcut`：不创建桌面快捷方式；
-- `-ShortcutName "名称"`：自定义企业快捷方式名称（默认 `Wisland`）。
+- `-ShortcutName "名称"`：自定义桌面快捷方式名称（默认 `Wisland`）。
 
 ## 如果脚本无法下载 Release
 

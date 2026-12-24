@@ -2533,7 +2533,21 @@ fn fetch_proxies(
 
 fn launch_clash_app() {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    // Rclash 优先（当前默认代理客户端）
+    // Rclash 优先（当前默认代理客户端），程序本体已迁到 DeskBox 常用/GitHub项目 下
+    // 同时兼容仍在 LOCALAPPDATA / Program Files 的旧安装。
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        candidates.push(
+            std::path::PathBuf::from(&home)
+                .join("DeskBox")
+                .join("常用")
+                .join("GitHub项目")
+                .join("Rclash")
+                .join("rclash_app.exe"),
+        );
+    }
+    candidates.push(std::path::PathBuf::from(
+        r"C:\Users\Plume\DeskBox\常用\GitHub项目\Rclash\rclash_app.exe",
+    ));
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         candidates.push(
             std::path::PathBuf::from(&la)

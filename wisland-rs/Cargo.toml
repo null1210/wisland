@@ -1,6 +1,6 @@
 [package]
 name = "wisland-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Rust native rewrite of Wisland - liquid glass dynamic island"
 
@@ -17,6 +17,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
@@ -28,8 +29,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_Common",
+    "Win32_System_DataExchange",
     "Win32_System_WinRT",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
@@ -63,4 +67,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# 后台线程（媒体、天气、微信、背景采样等）即使 panic 也只结束该线程，
+# 不能把整个灵动岛进程带走；panic 现场由 main 里的 hook 写入日志。
+panic = "unwind"
