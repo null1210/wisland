@@ -234,33 +234,51 @@ fn sd_shape(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>, seam: vec4<f32>) -> f32 {
     return sd;
 }
 
-// 像素游戏风车票内部深度场：q 为 2px 像素格中心坐标，返回像素内部深度（逻辑像素*sc）。
-// 在任意内部像素格中心，返回值恒为 sc 的奇数倍（s, 3s, 5s...），因此 2px 外框/内框线宽度精确无羽化。
-fn px_ticket_depth(q: vec2<f32>, b: vec2<f32>, seam: vec4<f32>, cell: f32) -> f32 {
-    let be = floor(b / cell + 0.5) * cell;
-    let qb = abs(q);
-    var d = min(be.x - qb.x, be.y - qb.y);
-    // 阶梯切角：45° 切线在 2px 格上量化为 1-2-3 阶梯角，d_cut 同样在格中心取奇数倍 s
-    let cut = 4.0 * cell;
-    let d_cut = (be.x + be.y - cut) - (qb.x + qb.y) + 0.5 * cell;
-    d = min(d, d_cut);
-    // 方形拼接缺口：sx/sy 落在格边界上，hw/depth 为 cell 整数倍，缺口壁间距离同样为奇数倍 s
-    if (seam.z > 0.3) {
-        let hw = max(floor(seam.z / cell + 0.5), 1.0) * cell;
-        let depth = 2.0 * cell;
-        if (seam.w < 0.5) {
-            let sx = round(seam.x / cell) * cell;
-            let n1 = max(abs(q.x - sx) - hw, abs(q.y - (-be.y)) - depth);
-            let n2 = max(abs(q.x - sx) - hw, abs(q.y - be.y) - depth);
-            d = min(d, min(n1, n2));
-        } else {
-            let sy = round(seam.y / cell) * cell;
-            let n1 = max(abs(q.y - sy) - hw, abs(q.x - (-be.x)) - depth);
-            let n2 = max(abs(q.y - sy) - hw, abs(q.x - be.x) - depth);
-            d = min(d, min(n1, n2));
+// 像素游戏风车票格网占用判定（纯整数格索引，零亚像素羽化）：
+// a 为沿票长方向格号（拼接缝法向），b 为跨票厚方向格号（沿拼接缝方向），seam_a 为拼接缝中心格号。
+// 外四角为 4-2-0 像素阶梯圆角（用户钦定存根外侧圆角与像素圆角语言统一）；
+// 拼接缝两端（b=0 与 b=nb-1 外缘）各切 2 格深、3→1 格收窄的像素半圆撕票缺口。
+fn create_cell_inside(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
+    if (a < 0 || b < 0 || a >= na || b >= nb) {
+        return false;
+    }
+    let ad = min(a, na - 1 - a);
+    let bd = min(b, nb - 1 - b);
+    if ((ad == 0 && bd <= 1) || (bd == 0 && ad <= 1)) {
+        return false;
+    }
+    if (has_seam && bd < 2) {
+        let ds = abs(a - seam_a);
+        if ((bd == 0 && ds <= 1) || (bd == 1 && ds == 0)) {
+            return false;
         }
     }
-    return d;
+    return true;
+}
+
+// 1 格（2px）外黑框：凡与轮廓外部相邻的内部格即为外框（含圆角与缺口边缘）。
+fn create_cell_rim(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
+    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam)) {
+        return false;
+    }
+    if (!create_cell_inside(a - 1, b, na, nb, seam_a, has_seam)) { return true; }
+    if (!create_cell_inside(a + 1, b, na, nb, seam_a, has_seam)) { return true; }
+    if (!create_cell_inside(a, b - 1, na, nb, seam_a, has_seam)) { return true; }
+    if (!create_cell_inside(a, b + 1, na, nb, seam_a, has_seam)) { return true; }
+    return false;
+}
+
+// 2 格带中的第 2 格（内圈 2px 彩色细线）：只沿票面外周四边直走，不绕进拼接缺口形成 U 形台阶。
+fn create_cell_band(a: i32, b: i32, na: i32, nb: i32, seam_a: i32, has_seam: bool) -> bool {
+    if (!create_cell_inside(a, b, na, nb, seam_a, has_seam)) {
+        return false;
+    }
+    if (create_cell_rim(a, b, na, nb, seam_a, has_seam)) {
+        return false;
+    }
+    let ad = min(a, na - 1 - a);
+    let bd = min(b, nb - 1 - b);
+    return min(ad, bd) == 1;
 }
 
 // 平滑并集：让烧毁缺口由几块圆弧自然融合成一条连续柔和的不规则焦边
@@ -833,33 +851,53 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     // 羊皮纸大底 #e4cca9、紫铜存根 #875a4d，天气像素动效全部保留并收在像素框内。
     if (u.extra.y > 0.5) {
         let cell = 2.0 * sc;
-        let q = floor(p / cell) * cell + vec2<f32>(0.5 * cell, 0.5 * cell);
-        let px_d = px_ticket_depth(q, u.half, u.seam, cell);
+        let be = floor(u.half / cell + 0.5) * cell;
+        let nx = i32(floor(2.0 * be.x / cell + 0.5));
+        let ny = i32(floor(2.0 * be.y / cell + 0.5));
+        let ix = i32(floor((p.x + be.x) / cell));
+        let iy = i32(floor((p.y + be.y) / cell));
+        let has_seam = u.seam.z > 0.3;
+        let is_vert_seam = u.seam.w < 0.5;
+        var a = ix;
+        var b = iy;
+        var na = nx;
+        var nb = ny;
+        var seam_a = i32(floor((be.x + u.seam.x) / cell));
+        if (!is_vert_seam) {
+            a = iy;
+            b = ix;
+            na = ny;
+            nb = nx;
+            seam_a = i32(floor((be.y + u.seam.y) / cell));
+        }
+        let inside_cell = create_cell_inside(a, b, na, nb, seam_a, has_seam);
+        let is_rim = create_cell_rim(a, b, na, nb, seam_a, has_seam);
+        let is_band = create_cell_band(a, b, na, nb, seam_a, has_seam);
+        let is_seam_line = has_seam && inside_cell && !is_rim && abs(a - seam_a) == 0;
+        // 撕线打孔齿孔：深紫铜实线段之间夹奶油色方孔（孔位用高对比奶油色实填，深壁纸下也清晰如打孔亮孔），
+        // 孔距 6px（3 格），上下避开半圆缺口黑框并对称排布。
+        let is_hole_row = b >= 4 && b <= (nb - 5) && ((b - 4) % 3 == 0);
+        let hole_square = is_seam_line && is_hole_row && smoothstep(0.3, 0.8, u.seam.z) > 0.6;
+        let line_seg = is_seam_line && !hole_square && smoothstep(0.3, 0.8, u.seam.z) > 0.5;
+
         let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
         let dark = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
         let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // #875a4d 存根紫铜
-        let copper_main = vec3<f32>(113.0, 74.0, 64.0) / 255.0; // #714a40 内框紫铜线
+        let copper_main = vec3<f32>(113.0, 74.0, 64.0) / 255.0; // #714a40 主票内框紫铜线
         let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
+        let tear_ink = vec3<f32>(74.0, 45.0, 49.0) / 255.0; // #4a2d31 撕线深紫铜
 
         var in_stub = false;
-        var seam_line_coord = 0.0;
-        var stub_dir = -1.0;
-        if (u.seam.z > 0.3) {
-            if (u.seam.w < 0.5) {
-                let sx = round(u.seam.x / cell) * cell;
-                in_stub = select(q.x > sx, q.x < sx, u.seam.x < 0.0);
-                stub_dir = select(1.0, -1.0, u.seam.x < 0.0);
-                seam_line_coord = sx;
+        if (has_seam) {
+            if (is_vert_seam) {
+                in_stub = select(a > seam_a, a < seam_a, u.seam.x < 0.0);
             } else {
-                let sy = round(u.seam.y / cell) * cell;
-                in_stub = select(q.y > sy, q.y < sy, u.seam.y < 0.0);
-                stub_dir = select(1.0, -1.0, u.seam.y < 0.0);
-                seam_line_coord = sy;
+                in_stub = select(a > seam_a, a < seam_a, u.seam.y < 0.0);
             }
         }
         let wt = u.fx_time.x * 0.20943951;
-        if (px_d < 0.0 || (is_heat && burn < 0.0)) {
-            // 纯像素硬边轮廓：外部像素完全透明（无黑边抗锯齿灰边）
+        if (!inside_cell || (is_heat && burn < 0.0)) {
+            // 纯像素硬边轮廓（含缺口与像素圆角）：外部完全透明
             let empty = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             if (is_heat) {
                 return heat_ash_over(empty, p, u.half, sc, wt, fxk);
@@ -868,40 +906,16 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         }
 
         var col = select(paper, copper, in_stub);
-        // 主体双层像素框：0..2px 黑边 + 2..4px 紫铜带；存根 0..2px 黑边 + 2..4px 奶油线
-        if (px_d < 2.0 * sc) {
-            col = dark;
-        } else if (!in_stub && px_d < 4.0 * sc) {
-            col = copper_main;
-        } else if (in_stub && px_d < 4.0 * sc) {
-            col = cream;
+        if (is_band) {
+            col = select(copper_main, cream, in_stub);
         }
-
-        // 拼接分割线（2px 深紫铜竖线/横线）+ 存根侧 2×2 方形齿孔（每 8px 一枚，精确整格）
-        if (u.seam.z > 0.3) {
-            let seam_k = smoothstep(0.3, 0.8, u.seam.z);
-            if (seam_k > 0.01 && px_d >= 4.0 * sc) {
-                let divider_c = seam_line_coord - stub_dir * (0.5 * cell);
-                let hole_c = seam_line_coord + stub_dir * (1.5 * cell);
-                let pitch = 4.0 * cell;
-                if (u.seam.w < 0.5) {
-                    if (abs(q.x - divider_c) < 0.5 * cell) {
-                        col = mix(col, copper_main, seam_k);
-                    }
-                    let cy = floor(q.y / pitch) * pitch + 1.5 * cell;
-                    if (abs(q.x - hole_c) < 0.5 * cell && abs(q.y - cy) < 0.5 * cell) {
-                        col = mix(col, dark, seam_k);
-                    }
-                } else {
-                    if (abs(q.y - divider_c) < 0.5 * cell) {
-                        col = mix(col, copper_main, seam_k);
-                    }
-                    let cx = floor(q.x / pitch) * pitch + 1.5 * cell;
-                    if (abs(q.y - hole_c) < 0.5 * cell && abs(q.x - cx) < 0.5 * cell) {
-                        col = mix(col, dark, seam_k);
-                    }
-                }
-            }
+        if (is_rim) {
+            col = dark;
+        }
+        if (line_seg) {
+            col = tear_ink;
+        } else if (hole_square) {
+            col = cream;
         }
 
         // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
@@ -1164,12 +1178,16 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
             col = dust_wisp(col, px, py, w, h, 0.34, 0.86, 0.20, 8.0, wt, sc, fxk, dust_copper, paper, 0.26);
         }
 
-        // 天气像素动效绘制完成后重描外框带，保证雨雪/云雾不盖住像素外框（外框始终 100% 利落）
-        if (px_d < 2.0 * sc) {
+        // 天气像素动效绘制完成后重描内框细线、外框黑边与撕线齿孔，保证边框与打孔撕线始终利落不被雨雪盖住
+        if (is_band) {
+            col = select(copper_main, cream, in_stub);
+        }
+        if (is_rim) {
             col = dark;
-        } else if (!in_stub && px_d < 4.0 * sc) {
-            col = copper_main;
-        } else if (in_stub && px_d < 4.0 * sc) {
+        }
+        if (line_seg) {
+            col = tear_ink;
+        } else if (hole_square) {
             col = cream;
         }
         var result = vec4<f32>(col, 1.0);
@@ -1518,10 +1536,26 @@ pub struct Renderer {
 }
 
 fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_backdrop: bool) -> GlassUniform {
+    // Create 像素票面的 2px 像素格必须与物理像素网格严格对齐：中心与半宽半高取 cell 整数倍，
+    // 消除亚像素中心把每格拆到 3 列物理像素产生的灰边；拼接缝按全局位置回算保持对齐边界。
+    let cell = 2.0 * scale;
+    let qcell = |v: f32| (v / cell).round() * cell;
+    let (cx, cy, hw, hh) = if g.solid {
+        (
+            qcell(g.cx * scale),
+            qcell(g.cy * scale),
+            qcell(g.half_w * scale),
+            qcell(g.half_h * scale),
+        )
+    } else {
+        (g.cx * scale, g.cy * scale, g.half_w * scale, g.half_h * scale)
+    };
+    let seam_x = (g.cx + g.seam_x) * scale - cx;
+    let seam_y = (g.cy + g.seam_y) * scale - cy;
     GlassUniform {
         window: [win_w, win_h],
-        center: [g.cx * scale, g.cy * scale],
-        half: [g.half_w * scale, g.half_h * scale],
+        center: [cx, cy],
+        half: [hw, hh],
         _pad: [g.time, 0.0],
         radii: [
             g.radii[0] * scale,
@@ -1537,8 +1571,8 @@ fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_ba
             g.fx_k,
         ],
         seam: [
-            g.seam_x * scale,
-            g.seam_y * scale,
+            seam_x,
+            seam_y,
             g.notch_r * scale,
             g.seam_axis,
         ],

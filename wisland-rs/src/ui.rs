@@ -15,14 +15,14 @@ pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
 /// Create 主题收起空闲态右侧主岛宽度（不含右侧天气图标避让）：比通用胶囊更紧凑。
 const COMPACT_W_CREATE: f32 = 136.0;
-pub const COMPACT_H: f32 = 36.0;
+pub const COMPACT_H: f32 = 48.0;
 const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
 /// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
 const ACCOUNT_ROW_H: f32 = 36.0;
-/// 收起态车票存根式时间块：与灵动岛同厚，左侧用较小的上下内凹缺口连成一体。
-/// 宽度按约 1:2.3 的存根/车票比例收窄，三边（收起横向、展开、侧边纵向）保持接近 30% 的存根占比。
-const STUB_W: f32 = 58.0;
+/// 收起态车票存根式时间块：与灵动岛同厚，左侧为像素圆角紫铜存根联。
+/// 紧凑态 56 宽 × 48 高（近方存根联），主票 136 宽，整票约 192×48 的横式车票比例。
+const STUB_W: f32 = 56.0;
 const STUB_H_SIDE: f32 = 46.0;
 /// 车票存根与窗口边缘保留的安全边距（与 split_clock_rect 的 3px 判定一致）
 const STUB_MARGIN: f32 = 3.0;
@@ -3611,25 +3611,27 @@ impl Ui {
                 } else {
                     12.5
                 };
+                let wcol = if p.theme == ThemeKind::Create { CR_INK } else { TEXT };
+                let dcol = if p.theme == ThemeKind::Create { CR_INK3 } else { TEXT2 };
                 p.text(
                     weather,
                     text_cx,
-                    base_row.y + 2.0,
+                    (base_cy - 16.0).round(),
                     wsize,
                     16.0,
                     true,
-                    TEXT,
+                    wcol,
                     max_w,
                     1,
                 );
                 p.text(
                     date,
                     text_cx,
-                    base_row.y + 17.0,
-                    9.6,
-                    13.0,
+                    (base_cy + 1.5).round(),
+                    10.0,
+                    13.5,
                     false,
-                    TEXT2,
+                    dcol,
                     max_w,
                     1,
                 );
@@ -3908,54 +3910,59 @@ impl Ui {
         } else {
             with_a(TEXT, 190)
         };
-        // 车票存根排版：上方是当日票号小字，下方是加粗时间，整体在存根内居中。
-        let top = mr.cy() - 12.4;
-        let time_y = top + 7.9;
+        // 车票存根排版：上方当日票号小字、下方大号时间，整块在存根内留白居中，不贴内外框线。
+        let (serial_y, time_y, serial_size, time_size) = if is_create && !self.is_side_edge() {
+            ((mr.cy() - 16.0).round(), (mr.cy() - 4.0).round(), 7.5, 15.0)
+        } else {
+            ((mr.cy() - 12.4).round(), (mr.cy() - 4.5).round(), 7.2, 14.2)
+        };
+        let serial_w = (mr.w - 12.0).max(16.0);
+        let time_w = (mr.w - 8.0).max(16.0);
         if is_create {
-            // 奶油字压在紫铜底上，垫一层极轻的深色投影保证可读
+            // 奶油字压在紫铜底上，1px 整数偏移深色投影保证小字号清晰
             p.text(
                 serial.clone(),
-                mr.cx() + 0.5,
-                top + 0.5,
-                6.8,
-                7.4,
+                mr.cx() + 1.0,
+                serial_y + 1.0,
+                serial_size,
+                10.0,
                 true,
-                with_a(CR_OUTLINE, 170),
-                mr.w - 12.0,
+                with_a(CR_OUTLINE, 120),
+                serial_w,
                 1,
             );
             p.text(
                 time_str.clone(),
-                mr.cx() + 0.8,
-                time_y + 0.8,
-                14.2,
-                17.0,
+                mr.cx() + 1.0,
+                time_y + 1.0,
+                time_size,
+                20.0,
                 true,
-                with_a(CR_OUTLINE, 190),
-                mr.w - 8.0,
+                with_a(CR_OUTLINE, 130),
+                time_w,
                 1,
             );
         }
         p.text(
             serial,
             mr.cx(),
-            top,
-            6.8,
-            7.4,
+            serial_y,
+            serial_size,
+            10.0,
             true,
             sub_col,
-            mr.w - 12.0,
+            serial_w,
             1,
         );
         p.text(
             time_str,
             mr.cx(),
             time_y,
-            14.2,
-            17.0,
+            time_size,
+            20.0,
             true,
             col,
-            mr.w - 8.0,
+            time_w,
             1,
         );
         p.alpha = saved;
@@ -4109,22 +4116,22 @@ impl Ui {
         p.text(
             weather,
             cx,
-            row.y + 2.5,
+            (row.cy() - 16.0).round(),
             wsize,
             15.5,
             true,
-            TEXT,
+            CR_INK,
             WEATHER_INFO_W,
             1,
         );
         p.text(
             date,
             cx,
-            row.y + 17.5,
-            8.8,
-            12.5,
+            (row.cy() + 1.5).round(),
+            9.0,
+            13.0,
             false,
-            TEXT2,
+            CR_INK3,
             WEATHER_INFO_W,
             1,
         );
@@ -4405,7 +4412,7 @@ impl Ui {
         if stacked {
             let extra = (body.h - COMPACT_H).max(0.0);
             let open_extra = extra.clamp(0.0, COMPACT_H);
-            reveal = smoothstep(24.0, 36.0, open_extra);
+            reveal = smoothstep(COMPACT_H * 0.65, COMPACT_H, open_extra);
             // 多账号行：在消息预览上方再增加一行；岛体先从 36 长到 72 显示消息行，
             // 再从 72 长到 108 顶出账号名行，二者各自独立淡入。
             let acct_eff = if acct_active {
@@ -5015,7 +5022,7 @@ fn paint_compact_music(
             p.text_clipped(
                 &self.lyr_prev,
                 ox,
-                body.y + 8.0 - 9.0 * k,
+                (body.cy() - 10.0).round() - 9.0 * k,
                 fs,
                 20.0,
                 false,
@@ -5025,7 +5032,7 @@ fn paint_compact_music(
                 clip,
             );
         }
-        let y_new = body.y + 8.0 + if animating { 9.0 * (1.0 - k) } else { 0.0 };
+        let y_new = (body.cy() - 10.0).round() + if animating { 9.0 * (1.0 - k) } else { 0.0 };
         let alpha_new = if animating {
             (k * 255.0).clamp(0.0, 255.0) as u8
         } else {
@@ -8723,6 +8730,79 @@ mod tests {
     fn compact_date_label_matches_requested_format() {
         assert_eq!(compact_date_label(26, 12, 22, 2), "（26/12/22）周二");
         assert_eq!(compact_date_label(5, 1, 4, 0), "（05/01/04）周日");
+    }
+
+    #[test]
+    fn create_compact_ticket_has_stub_proportion_and_centered_text() {
+        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        ui.edge = Edge::Top;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "潞州区".into();
+        ui.weather_desc = "阴".into();
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..120 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                Some((80.0, 400.0)),
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        let body = ui.body_rect();
+        let stub = ui.split_clock_rect(body).expect("紧凑态应有左侧存根");
+        assert!((body.h - COMPACT_H).abs() < 1.0, "紧凑票高应为 {}", COMPACT_H);
+        assert!((stub.h - body.h).abs() < 0.5, "存根与主票上下边必须齐平");
+        assert!((stub.w - STUB_W).abs() < 1.5);
+        let island = ui.island_rect();
+        let ratio = island.w / island.h;
+        assert!(
+            (3.4..=4.6).contains(&ratio),
+            "整票应呈横式车票比例，实际宽高比 {} ({}x{})",
+            ratio,
+            island.w,
+            island.h
+        );
+        assert!(
+            (island.cx() - ui.body_along).abs() < 1.5,
+            "中点必须保持主岛+存根整体中点"
+        );
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        let (hh, mm, mo, day, _) = local_time_parts();
+        let serial_s = format!("NO. {:02}{:02}", mo, day);
+        let time_s = format!("{:02}:{:02}", hh, mm);
+        let stub_texts: Vec<_> = scene
+            .texts
+            .iter()
+            .filter(|t| (t.text == serial_s || t.text == time_s) && t.x > stub.x - 2.0 && t.x < stub.x + stub.w + 2.0)
+            .collect();
+        assert!(stub_texts.len() >= 2, "存根应有票号与时间两行字");
+        for t in &stub_texts {
+            assert!(t.y.fract().abs() < 1e-4, "存根文字 y 须整数对齐");
+            assert!(
+                estimate_text_width(&t.text, t.size) <= t.max_w + 2.0,
+                "存根文字 {:?} 不得超出 max_w={} 触发折行",
+                t.text,
+                t.max_w
+            );
+        }
     }
 
     #[test]
