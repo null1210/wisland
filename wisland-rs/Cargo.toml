@@ -1,8 +1,8 @@
 [package]
 name = "wisland-rs"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
-description = "Rust native rewrite of Wisland - liquid glass dynamic island"
+description = "Wisland - Create pixel ticket dynamic island for Windows"
 
 [dependencies]
 winit = "0.30"
