@@ -56,6 +56,8 @@ pub struct GlassParams {
     pub fx_k: f32,
     /// 天气特效动画时间（秒，模 3600，保证动画无缝循环）
     pub time: f32,
+    /// 收起态呼吸强度（0..1 连续平滑值）：驱动整张票面羊皮纸/紫铜平涂暖光提亮
+    pub breath: f32,
 }
 
 #[repr(C)]
@@ -830,518 +832,370 @@ fn grad3(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
 @fragment
 fn fs(in: VSOut) -> @location(0) vec4<f32> {
     let sc = u.params.x;
-    let k = u.params.y;
-    let valid = u.params.z;
-    let lum = u.params.w;
     let p = in.frag - u.center;
     let fx = u.extra.z;
     let fxk = clamp(u.extra.w, 0.0, 1.0);
     let is_heat = fx > 2.5 && fx < 3.5 && fxk > 0.01;
-    var sd = sd_shape(p, u.half, u.radii, u.seam);
     // 天气特效全部按 2px 像素格取整；烧角缺口也按整格裁切
     let burn_q = fx_cell_center(p, u.half, 2.0 * sc);
     let burn = fx_burn_sdf(burn_q, u.half, sc);
-    if (is_heat && burn < 0.0) {
-        // 烧掉右上角：整格挖掉，边缘是清晰的像素阶梯缺口
-        sd = 10.0;
-    }
-    let mask = clamp(0.5 - sd, 0.0, 1.0);
 
-    // Create 主题（像素游戏风）：2px 像素格阶梯切角轮廓 + 方形拼接缺口 + 零抗锯齿像素双层框；
+    // Create 像素车票（唯一主题）：2px 像素格阶梯切角轮廓 + 方形拼接缺口 + 零抗锯齿像素双层框；
     // 羊皮纸大底 #e4cca9、紫铜存根 #875a4d，天气像素动效全部保留并收在像素框内。
-    if (u.extra.y > 0.5) {
-        let cell = 2.0 * sc;
-        // half 已由 glass_uniform_for 按「整格原点 + 整格数」对齐物理像素网格，直接作为格线基准；
-        // 收起态待机呼吸按 1 格（2px）整格改变 half，格线仍落在偶数物理像素上。
-        let be = u.half;
-        let nx = i32(floor(2.0 * be.x / cell + 0.5));
-        let ny = i32(floor(2.0 * be.y / cell + 0.5));
-        let ix = i32(floor((p.x + be.x) / cell));
-        let iy = i32(floor((p.y + be.y) / cell));
-        let has_seam = u.seam.z > 0.3;
-        let is_vert_seam = u.seam.w < 0.5;
-        var a = ix;
-        var b = iy;
-        var na = nx;
-        var nb = ny;
-        var seam_a = i32(floor((be.x + u.seam.x) / cell));
-        if (!is_vert_seam) {
-            a = iy;
-            b = ix;
-            na = ny;
-            nb = nx;
-            seam_a = i32(floor((be.y + u.seam.y) / cell));
-        }
-        let inside_cell = create_cell_inside(a, b, na, nb, seam_a, has_seam);
-        let is_rim = create_cell_rim(a, b, na, nb, seam_a, has_seam);
-        let is_band = create_cell_band(a, b, na, nb, seam_a, has_seam);
-        let is_seam_line = has_seam && inside_cell && !is_rim && abs(a - seam_a) == 0;
-        // 撕线打孔齿孔：深紫铜实线段之间夹奶油色方孔（孔位用高对比奶油色实填，深壁纸下也清晰如打孔亮孔），
-        // 孔距 6px（3 格），上下避开半圆缺口黑框并对称排布。
-        let is_hole_row = b >= 4 && b <= (nb - 5) && ((b - 4) % 3 == 0);
-        let hole_square = is_seam_line && is_hole_row && smoothstep(0.3, 0.8, u.seam.z) > 0.6;
-        let line_seg = is_seam_line && !hole_square && smoothstep(0.3, 0.8, u.seam.z) > 0.5;
+    let cell = 2.0 * sc;
+    // glass_uniform_for 保证 left = center.x - half.x、top = center.y - half.y 落在整数物理像素上，
+    // 且 half 是整数个 cell：因此下面 floor((p.x + be.x) / cell) 的所有 2px 格线都精确落在物理像素边界上。
+    let be = u.half;
+    let nx = i32(floor(2.0 * be.x / cell + 0.5));
+    let ny = i32(floor(2.0 * be.y / cell + 0.5));
+    let ix = i32(floor((p.x + be.x) / cell));
+    let iy = i32(floor((p.y + be.y) / cell));
+    let has_seam = u.seam.z > 0.3;
+    let is_vert_seam = u.seam.w < 0.5;
+    var a = ix;
+    var b = iy;
+    var na = nx;
+    var nb = ny;
+    var seam_a = i32(floor((be.x + u.seam.x) / cell));
+    if (!is_vert_seam) {
+        a = iy;
+        b = ix;
+        na = ny;
+        nb = nx;
+        seam_a = i32(floor((be.y + u.seam.y) / cell));
+    }
+    let inside_cell = create_cell_inside(a, b, na, nb, seam_a, has_seam);
+    let is_rim = create_cell_rim(a, b, na, nb, seam_a, has_seam);
+    let is_band = create_cell_band(a, b, na, nb, seam_a, has_seam);
+    let is_seam_line = has_seam && inside_cell && !is_rim && abs(a - seam_a) == 0;
+    // 撕线打孔齿孔：深紫铜实线段之间夹奶油色方孔（孔位用高对比奶油色实填，深壁纸下也清晰如打孔亮孔），
+    // 孔距 6px（3 格），上下避开半圆缺口黑框并对称排布。
+    let is_hole_row = b >= 4 && b <= (nb - 5) && ((b - 4) % 3 == 0);
+    let hole_square = is_seam_line && is_hole_row && smoothstep(0.3, 0.8, u.seam.z) > 0.6;
+    let line_seg = is_seam_line && !hole_square && smoothstep(0.3, 0.8, u.seam.z) > 0.5;
 
-        let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
-        let dark = vec3<f32>(69.0, 51.0, 44.0) / 255.0; // #45332c 暖炭褐外描边（比纯黑柔和，贴羊皮纸/紫铜都不过分刺眼）
-        let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // #875a4d 存根紫铜
-        let copper_main = vec3<f32>(153.0, 116.0, 98.0) / 255.0; // #997462 主票内框柔和紫铜线
-        let stub_band = vec3<f32>(208.0, 168.0, 146.0) / 255.0; // #d0a892 存根内框柔和奶油线
-        let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
-        let tear_ink = vec3<f32>(92.0, 60.0, 58.0) / 255.0; // #5c3c3a 撕线柔和深紫铜
+    let cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
+    let dark = vec3<f32>(69.0, 51.0, 44.0) / 255.0; // #45332c 暖炭褐外描边（比纯黑柔和，贴羊皮纸/紫铜都不过分刺眼）
+    let copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0; // #875a4d 存根紫铜
+    let copper_main = vec3<f32>(153.0, 116.0, 98.0) / 255.0; // #997462 主票内框柔和紫铜线
+    let stub_band = vec3<f32>(208.0, 168.0, 146.0) / 255.0; // #d0a892 存根内框柔和奶油线
+    let paper = vec3<f32>(228.0, 204.0, 169.0) / 255.0; // #e4cca9 羊皮纸
+    let tear_ink = vec3<f32>(92.0, 60.0, 58.0) / 255.0; // #5c3c3a 撕线柔和深紫铜
 
-        var in_stub = false;
-        if (has_seam) {
-            if (is_vert_seam) {
-                in_stub = select(a > seam_a, a < seam_a, u.seam.x < 0.0);
-            } else {
-                in_stub = select(a > seam_a, a < seam_a, u.seam.y < 0.0);
-            }
+    var in_stub = false;
+    if (has_seam) {
+        if (is_vert_seam) {
+            in_stub = select(a > seam_a, a < seam_a, u.seam.x < 0.0);
+        } else {
+            in_stub = select(a > seam_a, a < seam_a, u.seam.y < 0.0);
         }
-        let wt = u.fx_time.x * 0.20943951;
-        if (!inside_cell || (is_heat && burn < 0.0)) {
-            // 纯像素硬边轮廓（含缺口与像素圆角）：外部完全透明
-            let empty = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            if (is_heat) {
-                return heat_ash_over(empty, p, u.half, sc, wt, fxk);
-            }
-            return empty;
-        }
-
-        var col = select(paper, copper, in_stub);
-        if (is_band) {
-            col = select(copper_main, stub_band, in_stub);
-        }
-        if (is_rim) {
-            col = dark;
-        }
-        if (line_seg) {
-            col = tear_ink;
-        } else if (hole_square) {
-            col = cream;
-        }
-
-        // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
-        // 1) 雨天：12 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
-        if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
-            let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
-            col = rain_strip(col, px, py, w, h, 0.045, 1.6, 0.03, 0.52, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.118, 1.2, 0.58, 0.40, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.176, 1.8, 0.27, 0.60, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.255, 1.4, 0.81, 0.46, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.315, 1.9, 0.12, 0.55, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.395, 1.6, 0.38, 0.58, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.450, 1.2, 0.92, 0.48, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.530, 1.8, 0.47, 0.54, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.590, 1.4, 0.85, 0.45, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.670, 1.6, 0.17, 0.62, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.725, 1.2, 0.54, 0.47, wt, sc, fxk, strip_cream, strip_red);
-            col = rain_strip(col, px, py, w, h, 0.800, 1.9, 0.36, 0.41, wt, sc, fxk, strip_cream, strip_red);
-        }
-        // 2) 雪天：像素积雪带 + 阶梯像素冰挂 + 像素雪花结霜
-        if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            let ice_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
-            let ice_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
-            let ice_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
-            col = snow_pixel(col, px, py, w, h, wt, sc, fxk, ice_hi, ice_mid, ice_sh);
-            // 雪花结霜：5 枚 5×5 菱形大雪花 + 3 枚 3×3 十字小雪花
-            let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
-            let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
-            col = snow_flake_anim(col, px, py, w, h, 0.045, 0.30, 3.7, 1.2, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.16, 0.74, 3.0, 2.4, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.23, 0.55, 2.6, 5.1, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.31, 0.23, 3.2, 3.1, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.46, 0.79, 3.5, 1.8, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.61, 0.35, 3.0, 2.9, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.70, 0.15, 2.8, 6.3, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.80, 0.78, 3.4, 4.2, wt, sc, fxk, flake_hi, flake_mid);
-        }
-        // 3) 炎热：像素阶梯烧角 + 6 档焦痕色 Bayer 抖动的像素焦边，余烬亮带按 3 档呼吸
+    }
+    let wt = u.fx_time.x * 0.20943951;
+    if (!inside_cell || (is_heat && burn < 0.0)) {
+        // 纯像素硬边轮廓（含缺口与像素圆角）：外部完全透明
+        let empty = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         if (is_heat) {
-            let px = burn_q.x + u.half.x;
-            let py = burn_q.y + u.half.y;
-            if (px > 2.0 * u.half.x - 72.0 * sc && py < 58.0 * sc) {
-                let bd = max(burn, 0.0);
-                // 焦痕宽度随位置轻微起伏，避免机械等宽
-                let char_w = (14.5
-                    + 1.9 * sin(px / sc * 0.11 + py / sc * 0.17 - 1.1)
-                    + 0.8 * sin(px / sc * 0.27 - py / sc * 0.13 + 2.3)) * sc;
-                let t = clamp(bd / max(char_w, 1.0), 0.0, 1.0);
-                if (bd < char_w) {
-                    // 余烬亮带沿焦边缓缓流动 + 整体呼吸，量化成 3 档像素亮度
-                    let flow = 0.5 + 0.5 * sin(px / sc * 0.16 + py / sc * 0.10 - wt * 10.0);
-                    let breath = 0.82 + 0.18 * sin(wt * 8.0);
-                    let glow_raw = clamp((0.28 + 0.72 * flow) * breath, 0.0, 1.0);
-                    let glow = min(floor(glow_raw * 3.0), 2.0) / 2.0;
-                    let gx = u32(floor(px / (2.0 * sc)));
-                    let gy = u32(floor(py / (2.0 * sc)));
-                    col = heat_scorch_dith(t, glow, gx, gy);
+            return heat_ash_over(empty, p, u.half, sc, wt, fxk);
+        }
+        return empty;
+    }
+
+let br = clamp(u.fx_time.y, 0.0, 1.0);
+    // 呼吸暖光：吸气时羊皮纸向暖奶油色、紫铜向暖陶色做纯平涂实色过渡，呼气回落；外框/齿孔/文字不动，轮廓始终利落
+    let paper_b = mix(paper, vec3<f32>(244.0, 231.0, 203.0) / 255.0, br * 0.85);
+    let copper_b = mix(copper, vec3<f32>(164.0, 118.0, 100.0) / 255.0, br * 0.70);
+    let band_main_b = mix(copper_main, vec3<f32>(198.0, 152.0, 122.0) / 255.0, br * 0.65);
+    let band_stub_b = mix(stub_band, vec3<f32>(240.0, 215.0, 190.0) / 255.0, br * 0.65);
+    var col = select(paper_b, copper_b, in_stub);
+    if (is_band) {
+        col = select(band_main_b, band_stub_b, in_stub);
+    }
+    if (is_rim) {
+        col = dark;
+    }
+    if (line_seg) {
+        col = tear_ink;
+    } else if (hole_square) {
+        col = cream;
+    }
+
+    // ── 天气特效（Create 收起态：全部在 2px 像素格上绘制，硬边平涂 + 整格动画）──
+    // 1) 雨天：12 条像素雨滴持续向下落，出底后新的雨滴从顶部落回；奶油色→存根紫铜红
+    if (fx > 0.5 && fx < 1.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        let strip_cream = vec3<f32>(251.0, 243.0, 223.0) / 255.0;
+        let strip_red = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
+        col = rain_strip(col, px, py, w, h, 0.045, 1.6, 0.03, 0.52, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.118, 1.2, 0.58, 0.40, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.176, 1.8, 0.27, 0.60, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.255, 1.4, 0.81, 0.46, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.315, 1.9, 0.12, 0.55, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.395, 1.6, 0.38, 0.58, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.450, 1.2, 0.92, 0.48, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.530, 1.8, 0.47, 0.54, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.590, 1.4, 0.85, 0.45, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.670, 1.6, 0.17, 0.62, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.725, 1.2, 0.54, 0.47, wt, sc, fxk, strip_cream, strip_red);
+        col = rain_strip(col, px, py, w, h, 0.800, 1.9, 0.36, 0.41, wt, sc, fxk, strip_cream, strip_red);
+    }
+    // 2) 雪天：像素积雪带 + 阶梯像素冰挂 + 像素雪花结霜
+    if (fx > 1.5 && fx < 2.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        let ice_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
+        let ice_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
+        let ice_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
+        col = snow_pixel(col, px, py, w, h, wt, sc, fxk, ice_hi, ice_mid, ice_sh);
+        // 雪花结霜：5 枚 5×5 菱形大雪花 + 3 枚 3×3 十字小雪花
+        let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
+        let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
+        col = snow_flake_anim(col, px, py, w, h, 0.045, 0.30, 3.7, 1.2, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.16, 0.74, 3.0, 2.4, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.23, 0.55, 2.6, 5.1, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.31, 0.23, 3.2, 3.1, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.46, 0.79, 3.5, 1.8, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.61, 0.35, 3.0, 2.9, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.70, 0.15, 2.8, 6.3, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.80, 0.78, 3.4, 4.2, wt, sc, fxk, flake_hi, flake_mid);
+    }
+    // 3) 炎热：像素阶梯烧角 + 6 档焦痕色 Bayer 抖动的像素焦边，余烬亮带按 3 档呼吸
+    if (is_heat) {
+        let px = burn_q.x + u.half.x;
+        let py = burn_q.y + u.half.y;
+        if (px > 2.0 * u.half.x - 72.0 * sc && py < 58.0 * sc) {
+            let bd = max(burn, 0.0);
+            // 焦痕宽度随位置轻微起伏，避免机械等宽
+            let char_w = (14.5
+                + 1.9 * sin(px / sc * 0.11 + py / sc * 0.17 - 1.1)
+                + 0.8 * sin(px / sc * 0.27 - py / sc * 0.13 + 2.3)) * sc;
+            let t = clamp(bd / max(char_w, 1.0), 0.0, 1.0);
+            if (bd < char_w) {
+                // 余烬亮带沿焦边缓缓流动 + 整体呼吸，量化成 3 档像素亮度
+                let flow = 0.5 + 0.5 * sin(px / sc * 0.16 + py / sc * 0.10 - wt * 10.0);
+                let breath = 0.82 + 0.18 * sin(wt * 8.0);
+                let glow_raw = clamp((0.28 + 0.72 * flow) * breath, 0.0, 1.0);
+                let glow = min(floor(glow_raw * 3.0), 2.0) / 2.0;
+                let gx = u32(floor(px / (2.0 * sc)));
+                let gy = u32(floor(py / (2.0 * sc)));
+                col = heat_scorch_dith(t, glow, gx, gy);
+            }
+        }
+    }
+    // 4) 阴天/多云：底部几朵半透明像素灰云，灰度各不相同，全部朝右匀速移动并循环进场
+    if (fx > 3.5 && fx < 4.5 && fxk > 0.01) {
+        col = cloud_layer(
+            col, p, u.half, 0.085, 42.0 * sc, 9.5 * sc, sc,
+            6.0, wt, 0.0,
+            0.66, 0.68, 0.84, fxk,
+        );
+        col = cloud_layer(
+            col, p, u.half, 0.27, 58.0 * sc, 11.5 * sc, sc,
+            4.6, wt, 0.8 * sc,
+            0.56, 0.60, 0.78, fxk,
+        );
+        col = cloud_layer(
+            col, p, u.half, 0.54, 64.0 * sc, 12.5 * sc, sc,
+            7.2, wt, -0.5 * sc,
+            0.48, 0.56, 0.74, fxk,
+        );
+        col = cloud_layer(
+            col, p, u.half, 0.84, 52.0 * sc, 10.5 * sc, sc,
+            5.4, wt, 0.4 * sc,
+            0.62, 0.64, 0.81, fxk,
+        );
+    }
+    // 5) 大雾：右上角向下挂 Minecraft 像素小灯笼，整格摆动、3 档像素呼吸发光
+    if (fx > 4.5 && fx < 5.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let cell = 2.0 * sc;
+        let gc = floor(px / cell);
+        let gr = floor(py / cell);
+        let total_cols = floor(w / cell);
+        let anchor_col = total_cols - 7.0;
+        let sway_c = round(1.1 * sin(wt * 12.0));
+        let iron = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
+        let slate = vec3<f32>(64.0, 64.0, 64.0) / 255.0;
+        let amber = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
+        let ember = vec3<f32>(162.0, 75.0, 63.0) / 255.0;
+        let glow_raw = 0.5 + 0.5 * sin(wt * 8.0);
+        let glow = min(floor(glow_raw * 3.0), 2.0) / 2.0;
+        let amber_lit = mix(amber, vec3<f32>(232.0, 190.0, 102.0) / 255.0, glow * 0.7);
+        let amber_low = mix(amber_lit, ember, 0.35);
+        let core_lit = mix(cream, vec3<f32>(255.0, 232.0, 174.0) / 255.0, glow * 0.5);
+        // 两节像素吊链：上节固定，下节随摆动偏半格
+        if (gr == 0.0 && gc == anchor_col) {
+            col = mix(col, iron, fxk);
+        }
+        let chain1 = anchor_col + round(sway_c * 0.5);
+        if (gr == 1.0 && gc == chain1) {
+            col = mix(col, iron, fxk);
+        }
+        // 5×8 像素灯笼精灵（2px 整格）
+        let cx = anchor_col + sway_c;
+        let lx = gc - (cx - 2.0);
+        let ly = gr - 2.0;
+        if (lx >= 0.0 && lx <= 4.0 && ly >= 0.0 && ly <= 7.0) {
+            var has = true;
+            var pc = iron;
+            if (ly == 0.0) {
+                if (lx != 2.0) { has = false; }
+            } else if (ly == 1.0) {
+                if (lx < 1.0 || lx > 3.0) { has = false; } else if (lx == 2.0) { pc = slate; }
+            } else if (ly == 2.0 || ly == 6.0) {
+                pc = iron;
+            } else if (ly == 7.0) {
+                if (lx < 1.0 || lx > 3.0) { has = false; }
+            } else {
+                if (lx == 0.0 || lx == 4.0) {
+                    pc = iron;
+                } else if (ly == 4.0 && lx == 2.0) {
+                    pc = core_lit;
+                } else if (ly == 5.0) {
+                    pc = amber_low;
+                } else {
+                    pc = amber_lit;
                 }
             }
+            if (has) {
+                col = mix(col, pc, fxk);
+            }
         }
-        // 4) 阴天/多云：底部几朵半透明像素灰云，灰度各不相同，全部朝右匀速移动并循环进场
-        if (fx > 3.5 && fx < 4.5 && fxk > 0.01) {
-            col = cloud_layer(
-                col, p, u.half, 0.085, 42.0 * sc, 9.5 * sc, sc,
-                6.0, wt, 0.0,
-                0.66, 0.68, 0.84, fxk,
-            );
-            col = cloud_layer(
-                col, p, u.half, 0.27, 58.0 * sc, 11.5 * sc, sc,
-                4.6, wt, 0.8 * sc,
-                0.56, 0.60, 0.78, fxk,
-            );
-            col = cloud_layer(
-                col, p, u.half, 0.54, 64.0 * sc, 12.5 * sc, sc,
-                7.2, wt, -0.5 * sc,
-                0.48, 0.56, 0.74, fxk,
-            );
-            col = cloud_layer(
-                col, p, u.half, 0.84, 52.0 * sc, 10.5 * sc, sc,
-                5.4, wt, 0.4 * sc,
-                0.62, 0.64, 0.81, fxk,
-            );
-        }
-        // 5) 大雾：右上角向下挂 Minecraft 像素小灯笼，整格摆动、3 档像素呼吸发光
-        if (fx > 4.5 && fx < 5.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
+    }
+    // 6) 雷暴：冷蓝像素骤雨 + 每 3 秒两次锯齿像素闪电；闪电瞬间整张票面轻微提亮
+    if (fx > 5.5 && fx < 6.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        let storm_hi = vec3<f32>(190.0, 210.0, 220.0) / 255.0;
+        let storm_lo = vec3<f32>(64.0, 84.0, 104.0) / 255.0;
+        col = rain_strip(col, px, py, w, h, 0.055, 1.6, 0.12, 0.50, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.130, 1.2, 0.57, 0.42, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.210, 1.8, 0.29, 0.58, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.305, 1.4, 0.84, 0.46, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.400, 1.9, 0.16, 0.54, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.505, 1.6, 0.63, 0.50, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.605, 1.2, 0.38, 0.44, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.700, 1.8, 0.91, 0.60, wt, sc, fxk, storm_hi, storm_lo);
+        col = rain_strip(col, px, py, w, h, 0.780, 1.4, 0.22, 0.47, wt, sc, fxk, storm_hi, storm_lo);
+        let ts = wt * 4.7746483;
+        let cyc = ts - floor(ts / 3.0) * 3.0;
+        let flash = select(0.0, 1.0, cyc < 0.18 || (cyc > 0.28 && cyc < 0.42));
+        if (flash > 0.5) {
+            let flash_col = vec3<f32>(255.0, 248.0, 214.0) / 255.0;
+            col = mix(col, flash_col, 0.12 * fxk);
             let cell = 2.0 * sc;
             let gc = floor(px / cell);
             let gr = floor(py / cell);
             let total_cols = floor(w / cell);
-            let anchor_col = total_cols - 7.0;
-            let sway_c = round(1.1 * sin(wt * 12.0));
-            let iron = vec3<f32>(16.0, 12.0, 10.0) / 255.0;
-            let slate = vec3<f32>(64.0, 64.0, 64.0) / 255.0;
-            let amber = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
-            let ember = vec3<f32>(162.0, 75.0, 63.0) / 255.0;
-            let glow_raw = 0.5 + 0.5 * sin(wt * 8.0);
-            let glow = min(floor(glow_raw * 3.0), 2.0) / 2.0;
-            let amber_lit = mix(amber, vec3<f32>(232.0, 190.0, 102.0) / 255.0, glow * 0.7);
-            let amber_low = mix(amber_lit, ember, 0.35);
-            let core_lit = mix(cream, vec3<f32>(255.0, 232.0, 174.0) / 255.0, glow * 0.5);
-            // 两节像素吊链：上节固定，下节随摆动偏半格
-            if (gr == 0.0 && gc == anchor_col) {
-                col = mix(col, iron, fxk);
-            }
-            let chain1 = anchor_col + round(sway_c * 0.5);
-            if (gr == 1.0 && gc == chain1) {
-                col = mix(col, iron, fxk);
-            }
-            // 5×8 像素灯笼精灵（2px 整格）
-            let cx = anchor_col + sway_c;
-            let lx = gc - (cx - 2.0);
-            let ly = gr - 2.0;
-            if (lx >= 0.0 && lx <= 4.0 && ly >= 0.0 && ly <= 7.0) {
-                var has = true;
-                var pc = iron;
-                if (ly == 0.0) {
-                    if (lx != 2.0) { has = false; }
-                } else if (ly == 1.0) {
-                    if (lx < 1.0 || lx > 3.0) { has = false; } else if (lx == 2.0) { pc = slate; }
-                } else if (ly == 2.0 || ly == 6.0) {
-                    pc = iron;
-                } else if (ly == 7.0) {
-                    if (lx < 1.0 || lx > 3.0) { has = false; }
-                } else {
-                    if (lx == 0.0 || lx == 4.0) {
-                        pc = iron;
-                    } else if (ly == 4.0 && lx == 2.0) {
-                        pc = core_lit;
-                    } else if (ly == 5.0) {
-                        pc = amber_low;
-                    } else {
-                        pc = amber_lit;
-                    }
+            let cx = round(0.34 * total_cols);
+            if (gr >= 1.0 && gr <= 11.0) {
+                var off = 0.0;
+                if (gr >= 3.0 && gr <= 4.0) {
+                    off = -1.0;
+                } else if (gr >= 6.0 && gr <= 7.0) {
+                    off = 1.0;
+                } else if (gr >= 9.0) {
+                    off = -1.0;
                 }
-                if (has) {
-                    col = mix(col, pc, fxk);
+                let wide = gr <= 1.0 || gr >= 10.0;
+                let on_bolt = gc == cx + off || (wide && gc == cx + off + 1.0);
+                if (on_bolt) {
+                    col = mix(col, flash_col, 0.96 * fxk);
                 }
             }
         }
-        // 6) 雷暴：冷蓝像素骤雨 + 每 3 秒两次锯齿像素闪电；闪电瞬间整张票面轻微提亮
-        if (fx > 5.5 && fx < 6.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            let storm_hi = vec3<f32>(190.0, 210.0, 220.0) / 255.0;
-            let storm_lo = vec3<f32>(64.0, 84.0, 104.0) / 255.0;
-            col = rain_strip(col, px, py, w, h, 0.055, 1.6, 0.12, 0.50, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.130, 1.2, 0.57, 0.42, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.210, 1.8, 0.29, 0.58, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.305, 1.4, 0.84, 0.46, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.400, 1.9, 0.16, 0.54, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.505, 1.6, 0.63, 0.50, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.605, 1.2, 0.38, 0.44, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.700, 1.8, 0.91, 0.60, wt, sc, fxk, storm_hi, storm_lo);
-            col = rain_strip(col, px, py, w, h, 0.780, 1.4, 0.22, 0.47, wt, sc, fxk, storm_hi, storm_lo);
-            let ts = wt * 4.7746483;
-            let cyc = ts - floor(ts / 3.0) * 3.0;
-            let flash = select(0.0, 1.0, cyc < 0.18 || (cyc > 0.28 && cyc < 0.42));
-            if (flash > 0.5) {
-                let flash_col = vec3<f32>(255.0, 248.0, 214.0) / 255.0;
-                col = mix(col, flash_col, 0.12 * fxk);
-                let cell = 2.0 * sc;
-                let gc = floor(px / cell);
-                let gr = floor(py / cell);
-                let total_cols = floor(w / cell);
-                let cx = round(0.34 * total_cols);
-                if (gr >= 1.0 && gr <= 11.0) {
-                    var off = 0.0;
-                    if (gr >= 3.0 && gr <= 4.0) {
-                        off = -1.0;
-                    } else if (gr >= 6.0 && gr <= 7.0) {
-                        off = 1.0;
-                    } else if (gr >= 9.0) {
-                        off = -1.0;
-                    }
-                    let wide = gr <= 1.0 || gr >= 10.0;
-                    let on_bolt = gc == cx + off || (wide && gc == cx + off + 1.0);
-                    if (on_bolt) {
-                        col = mix(col, flash_col, 0.96 * fxk);
-                    }
-                }
-            }
-        }
-        // 7) 冰雹：3×3 像素冰粒从顶部落下，冷白高光 + 冰蓝阴影，出底循环
-        if (fx > 6.5 && fx < 7.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            let hail_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
-            let hail_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
-            let hail_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
-            col = hail_stone(col, px, py, w, h, 0.040, 0.55, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.080, 0.18, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.120, 0.82, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.160, 0.36, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.200, 0.68, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.240, 0.08, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.280, 0.47, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.320, 0.90, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.360, 0.25, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.400, 0.62, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.440, 0.11, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.480, 0.73, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.520, 0.39, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.560, 0.95, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.600, 0.52, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.640, 0.20, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.680, 0.77, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.720, 0.43, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.760, 0.86, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-            col = hail_stone(col, px, py, w, h, 0.800, 0.30, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
-        }
-        // 8) 雨夹雪 / 冻雨：稀疏雨条 + 像素雪花同时出现，既有下落雨也有飘落雪
-        if (fx > 7.5 && fx < 8.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            col = rain_strip(col, px, py, w, h, 0.075, 1.6, 0.15, 0.46, wt, sc, fxk, cream, copper);
-            col = rain_strip(col, px, py, w, h, 0.215, 1.2, 0.68, 0.40, wt, sc, fxk, cream, copper);
-            col = rain_strip(col, px, py, w, h, 0.355, 1.8, 0.32, 0.54, wt, sc, fxk, cream, copper);
-            col = rain_strip(col, px, py, w, h, 0.500, 1.4, 0.87, 0.44, wt, sc, fxk, cream, copper);
-            col = rain_strip(col, px, py, w, h, 0.645, 1.6, 0.49, 0.50, wt, sc, fxk, cream, copper);
-            col = rain_strip(col, px, py, w, h, 0.775, 1.2, 0.20, 0.42, wt, sc, fxk, cream, copper);
-            let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
-            let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
-            col = snow_flake_anim(col, px, py, w, h, 0.14, 0.30, 3.6, 1.4, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.29, 0.72, 2.8, 3.6, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.44, 0.22, 3.2, 5.2, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.59, 0.78, 3.4, 2.1, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.73, 0.45, 2.7, 4.7, wt, sc, fxk, flake_hi, flake_mid);
-            col = snow_flake_anim(col, px, py, w, h, 0.82, 0.14, 3.0, 6.1, wt, sc, fxk, flake_hi, flake_mid);
-        }
-        // 9) 霾 / 浮尘 / 扬沙：黄铜与紫铜像素尘带全部朝右匀速飘过并循环
-        if (fx > 8.5 && fx < 9.5 && fxk > 0.01) {
-            let px = p.x + u.half.x;
-            let py = p.y + u.half.y;
-            let w = 2.0 * u.half.x;
-            let h = 2.0 * u.half.y;
-            let dust_brass = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
-            let dust_copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
-            let dust_light = vec3<f32>(228.0, 204.0, 169.0) / 255.0;
-            col = dust_wisp(col, px, py, w, h, 0.20, 0.05, 0.26, 5.0, wt, sc, fxk, dust_brass, dust_light, 0.42);
-            col = dust_wisp(col, px, py, w, h, 0.48, 0.42, 0.34, 7.0, wt, sc, fxk, dust_copper, cream, 0.34);
-            col = dust_wisp(col, px, py, w, h, 0.72, 0.68, 0.30, 4.2, wt, sc, fxk, dust_brass, dust_light, 0.38);
-            col = dust_wisp(col, px, py, w, h, 0.34, 0.86, 0.20, 8.0, wt, sc, fxk, dust_copper, paper, 0.26);
-        }
-
-        // 天气像素动效绘制完成后重描内框细线、外框黑边与撕线齿孔，保证边框与打孔撕线始终利落不被雨雪盖住
-        if (is_band) {
-            col = select(copper_main, stub_band, in_stub);
-        }
-        if (is_rim) {
-            col = dark;
-        }
-        if (line_seg) {
-            col = tear_ink;
-        } else if (hole_square) {
-            col = cream;
-        }
-        var result = vec4<f32>(col, 1.0);
-        if (is_heat) {
-            result = heat_ash_over(result, p, u.half, sc, wt, fxk);
-        }
-        return result;
+    }
+    // 7) 冰雹：3×3 像素冰粒从顶部落下，冷白高光 + 冰蓝阴影，出底循环
+    if (fx > 6.5 && fx < 7.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        let hail_hi = vec3<f32>(251.0, 246.0, 234.0) / 255.0;
+        let hail_mid = vec3<f32>(222.0, 235.0, 231.0) / 255.0;
+        let hail_sh = vec3<f32>(143.0, 176.0, 189.0) / 255.0;
+        col = hail_stone(col, px, py, w, h, 0.040, 0.55, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.080, 0.18, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.120, 0.82, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.160, 0.36, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.200, 0.68, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.240, 0.08, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.280, 0.47, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.320, 0.90, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.360, 0.25, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.400, 0.62, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.440, 0.11, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.480, 0.73, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.520, 0.39, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.560, 0.95, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.600, 0.52, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.640, 0.20, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.680, 0.77, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.720, 0.43, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.760, 0.86, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+        col = hail_stone(col, px, py, w, h, 0.800, 0.30, wt, sc, fxk, hail_hi, hail_mid, hail_sh);
+    }
+    // 8) 雨夹雪 / 冻雨：稀疏雨条 + 像素雪花同时出现，既有下落雨也有飘落雪
+    if (fx > 7.5 && fx < 8.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        col = rain_strip(col, px, py, w, h, 0.075, 1.6, 0.15, 0.46, wt, sc, fxk, cream, copper);
+        col = rain_strip(col, px, py, w, h, 0.215, 1.2, 0.68, 0.40, wt, sc, fxk, cream, copper);
+        col = rain_strip(col, px, py, w, h, 0.355, 1.8, 0.32, 0.54, wt, sc, fxk, cream, copper);
+        col = rain_strip(col, px, py, w, h, 0.500, 1.4, 0.87, 0.44, wt, sc, fxk, cream, copper);
+        col = rain_strip(col, px, py, w, h, 0.645, 1.6, 0.49, 0.50, wt, sc, fxk, cream, copper);
+        col = rain_strip(col, px, py, w, h, 0.775, 1.2, 0.20, 0.42, wt, sc, fxk, cream, copper);
+        let flake_hi = vec3<f32>(255.0, 252.0, 244.0) / 255.0;
+        let flake_mid = vec3<f32>(205.0, 229.0, 232.0) / 255.0;
+        col = snow_flake_anim(col, px, py, w, h, 0.14, 0.30, 3.6, 1.4, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.29, 0.72, 2.8, 3.6, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.44, 0.22, 3.2, 5.2, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.59, 0.78, 3.4, 2.1, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.73, 0.45, 2.7, 4.7, wt, sc, fxk, flake_hi, flake_mid);
+        col = snow_flake_anim(col, px, py, w, h, 0.82, 0.14, 3.0, 6.1, wt, sc, fxk, flake_hi, flake_mid);
+    }
+    // 9) 霾 / 浮尘 / 扬沙：黄铜与紫铜像素尘带全部朝右匀速飘过并循环
+    if (fx > 8.5 && fx < 9.5 && fxk > 0.01) {
+        let px = p.x + u.half.x;
+        let py = p.y + u.half.y;
+        let w = 2.0 * u.half.x;
+        let h = 2.0 * u.half.y;
+        let dust_brass = vec3<f32>(191.0, 154.0, 68.0) / 255.0;
+        let dust_copper = vec3<f32>(135.0, 90.0, 77.0) / 255.0;
+        let dust_light = vec3<f32>(228.0, 204.0, 169.0) / 255.0;
+        col = dust_wisp(col, px, py, w, h, 0.20, 0.05, 0.26, 5.0, wt, sc, fxk, dust_brass, dust_light, 0.42);
+        col = dust_wisp(col, px, py, w, h, 0.48, 0.42, 0.34, 7.0, wt, sc, fxk, dust_copper, cream, 0.34);
+        col = dust_wisp(col, px, py, w, h, 0.72, 0.68, 0.30, 4.2, wt, sc, fxk, dust_brass, dust_light, 0.38);
+        col = dust_wisp(col, px, py, w, h, 0.34, 0.86, 0.20, 8.0, wt, sc, fxk, dust_copper, paper, 0.26);
     }
 
-    // 旧版三层半透明描边阴影：宽 24/14/6、alpha 4/7/12，整体下移 1.5px；逐层 SourceOver 叠加
-    let sp = in.frag - (u.center + vec2<f32>(0.0, 1.5));
-    let sd_s = sd_shape(sp, u.half, u.radii, u.seam);
-    let sc1 = clamp(12.5 - sd_s, 0.0, 1.0) * (4.0 / 255.0);
-    let sc2 = clamp(7.5 - sd_s, 0.0, 1.0) * (7.0 / 255.0);
-    let sc3 = clamp(3.5 - sd_s, 0.0, 1.0) * (12.0 / 255.0);
-    let sh_a = 1.0 - (1.0 - sc1) * (1.0 - sc2) * (1.0 - sc3);
-
-    // 轮廓 1.6px（10,16,32,90）：骑在边界上，外侧半圈也参与合成
-    let outline_cov = clamp(1.3 - abs(sd), 0.0, 1.0) * (90.0 / 255.0);
-    let outside_a = clamp(outline_cov + sh_a * (1.0 - outline_cov), 0.0, 1.0);
-    let outside = vec4<f32>(vec3<f32>(10.0, 16.0, 32.0) / 255.0 * outline_cov, outside_a);
-    if (sd >= 1.0) {
-        return outside;
+    // 天气像素动效绘制完成后重描内框细线、外框黑边与撕线齿孔，保证边框与打孔撕线始终利落不被雨雪盖住
+    if (is_band) {
+        col = select(band_main_b, band_stub_b, in_stub);
     }
-
-    let d = max(-sd, 0.0);              // 距边缘的逻辑像素（内部）
-    let wl = u.half.x * 2.0;
-    let hl = u.half.y * 2.0;
-    let refr_on = u.extra.x;
-    let ty = clamp((p.y + u.half.y) / (2.0 * u.half.y), 0.0, 1.0);
-    let tx = clamp((p.x + u.half.x) / (2.0 * u.half.x), 0.0, 1.0);
-
-    // 1) 玻璃底：旧版液态主题在 _paint_liquid_edge 的最内圈会把整块面板重新铺一遍清晰背景，
-    //    前面 _paint_glass 的 tint / Plus / 压暗 / 纵向光泽因此全部被覆盖掉；
-    //    最终面板内部看到的只有「原始背景 + 很薄乳白 + 泛光 + 边缘高光」。
-    //    所以折射开启时直接按旧版透镜规则取样背景：内部倍率 1.0008，边缘 12 环最多放大 1.46。
-    var col = vec3<f32>(0.08, 0.09, 0.12);
-    let lens_on = refr_on > 0.5 && valid > 0.5 && min(wl, hl) >= 120.0;
-    if (lens_on) {
-        let depth = clamp(min(wl, hl) * 0.09, 10.0, 20.0);
-        var ring = 0.0417;
-        if (d < depth) {
-            let t = clamp(1.0 - d / depth, 0.0, 1.0);
-            // 旧版自外向内递减绘制，最后覆盖该点的是「最靠内且仍覆盖它」的那一环：
-            // i = ceil(t*12 - 0.5)，倍率取 (i+0.5)/12。
-            ring = clamp((ceil(t * 12.0 - 0.5) + 0.5) / 12.0, 0.0417, 0.9583);
-        }
-        let s = 1.0 + 0.46 * ring * ring;
-        let uvs = clamp((u.center + p / s) / u.window, vec2<f32>(0.0), vec2<f32>(1.0));
-        col = textureSample(tex, samp, uvs).rgb;
-    } else if (valid > 0.5) {
-        let uv0 = clamp((u.center + p) / u.window, vec2<f32>(0.0), vec2<f32>(1.0));
-        col = textureSample(tex, samp, uv0).rgb;
-        // 主题 tint (236,242,252,10)
-        col = mix(col, vec3<f32>(236.0, 242.0, 252.0) / 255.0, 10.0 / 255.0);
-        // Plus 叠层 (13,15,19)
-        col += (vec3<f32>(13.0, 15.0, 19.0) / 255.0) * (0.45 + 0.55 * k);
-        // 背景过亮时压暗，保证白字可读
-        let dimf = clamp((lum - 0.38) / 0.62, 0.0, 1.0) * (72.0 / 255.0) * k;
-        col = mix(col, vec3<f32>(8.0, 11.0, 18.0) / 255.0, dimf);
-        // 纵向光泽（暗色主题顶缘 8）
-        var sheen = 0.0;
-        if (ty < 0.5) { sheen = 8.0 * (1.0 - ty * 2.0) / 255.0; }
-        else { sheen = 6.0 * ((ty - 0.5) * 2.0) / 255.0; }
-        col = mix(col, vec3<f32>(1.0), sheen);
+    if (is_rim) {
+        col = dark;
     }
-
-    // 3) 色散：蓝 9px / 暖橙 4px / 青 1.4px 描边只露内侧一半；收起态（高<120）旧版不画
-    if (min(wl, hl) >= 120.0) {
-        let a_blue = clamp(5.0 - d, 0.0, 1.0) * (58.0 / 255.0);
-        col = mix(col, vec3<f32>(96.0, 168.0, 255.0) / 255.0, a_blue);
-        let a_orange = clamp(2.5 - d, 0.0, 1.0) * (38.0 / 255.0);
-        col = mix(col, vec3<f32>(255.0, 146.0, 96.0) / 255.0, a_orange);
-        let a_cyan = clamp(1.2 - d, 0.0, 1.0) * (44.0 / 255.0);
-        col = mix(col, vec3<f32>(150.0, 235.0, 255.0) / 255.0, a_cyan);
+    if (line_seg) {
+        col = tear_ink;
+    } else if (hole_square) {
+        col = cream;
     }
-
-    // 4) 很薄一层乳白（多了就成磨砂）
-    col = mix(col, vec3<f32>(1.0), (16.0 / 255.0) * k);
-
-    // 对角泛光：按 topLeft→bottomRight 的真实线性投影（宽面板主要由左右主导）
-    let gx = p.x / u.half.x;
-    let gy = p.y / u.half.y;
-    let w2 = wl * wl;
-    let h2 = hl * hl;
-    let tg = clamp(0.5 + (w2 * gx + h2 * gy) / (2.0 * (w2 + h2)), 0.0, 1.0);
-    var ga = 0.0;
-    if (tg < 0.3) { ga = (44.0 / 255.0) * (1.0 - tg / 0.3); }
-    else if (tg > 0.7) { ga = (32.0 / 255.0) * ((tg - 0.7) / 0.3); }
-    col = mix(col, vec3<f32>(1.0), ga * k);
-
-    // 四角径向光斑：线性 alpha 衰减（旧版 QRadialGradient）
-    let glf = select(0.0, 1.0, k > 0.6);
-    if (glf > 0.001) {
-        let lx = p.x / wl + 0.5;
-        let ly = p.y / hl + 0.5;
-        let dd1 = length((vec2<f32>(lx, ly) - vec2<f32>(0.10, 0.0)) * vec2<f32>(wl, hl));
-        let dd2 = length((vec2<f32>(lx, ly) - vec2<f32>(0.90, 0.0)) * vec2<f32>(wl, hl));
-        let dd3 = length((vec2<f32>(lx, ly) - vec2<f32>(0.10, 1.0)) * vec2<f32>(wl, hl));
-        let dd4 = length((vec2<f32>(lx, ly) - vec2<f32>(0.90, 1.0)) * vec2<f32>(wl, hl));
-        var ca = 0.0;
-        ca += (38.0 / 255.0) * clamp(1.0 - dd1 / 170.0, 0.0, 1.0) * glf * k;
-        ca += (22.0 / 255.0) * clamp(1.0 - dd2 / 120.0, 0.0, 1.0) * glf * k;
-        ca += (18.0 / 255.0) * clamp(1.0 - dd3 / 120.0, 0.0, 1.0) * glf * k;
-        ca += (28.0 / 255.0) * clamp(1.0 - dd4 / 170.0, 0.0, 1.0) * glf * k;
-        col = mix(col, vec3<f32>(1.0), clamp(ca, 0.0, 1.0));
+    var result = vec4<f32>(col, 1.0);
+    if (is_heat) {
+        result = heat_ash_over(result, p, u.half, sc, wt, fxk);
     }
-
-    // 内侧湿润光晕：12px / 5px 描边只露内侧一半（实心带 + 1px 抗锯齿边）
-    let wet1 = clamp(6.5 - d, 0.0, 1.0) * (16.0 / 255.0) * k;
-    col = mix(col, vec3<f32>(1.0), wet1);
-    let wet2 = clamp(3.0 - d, 0.0, 1.0) * (20.0 / 255.0) * k;
-    col = mix(col, vec3<f32>(1.0), wet2);
-
-    // 内侧暗线：2.6px 描边露内侧一半，alpha 30
-    let dark_line = clamp(1.8 - d, 0.0, 1.0) * (30.0 / 255.0) * k;
-    col = mix(col, vec3<f32>(4.0, 8.0, 16.0) / 255.0, dark_line);
-
-    // 亮内线：1.3px 描边，纵向渐变 210→120→60（按 k 打折）
-    let hi = 0.55 + 0.45 * k;
-    var rim_base = 0.0;
-    if (ty < 0.45) { rim_base = mix(210.0, 120.0, ty / 0.45); }
-    else { rim_base = mix(120.0, 60.0, (ty - 0.45) / 0.55); }
-    let rim = clamp(1.15 - d, 0.0, 1.0) * (rim_base / 255.0) * hi;
-    col = mix(col, vec3<f32>(1.0), clamp(rim, 0.0, 1.0));
-
-    // 顶缘 specular：只在上半 42%，左右两端淡出（宽 2.6px，露出内侧一半）
-    if (ty <= 0.42) {
-        var spec_a = 0.0;
-        if (tx < 0.22) { spec_a = mix(0.0, 252.0, tx / 0.22); }
-        else if (tx < 0.78) { spec_a = mix(252.0, 218.0, (tx - 0.22) / 0.56); }
-        else { spec_a = mix(218.0, 0.0, (tx - 0.78) / 0.22); }
-        let spec = clamp(1.8 - d, 0.0, 1.0) * (spec_a / 255.0);
-        col = mix(col, vec3<f32>(1.0), clamp(spec, 0.0, 1.0));
-    }
-
-    // 底缘反光：下半 42%，宽 1.6px
-    if (ty >= 0.58) {
-        var bot_a = 0.0;
-        if (tx < 0.30) { bot_a = mix(0.0, 55.0, tx / 0.30); }
-        else if (tx < 0.70) { bot_a = mix(55.0, 40.0, (tx - 0.30) / 0.40); }
-        else { bot_a = mix(40.0, 0.0, (tx - 0.70) / 0.30); }
-        let bot = clamp(1.3 - d, 0.0, 1.0) * (bot_a / 255.0);
-        col = mix(col, vec3<f32>(1.0), clamp(bot, 0.0, 1.0));
-    }
-
-    // 外侧轮廓压在玻璃边上（旧版 paintEvent 最后 strokePath 1.6px）
-    col = mix(col, vec3<f32>(10.0, 16.0, 32.0) / 255.0, clamp(1.3 - d, 0.0, 1.0) * (90.0 / 255.0));
-
-    let body = vec4<f32>(col, 1.0);
-    return mix(outside, body, mask);
+    return result;
 }
 "#;
 
@@ -1539,14 +1393,15 @@ pub struct Renderer {
 }
 
 fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_backdrop: bool) -> GlassUniform {
-    // Create 像素票面的 2px 像素格必须与物理像素网格严格对齐：左上角（格线原点）与整格数量都取 cell 整数倍，
-    // 消除亚像素中心把每格拆到 3 列物理像素产生的灰边，同时允许收起态呼吸按 1 格（2px）整格改变票面高度；
-    // 拼接缝按全局位置回算保持对齐边界。
+    // Create 像素票面：内部像素格仍是整数个 2px 格（每个格严格 2×2 物理像素、无虚边）；
+    // 外轮廓左上角原点允许按 1 物理像素取整（收起态呼吸每次 1px 细腻推进，而不是整格 2px 跳变）。
+    // 因 left = ox 为整数物理像素、be = half 为整数个 cell，shader 中 (p.x + be.x) = frag_x - ox
+    // 在像素中心处为「整数 + 0.5」，除以 cell 后每格边界恰好落在整数物理像素线上，不产生半格灰边。
     let cell = 2.0 * scale;
-    let qcell = |v: f32| (v / cell).round() * cell;
+    let qpx = |v: f32| (v / scale).round() * scale;
     let (cx, cy, hw, hh) = if g.solid {
-        let ox = qcell((g.cx - g.half_w) * scale);
-        let oy = qcell((g.cy - g.half_h) * scale);
+        let ox = qpx((g.cx - g.half_w) * scale);
+        let oy = qpx((g.cy - g.half_h) * scale);
         let nx = ((2.0 * g.half_w * scale) / cell).round().max(1.0);
         let ny = ((2.0 * g.half_h * scale) / cell).round().max(1.0);
         let hw = nx * cell * 0.5;
@@ -1561,7 +1416,7 @@ fn glass_uniform_for(g: &GlassParams, scale: f32, win_w: f32, win_h: f32, has_ba
         window: [win_w, win_h],
         center: [cx, cy],
         half: [hw, hh],
-        _pad: [g.time, 0.0],
+        _pad: [g.time, g.breath.clamp(0.0, 1.0)],
         radii: [
             g.radii[0] * scale,
             g.radii[1] * scale,

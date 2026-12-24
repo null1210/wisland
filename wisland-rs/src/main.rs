@@ -18,7 +18,7 @@ mod wechat;
 
 use anim::Spring;
 use gfx::{Renderer, Scene};
-use model::{Config, DownloadMonitor, Downloads, Edge, Stash, ThemeKind};
+use model::{Config, DownloadMonitor, Downloads, Edge, Stash};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
@@ -150,7 +150,7 @@ struct App {
 }
 
 /// 追加一行生命周期/异常日志到 data/wisland.log；发布版没有控制台，用它定位意外退出。
-fn wisland_log(msg: &str) {
+pub(crate) fn wisland_log(msg: &str) {
     let path = model::data_dir().join("wisland.log");
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -378,12 +378,6 @@ impl App {
                     st.wants_redraw = true;
                 }
             }
-            Action::SetTheme(theme) => {
-                st.ui.theme = theme;
-                st.config.theme = theme;
-                st.config.save(&st.data_dir);
-                st.wants_redraw = true;
-            }
             Action::GoHome => {
                 go_home(st);
             }
@@ -552,7 +546,6 @@ impl App {
             }
         }
         if update_restarting {
-            st.config.refraction = true;
             st.config.save(&st.data_dir);
             st.stash.flush(now_unix);
             wisland_log("退出：更新完成，重启新版本");
@@ -1010,8 +1003,8 @@ impl App {
         if st.ui.animating() || was_animating || msg_before != st.ui.msg_preview_active() {
             st.wants_redraw = true;
         }
-        // 收起态呼吸整格切换：空闲轮询（30Hz）里只要检测到切换就补一帧，不常驻 60fps 渲染
-        if st.ui.take_breath_dirty() {
+        // 收起态连续呼吸：平滑吸气/屏息/呼气过程每一帧都要重绘，60fps 丝滑形变
+        if st.ui.breath_active() {
             st.wants_redraw = true;
         }
 
@@ -1056,15 +1049,7 @@ impl App {
             || st.snap.is_some()
             || st.center_anim.is_some()
             || st.window_drag.is_some();
-        let cap_ms = if st.ui.theme == ThemeKind::Create {
-            2000
-        } else if urgent {
-            52
-        } else if near_island || st.downloads.iter().any(|d| d.active) {
-            240
-        } else {
-            900
-        };
+        let cap_ms: u64 = 2000;
         if st.capture_interval_ms != cap_ms {
             st.capture_interval_ms = cap_ms;
             st.capture.set_interval(cap_ms);
@@ -1118,6 +1103,7 @@ impl App {
                 .ui
                 .music_animating(now_unix, st.media_snapshot.playing)
             || st.ui.weather_fx_animating()
+            || st.ui.breath_active()
             || st.drag_out_at.is_some()
             || st.snap.is_some()
             || st.center_anim.is_some()
@@ -1645,12 +1631,8 @@ impl State {
             self.cover.as_ref(),
             &self.controls_state,
         );
-        let bg = if self.ui.theme == ThemeKind::Liquid {
-            self.pending_backdrop.take()
-        } else {
-            let _ = self.pending_backdrop.take();
-            None
-        };
+        let _ = self.pending_backdrop.take();
+        let bg = None;
         let mut render_ms = 0.0f32;
         let t1 = Instant::now();
         match self.renderer.render(&scene, bg.as_ref()) {
@@ -1841,7 +1823,7 @@ impl ApplicationHandler for App {
         // 初始隐藏外部置顶干扰 & 应用点击穿透
         platform::keep_topmost(hwnd);
 
-        let mut ui = Ui::new(config.pinned, config.refraction, config.theme);
+        let mut ui = Ui::new(config.pinned);
         ui.autostart = autostart::is_enabled();
         ui.weather_fx_enabled = config.weather_fx;
         ui.capture_cfg = config.capture.clone();
@@ -1862,11 +1844,17 @@ impl ApplicationHandler for App {
         let (hh, mm, _, _, _) = ui::local_time_parts();
         let media = media::MediaHandle::start();
         let lyrics_service = lyrics::LyricsService::start(media.shared.clone(), true);
-        let weather_service = weather::WeatherService::start(
-            config.weather_lat,
-            config.weather_lon,
-            config.weather_place.clone(),
-        );
+        // 只有显式开启 weather_manual 才使用固定坐标/地名；默认自动跟随当前位置
+        let (w_lat, w_lon, w_place) = if config.weather_manual {
+            (
+                config.weather_lat,
+                config.weather_lon,
+                config.weather_place.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
+        let weather_service = weather::WeatherService::start(w_lat, w_lon, w_place);
         let media_snapshot = media
             .shared
             .lock()
@@ -2081,7 +2069,7 @@ fn build_tray() -> Option<TrayIcon> {
     let icon = make_tray_icon()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Wisland · 液态玻璃灵动岛")
+        .with_tooltip("Wisland · Create 灵动岛")
         .with_icon(icon)
         .build()
         .ok()

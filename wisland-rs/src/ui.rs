@@ -5,7 +5,7 @@ use crate::lyrics::Lyrics;
 use crate::media::MediaSnapshot;
 use crate::model::{
     format_bytes, truncate_chars, CaptureConfig, CaptureFilter, CaptureMode, DownloadItem, Edge,
-    ImageFormat, ThemeKind,
+    ImageFormat,
 };
 use crate::wechat::WeChatMessage;
 use std::time::{Duration, Instant};
@@ -267,7 +267,6 @@ pub enum Action {
     Screenshot,
     ScreenRecord,
     TogglePin,
-    SetTheme(ThemeKind),
     GoHome,
     SnapEdgeCenter,
     CheckUpdate,
@@ -460,13 +459,13 @@ fn px_close_rect(r0: Rect, p: u8) -> Rect {
     }
     let (w, h) = if p == 4 {
         (r0.w.min(30.0).round(), r0.h.min(30.0).round())
-    } else if p == 3 {
+    } else { if p == 3 {
         (r0.w.min(24.0).round(), r0.h.min(24.0).round())
-    } else if p == 2 {
+    } else { if p == 2 {
         (12.0, 12.0)
     } else {
         (8.0, 8.0)
-    };
+    } } };
     let w = w.max(8.0);
     let h = h.max(8.0);
     let x = (r0.cx() - w * 0.5).round();
@@ -498,19 +497,15 @@ fn nav_px_contain(r: Rect, nav_bg: Rect, bg_pairs: u8) -> Rect {
 }
 
 fn paint_px_gem(p: &mut Painter, r: Rect, p_step: u8, create: bool) {
-    let outer = if create {
+    let outer = {
         if p_step >= 2 { CR_BRASS } else { CR_COPPER_LIGHT }
-    } else if p_step >= 2 {
-        [236, 240, 255, 255]
-    } else {
-        [190, 205, 255, 255]
     };
-    let bd = if create { CR_OUTLINE } else { [255, 255, 255, 255] };
+    let bd = { CR_OUTLINE };
     if p_step >= 2 {
         p.rect_border(r, outer, 0.0, bd, 2.0);
         p.rect(
             Rect::new((r.cx() - 2.0).round(), (r.cy() - 2.0).round(), 4.0, 4.0),
-            if create { CR_CREAM } else { [36, 44, 64, 255] },
+            { CR_CREAM },
             0.0,
         );
     } else {
@@ -555,9 +550,9 @@ fn px_text_clip_w(lvl: u8, full_w: f32) -> f32 {
 
 /// 像素尘埃粒子：2~4 个 2~4px 硬边小方块分 3 帧向外弹开（纯整数坐标，无透明度羽化）
 fn paint_px_particles(np: &mut Painter, pop: u8, icx: f32, icy: f32, create: bool) {
-    let c1 = if create { CR_CREAM } else { [255, 255, 255, 255] };
-    let c2 = if create { CR_BRASS } else { ACCENT };
-    let c3 = if create { CR_COPPER } else { [255, 128, 96, 255] };
+    let c1 = { CR_CREAM };
+    let c2 = { CR_BRASS };
+    let c3 = { CR_COPPER };
     let icx = icx.round();
     let icy = icy.round();
     let items: &[(f32, f32, f32, [u8; 4])] = match pop {
@@ -618,7 +613,7 @@ fn paint_nav_shortcut(
     create: bool,
 ) {
     let hovered = hovered && !block && text_lvl >= 4;
-    let (mut fill, mut border, mut fg, mut dot, radius) = if create {
+    let (mut fill, mut border, mut fg, mut dot, radius) = {
         if hovered {
             (
                 CR_CREAM,
@@ -636,24 +631,8 @@ fn paint_nav_shortcut(
                 5.0,
             )
         }
-    } else if hovered {
-        (
-            [255, 255, 255, 48],
-            [255, 255, 255, 96],
-            [246, 250, 255, 255],
-            [255, 112, 102, 255],
-            r.h * 0.5,
-        )
-    } else {
-        (
-            [255, 255, 255, 18],
-            [255, 255, 255, 54],
-            [246, 250, 255, 232],
-            [255, 112, 102, 235],
-            r.h * 0.5,
-        )
     };
-    if create {
+    {
         dot = if matches!(icon, NavShortcutIcon::Record) {
             CR_REC_RED
         } else {
@@ -668,12 +647,6 @@ fn paint_nav_shortcut(
             let face = if hovered { CR_SLATE_HI } else { CR_SLATE_LIGHT };
             p.px_box(r, face, CR_SLATE_HI, CR_SLATE_DK, CR_OUTLINE);
         }
-    } else {
-        if block {
-            p.rect_border(r, fill, radius.min(r.w * 0.5).min(r.h * 0.5), border, 1.0);
-        } else {
-            p.rect_border(r, fill, radius.min(r.w * 0.5).min(r.h * 0.5), border, 1.0);
-        }
     }
 
     let icx = if block {
@@ -682,7 +655,7 @@ fn paint_nav_shortcut(
         lerp(r.cx(), r.x + 18.0, smoothstep(34.0, 52.0, r.w)).round()
     };
     let icy = r.cy().round();
-    if create {
+    {
         // 全阶段纯像素图标：取景框 2px 方括号 / 录制 2px 方环 + 6×6 红方块芯
         match icon {
             NavShortcutIcon::Snip => {
@@ -708,40 +681,6 @@ fn paint_nav_shortcut(
                 );
                 p.px_raw(Rect::new(icx - 3.0, icy - 3.0, 6.0, 6.0), dot);
             }
-        }
-    } else if block {
-        // 成型途中用纯整数矩形画像素图标，避免缩放小图标时线条发虚
-        match icon {
-            NavShortcutIcon::Snip => {
-                let arm = 4.0f32;
-                let half = 5.0f32;
-                let t = 2.0f32;
-                for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let hcx = icx + sx * (half - arm * 0.5);
-                    let hcy = icy + sy * half;
-                    let vcx = icx + sx * half;
-                    let vcy = icy + sy * (half - arm * 0.5);
-                    p.rect(Rect::new(hcx - arm * 0.5, hcy - t * 0.5, arm, t), fg, 0.0);
-                    p.rect(Rect::new(vcx - t * 0.5, vcy - arm * 0.5, t, arm), fg, 0.0);
-                }
-            }
-            NavShortcutIcon::Record => {
-                let s = 12.0f32;
-                let ring = fg;
-                p.rect_border(
-                    Rect::new(icx - s * 0.5, icy - s * 0.5, s, s),
-                    with_a(ring, 0),
-                    0.0,
-                    ring,
-                    2.0,
-                );
-                p.rect(Rect::new(icx - 3.0, icy - 3.0, 6.0, 6.0), dot, 0.0);
-            }
-        }
-    } else {
-        match icon {
-            NavShortcutIcon::Snip => paint_snip_icon(p, icx, icy, icon_k, fg),
-            NavShortcutIcon::Record => paint_record_icon(p, icx, icy, icon_k, fg, dot),
         }
     }
 
@@ -810,12 +749,10 @@ fn controls_left_w(c: &Rect) -> f32 {
 pub fn controls_slider_rects_for(create: bool) -> (Rect, Rect) {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
-    let (h, gap) = if create {
+    let (h, gap) = {
         (CTRL_CREATE_SLIDER_H, CTRL_CREATE_SLIDER_GAP)
-    } else {
-        (CTRL_SLIDER_H, CTRL_SLIDER_GAP)
     };
-    let pad_y = if create { CTRL_CREATE_PAD_Y } else { CTRL_LIQUID_PAD_Y };
+    let pad_y = { CTRL_CREATE_PAD_Y };
     (
         Rect::new(c.x, c.y + pad_y, w, h),
         Rect::new(c.x, c.y + pad_y + h + gap, w, h),
@@ -826,18 +763,13 @@ pub fn controls_slider_rects_for(create: bool) -> (Rect, Rect) {
 fn controls_card_rect_for(create: bool) -> Rect {
     let c = controls_content_rect();
     let w = controls_left_w(&c);
-    if create {
+    {
         let y = c.y
             + CTRL_CREATE_PAD_Y
             + CTRL_CREATE_SLIDER_H * 2.0
             + CTRL_CREATE_SLIDER_GAP
             + CTRL_CREATE_CARD_GAP;
         Rect::new(c.x, y, w, CTRL_CREATE_CARD_H)
-    } else {
-        let y = c.y
-            + CTRL_LIQUID_PAD_Y
-            + (CTRL_SLIDER_H + CTRL_SLIDER_GAP) * 2.0;
-        Rect::new(c.x, y, w, CTRL_CARD_H)
     }
 }
 
@@ -904,16 +836,12 @@ fn controls_node_rect_for(create: bool, controls: &ControlsState) -> Rect {
 fn controls_tile_rects_for(create: bool) -> (Rect, Rect, Rect, Rect, Rect) {
     let c = controls_content_rect();
     let grid_x = c.x + c.w - CTRL_TILE_W;
-    let (th, gap) = if create {
+    let (th, gap) = {
         (CTRL_CREATE_TILE_H, CTRL_CREATE_TILE_GAP)
-    } else {
-        (CTRL_TILE_H, CTRL_TILE_GAP)
     };
     let tw = (CTRL_TILE_W - gap) * 0.5;
-    let y0 = if create {
+    let y0 = {
         c.y + CTRL_CREATE_PAD_Y
-    } else {
-        c.y + CTRL_LIQUID_PAD_Y
     };
     let x1 = grid_x + tw + gap;
     let y1 = y0 + th + gap;
@@ -1019,11 +947,11 @@ fn char_estimate_width(c: char, size: f32) -> f32 {
     let f = if c.is_ascii() {
         if c == ' ' {
             0.32
-        } else if c.is_ascii_uppercase() {
+        } else { if c.is_ascii_uppercase() {
             0.66
         } else {
             0.56
-        }
+        } }
     } else {
         1.0
     };
@@ -1098,11 +1026,11 @@ fn wrap_text_lines(text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<S
         if !cur.is_empty() {
             lines.push(cur);
         }
-    } else if truncated || !cur.is_empty() {
+    } else { if truncated || !cur.is_empty() {
         if let Some(last) = lines.last_mut() {
             *last = append_ellipsis_to_fit(last, size, max_w);
         }
-    }
+    } }
     lines
 }
 
@@ -1496,8 +1424,6 @@ pub struct Ui {
     /// 当前用户是否已开启开机自启动（由 main 从注册表 Run 键读取）
     pub autostart: bool,
     /// 液态玻璃折射固定开启（设置页不再提供开关）
-    pub refraction: bool,
-    pub theme: ThemeKind,
     /// 设置页「检查更新并获取」的状态文案与忙碌标记（由 main 的更新线程写入）
     pub update_status: String,
     pub update_busy: bool,
@@ -1512,10 +1438,8 @@ pub struct Ui {
     weather_fx_anim: bool,
     /// 收起态待机“呼吸”包络弹簧（Create 主题：稳定停靠时趋 1，展开/拖拽/箱子介入时回 0）
     breath_env: Spring,
-    /// 当前这一拍呼吸是否已胀出 1 个像素格（整格硬边，只在整格切换时请求重绘）
-    breath_swell: bool,
-    /// 呼吸整格切换置脏标记，由主线程取走触发重绘
-    breath_dirty: bool,
+    /// 当前是否处于平静收起待机（可呼吸）状态
+    breath_calm: bool,
     /// 当前吸附的屏幕边缘；决定展开面板与收起胶囊相对窗口的位置
     pub edge: Edge,
     /// 灵动岛视觉整体（主岛 + 车票存根）的沿边中点（窗口逻辑坐标）；主线程按屏幕比例换算后写入
@@ -1554,7 +1478,7 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(pinned: bool, _refraction: bool, theme: ThemeKind) -> Self {
+    pub fn new(pinned: bool) -> Self {
         // 常驻展开模式直接从展开尺寸起步，避免卡在“目标已展开但弹簧仍为胶囊尺寸”
         let (sw, sh) = if pinned {
             (PANEL_W, HOME_PANEL_H)
@@ -1636,8 +1560,6 @@ impl Ui {
             home_lyr_rows: Vec::new(),
             pinned,
             autostart: false,
-            refraction: true,
-            theme,
             update_status: String::new(),
             update_busy: false,
             weather_place: String::new(),
@@ -1646,9 +1568,8 @@ impl Ui {
             weather_temp: None,
             weather_fx_enabled: true,
             weather_fx_anim: false,
-            breath_env: Spring::new(0.0, 150.0, 1.0),
-            breath_swell: false,
-            breath_dirty: false,
+            breath_env: Spring::new(0.0, 36.0, 1.0),
+            breath_calm: false,
             edge: Edge::Bottom,
             body_along: WIN_W * 0.5,
             body_gap: 0.0,
@@ -1719,7 +1640,7 @@ impl Ui {
     /// 控制页音量 / 亮度滑块在当前窗口中的实际矩形。
     pub fn control_slider_rects(&self) -> (Rect, Rect) {
         let (dx, dy) = self.content_offset();
-        let (v, b) = controls_slider_rects_for(self.theme == ThemeKind::Create);
+        let (v, b) = controls_slider_rects_for(true);
         (v.shift(dx, dy), b.shift(dx, dy))
     }
 
@@ -2232,16 +2153,19 @@ impl Ui {
             }
             return *body;
         }
+        if !stacked && self.breath_calm && !self.expanded_target {
+            return *body;
+        }
         let h = COMPACT_H.min(body.h.max(1.0));
         if self.edge == Edge::Top {
             // 顶边吸附：基础行贴着屏幕上沿
             Rect::new(body.x, body.y, body.w, h)
-        } else if stacked || body.h > COMPACT_H + 0.2 {
+        } else { if stacked || body.h > COMPACT_H + 0.2 {
             // 底边：基础行贴着屏幕下沿（底边吸附时岛体向上长高）
             Rect::new(body.x, body.y + body.h - h, body.w, h)
         } else {
             *body
-        }
+        } }
     }
 
     /// 叠层模式下消息预览占用的区域（顶部预览行及其悬停展开的详情区，不含底部基础行）。
@@ -2329,15 +2253,14 @@ impl Ui {
                 .unwrap_or(false);
             if !show {
                 self.msg_queued = None;
-            } else if !self.drag_hover
+            } else { if !self.drag_hover
                 && !self.stash_box_show
                 && !self.stash_box_active
-                && self.box_open.x < 0.05
-            {
+                && self.box_open.x < 0.05 {
                 if let Some((msg, _)) = self.msg_queued.take() {
                     self.start_msg_preview(msg, now);
                 }
-            }
+            } }
         }
 
         // 消息预览悬停：暂停自动收回倒计时并展开正文；移开后最多再停留 3 秒
@@ -2355,18 +2278,18 @@ impl Ui {
             if hovering {
                 self.msg_hover = true;
                 self.msg_until = None;
-            } else if self.msg_hover {
+            } else { if self.msg_hover {
                 self.msg_hover = false;
                 self.msg_until = Some(now + Duration::from_millis(3000));
-            }
+            } }
             if let Some(until) = self.msg_until {
                 if now >= until {
                     self.dismiss_msg_preview();
                 }
             }
-        } else if self.msg_hover {
+        } else { if self.msg_hover {
             self.msg_hover = false;
-        }
+        } }
 
         // 歌词换行动画状态 & 音乐视图宽度（宽度跟随当前歌词整句自适应）
         self.update_lyric_state(now_unix, media, lyrics);
@@ -2386,7 +2309,7 @@ impl Ui {
         if !self.expanded_target {
             self.nav_armed = false;
             self.nav_last_cursor = None;
-        } else if !self.nav_armed {
+        } else { if !self.nav_armed {
             if self.content_a.x > 0.9 && !self.nav_px_animating() {
                 if let (Some(c), Some(prev)) = (cursor_local, self.nav_last_cursor) {
                     if (c.0 - prev.0).abs() + (c.1 - prev.1).abs() > 2.2 {
@@ -2399,7 +2322,7 @@ impl Ui {
             }
         } else {
             self.nav_last_cursor = cursor_local;
-        }
+        } }
 
         // 底部导航：鼠标滑到哪个图标上就立刻排队切页（0ms 定时器），图标本身灵动弹跳
         // 展开页内容整体按 content_offset 平移到当前吸附边，导航命中矩形同步平移
@@ -2463,12 +2386,12 @@ impl Ui {
             // 拖拽文件悬停时保持小箱子打开，不触发展开面板
             self.hover_since = None;
             self.leave_since = None;
-        } else if self.pinned {
+        } else { if self.pinned {
             if !self.expanded_target && !self.drag_hold {
                 self.begin_expand(now);
             }
             self.leave_since = None;
-        } else if self.expanded_target {
+        } else { if self.expanded_target {
             let zone = self.expanded_stamp_target_rect().inflate(10.0);
             let menu_zone = self.node_menu_zone_actual();
             let grace = self
@@ -2549,7 +2472,7 @@ impl Ui {
                     self.poke.to(0.0, 430.0, 0.95);
                 }
             }
-        }
+        } } }
 
         // 拖拽小箱子形态
         self.tick_drag_box();
@@ -2569,7 +2492,7 @@ impl Ui {
                 };
                 self.sw.to(tw, 760.0, 0.80);
                 self.sh.to(th, 540.0, 0.72);
-            } else if !self.perp_started && self.nav_px_animating() {
+            } else { if !self.perp_started && self.nav_px_animating() {
                 // 像素方块仍在向中线收拢途中：保持低刚度玻璃收缩节奏，不被紧凑态高刚度弹簧抢拍
                 let (target_w, target_h) =
                     self.compact_target_size(base_mode_now, active_downloads, media, downloads);
@@ -2578,7 +2501,7 @@ impl Ui {
                 self.sw.to(if self.is_side_edge() { target_w } else { PANEL_W }, 140.0, 1.0);
                 self.sh.to(target_h, 95.0, 1.0);
                 self.compact_a.to(0.0, 240.0, 1.0);
-            } else if !self.perp_started {
+            } else { if !self.perp_started {
                 // 收起胶囊：根据吸附边方向（横向 / 侧边纵向）、内容占用、多账号行与悬停正文，
                 // 统一计算目标宽高；高度增长用轻微欠阻尼 Q 弹。
                 let (target_w, target_h) =
@@ -2587,19 +2510,18 @@ impl Ui {
                 self.compact_h = target_h;
                 self.compact_a.to(1.0, 260.0, 1.0);
                 if (self.sw.target - target_w).abs() > 0.1
-                    || (self.sh.target - target_h).abs() > 0.1
-                {
+                    || (self.sh.target - target_h).abs() > 0.1 {
                     let growing = target_h > self.sh.target + 0.1;
                     self.sw.to(target_w, 560.0, 0.90);
                     if self.msg.is_some() && self.msg_hover {
                         self.sh.to(target_h, 620.0, 0.80);
-                    } else if growing {
+                    } else { if growing {
                         self.sh.to(target_h, 500.0, 0.76);
                     } else {
                         self.sh.to(target_h, 820.0, 0.92);
-                    }
+                    } }
                 }
-            }
+            } } }
         }
 
         // 收起态各内容形态都保留左侧/上方车票存根（空闲时钟、放歌、下载、新消息）。
@@ -2647,8 +2569,7 @@ impl Ui {
         self.ctrl_proxy.to(if controls.sysproxy_on { 1.0 } else { 0.0 }, 380.0, 0.85);
         self.ctrl_startup.to(if self.autostart { 1.0 } else { 0.0 }, 380.0, 0.85);
         if self.capture_settings_open
-            && (!self.expanded_target || self.page != Page::Controls)
-        {
+            && (!self.expanded_target || self.page != Page::Controls) {
             self.capture_settings_open = false;
             self.capture_scroll = 0;
         }
@@ -2659,13 +2580,12 @@ impl Ui {
         };
         self.ctrl_mode.to(mode_idx, 520.0, 0.72);
         if self.node_menu_open
-            && (!self.expanded_target || self.page != Page::Controls || !controls.clash_api)
-        {
+            && (!self.expanded_target || self.page != Page::Controls || !controls.clash_api) {
             self.node_menu_open = false;
         }
 
         // 收起态待机呼吸：只在 Create 主题稳定停靠在边上（无展开、拖拽、暂存箱、悬停按压、尺寸过渡）时上包络
-        let breath_calm = self.theme == ThemeKind::Create
+        let breath_calm = true
             && !self.expanded_target
             && !self.body_free
             && !self.drag_hover
@@ -2678,7 +2598,9 @@ impl Ui {
             && !self.poke.active()
             && !self.sw.active()
             && !self.sh.active();
-        self.breath_env.to(if breath_calm { 1.0 } else { 0.0 }, 150.0, 1.0);
+        self.breath_calm = breath_calm;
+        // 低刚度软弹簧：呼吸包络在约 0.8~1.2s 内轻柔淡入/淡出，进出平静态不突兀
+        self.breath_env.to(if breath_calm { 1.0 } else { 0.0 }, 36.0, 1.0);
 
         // 步进所有弹簧
         self.box_open.step(dt);
@@ -2709,11 +2631,6 @@ impl Ui {
         self.home_lyr_scroll.step(dt);
         self.split_clock.step(dt);
         self.breath_env.step(dt);
-        let swell = self.compact_breath(now_unix) >= 0.5;
-        if swell != self.breath_swell {
-            self.breath_swell = swell;
-            self.breath_dirty = true;
-        }
 
         // 0ms 定时器到期：执行悬停排入的切页（当帧生效，无需点击）
         self.flush_nav_zero_delay(now);
@@ -2771,12 +2688,12 @@ impl Ui {
                 let prev = self.nav_px_pos[i];
                 if self.nav_px_delay[i] > 0 {
                     self.nav_px_delay[i] -= 1;
-                } else if self.nav_px_pos[i] < target {
+                } else { if self.nav_px_pos[i] < target {
                     self.nav_px_pos[i] = (self.nav_px_pos[i] + 1).min(target);
-                } else if self.nav_px_pos[i] > target {
+                } else { if self.nav_px_pos[i] > target {
                     // 收起按 6→4→2→0 跳跃式关键帧（按钮缩成图标方块飞回中线后消失），干脆利落
                     self.nav_px_pos[i] = self.nav_px_pos[i].saturating_sub(2).max(target);
-                }
+                } } }
                 let now = self.nav_px_pos[i];
                 // 弹出（第 2 帧）与落位（第 6 帧）各放一小撮像素尘埃
                 if now > prev && (now == 2 || now == NAV_PX_MAX) {
@@ -2785,13 +2702,13 @@ impl Ui {
             }
             if self.nav_px_bg_delay > 0 {
                 self.nav_px_bg_delay -= 1;
-            } else if target > 0 {
+            } else { if target > 0 {
                 // 展开：每步从中心两侧各铺 2 块砖（左右各 +78px），4 步铺满全宽
                 self.nav_px_bg = (self.nav_px_bg + 2).min(NAV_PX_BG_PAIRS);
-            } else if self.nav_px_bg > 0 {
+            } else { if self.nav_px_bg > 0 {
                 // 收起：每步从两端各抽 2 块砖（左右各 -78px），6 步内与中心按钮同步缩成一点
                 self.nav_px_bg = self.nav_px_bg.saturating_sub(2);
-            }
+            } } }
         }
     }
 
@@ -2889,16 +2806,16 @@ impl Ui {
     fn base_compact_mode(&self, downloads: &[DownloadItem]) -> CompactMode {
         if downloads.iter().any(|d| d.active) {
             CompactMode::Download
-        } else if self.compact_view == CompactView::Music {
+        } else { if self.compact_view == CompactView::Music {
             CompactMode::Music
         } else {
             CompactMode::Clock
-        }
+        } }
     }
 
     fn compact_music_layout(&self, text: &str) -> (f32, f32) {
         let slot = self.compact_weather_slot();
-        if self.theme == ThemeKind::Create && !self.is_side_edge() {
+        if !self.is_side_edge() {
             music_lyric_layout_bounds(
                 text,
                 slot,
@@ -2932,16 +2849,16 @@ impl Ui {
         let slot = self.compact_weather_slot();
         let base_w = if base == CompactMode::Music {
             self.music_base_width(media)
-        } else if base == CompactMode::Download && slot > 0.0 {
+        } else { if base == CompactMode::Download && slot > 0.0 {
             // 下载胶囊右侧同样追加一个天气文字栏位
             COMPACT_W + slot
-        } else if self.theme == ThemeKind::Create && !self.is_side_edge() {
+        } else { if !self.is_side_edge() {
             // 空闲车票：天气/日期所需宽度有限，主岛收短，避免整颗灵动岛被拉得过长；
             // 炎热/大雾时随特效让位距离补回，保证文字与烧角/灯笼不挤在一起。
             COMPACT_W_CREATE + self.weather_fx_avoid()
         } else {
             COMPACT_W
-        };
+        } } };
         if self.msg.is_some() {
             let msg_w = MSG_COMPACT_W + slot;
             if base == CompactMode::Clock {
@@ -2981,11 +2898,11 @@ impl Ui {
     fn side_base_height(&self) -> f32 {
         if self.downloads_active {
             SIDE_H_DOWNLOAD
-        } else if self.compact_view == CompactView::Music {
+        } else { if self.compact_view == CompactView::Music {
             SIDE_H_MUSIC
         } else {
             SIDE_H_CLOCK
-        }
+        } }
     }
 
     fn side_base_size(&self, base: CompactMode) -> (f32, f32) {
@@ -3048,11 +2965,11 @@ impl Ui {
         let _ = downloads;
         let height = if !msg_active {
             COMPACT_H
-        } else if base == CompactMode::Clock {
+        } else { if base == CompactMode::Clock {
             COMPACT_H + account_h + detail_h
         } else {
             COMPACT_H * 2.0 + account_h + detail_h
-        };
+        } };
         let _ = active_downloads;
         (width, height)
     }
@@ -3138,7 +3055,7 @@ impl Ui {
         let is_lyric = !line.is_empty();
         let text = if is_lyric {
             line
-        } else if !media.title.is_empty() {
+        } else { if !media.title.is_empty() {
             if media.artist.is_empty() {
                 media.title.clone()
             } else {
@@ -3146,7 +3063,7 @@ impl Ui {
             }
         } else {
             String::new()
-        };
+        } };
         if idx != self.lyr_idx {
             self.lyr_prev = if self.lyr_idx != -2 {
                 self.lyr_cur.clone()
@@ -3203,9 +3120,9 @@ impl Ui {
             self.home_lyr_scroll.k = 230.0;
             self.home_lyr_scroll.zeta = 0.86;
             self.home_lyr_ready = true;
-        } else if (self.home_lyr_scroll.target - target).abs() > 0.01 {
+        } else { if (self.home_lyr_scroll.target - target).abs() > 0.01 {
             self.home_lyr_scroll.to(target, 230.0, 0.86);
-        }
+        } }
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Action> {
@@ -3257,15 +3174,15 @@ impl Ui {
         let mode = if drag_box_mode {
             // 开箱动画本身用 op 做淡入，去掉 0.25 阈值避免开箱中途内容跳变
             CompactMode::DragOpen
-        } else if stash_box_mode {
+        } else { if stash_box_mode {
             CompactMode::StashTease
-        } else if self.msg.is_some() && base_mode == CompactMode::Clock {
+        } else { if self.msg.is_some() && base_mode == CompactMode::Clock {
             // 空闲时钟态：消息作为单行预览替换显示
             CompactMode::Message
         } else {
             // 放歌/视频媒体、下载进行中：底部内容继续显示，消息预览由 paint_compact 叠到上方
             base_mode
-        };
+        } } };
         if matches!(mode, CompactMode::DragOpen | CompactMode::StashTease) {
             if !self.expanded_target {
                 let (tw, th) = if self.is_side_edge() {
@@ -3290,26 +3207,29 @@ impl Ui {
         // ── 几何 ──
         let target_h = self.panel_h_target();
         let body = self.body_geom(target_h);
-        let ew = body.w;
         let eh = body.h;
-        let cx = body.cx();
         let progress_base = self.compact_h.min(target_h - 1.0).max(1.0);
         let e = ((eh - progress_base) / (target_h - progress_base).max(1.0)).clamp(0.0, 1.0);
         // 连续曲率圆角：收起 18→22，展开 30→38；Create 主题保持更克制的平直圆角（10 / 15）。
         // 超椭圆在同样半径下比圆弧更偏方，适当放大圆角以维持熟悉的圆润度。
-        let rad = if self.theme == ThemeKind::Create {
+        let rad = {
             0.0
-        } else {
-            lerp(22.0, 38.0, e)
         };
-        let solid = self.theme == ThemeKind::Create;
+        let solid = true;
         // 车票存根：时间块直接与灵动岛共用同一个圆角外轮廓，中间只切两个内凹缺口；
         // 收起态贴在胶囊左侧/上方，展开态贴在主面板左侧（侧边为上方）构成邮票布局。
-        let split_rect = self.split_clock_rect(body);
-        let mut gcx = cx;
-        let mut gcy = body.cy();
-        let mut ghw = ew * 0.5;
-        let mut ghh = eh * 0.5;
+        // 收起态呼吸时由同一布局统一推导「整票外框 union_r / 存根 split_rect / 主票 body_paint」，
+        // 玻璃外框、拼接缝齿孔、存根文字、主票文字全部从这组矩形取位置，保证一起吸一起呼、严丝合缝。
+        let (union_r, split_rect, body_paint) = self.compact_breath_layout(
+            body,
+            now,
+            scale,
+            solid && compact_visible && !self.expanded_target,
+        );
+        let gcx = union_r.cx();
+        let gcy = union_r.cy();
+        let ghw = union_r.w * 0.5;
+        let ghh = union_r.h * 0.5;
         let mut seam_x = 0.0f32;
         let mut seam_y = 0.0f32;
         let mut notch_r = 0.0f32;
@@ -3317,44 +3237,15 @@ impl Ui {
         if let Some(sr) = split_rect {
             let kk = self.split_clock.x.clamp(0.0, 1.0);
             if self.is_side_edge() {
-                let top = body.y.min(sr.y);
-                let bottom = (body.y + body.h).max(sr.y + sr.h);
-                let total_h = (bottom - top).max(1.0);
-                gcx = body.cx();
-                gcy = top + total_h * 0.5;
-                ghw = body.w * 0.5;
-                ghh = total_h * 0.5;
-                let seam_global_y = if sr.y < body.y { body.y } else { body.y + body.h };
+                let seam_global_y = if sr.y < body_paint.y { body_paint.y } else { body_paint.y + body_paint.h };
                 seam_y = seam_global_y - gcy;
                 notch_r = STUB_NOTCH_SIDE * smoothstep(0.12, 0.75, kk);
                 seam_axis = 1.0;
             } else {
-                let left = sr.x.min(body.x);
-                let right = (body.x + body.w).max(sr.x + sr.w);
-                let total_w = (right - left).max(1.0);
-                gcx = (left + right) * 0.5;
-                gcy = body.cy();
-                ghw = total_w * 0.5;
-                ghh = eh * 0.5;
-                seam_x = body.x - gcx;
+                seam_x = body_paint.x - gcx;
                 notch_r = STUB_NOTCH * smoothstep(0.12, 0.75, kk);
                 seam_axis = 0.0;
             }
-        }
-        // 收起态待机呼吸：Create 像素票面按 1 格（2px）整格缓慢胀大再收回，硬边像素不变形。
-        // 贴边一侧锚定不动向画布内侧鼓：上边与侧边向下鼓 1 格，底边向上鼓 1 格。
-        let breath = if solid && self.breath_swell && compact_visible && !self.expanded_target {
-            1.0
-        } else {
-            0.0
-        };
-        if breath > 0.0 {
-            if self.edge == Edge::Bottom {
-                gcy -= breath;
-            } else {
-                gcy += breath;
-            }
-            ghh += breath;
         }
         let weather_fx = if solid
             && compact_visible
@@ -3365,8 +3256,7 @@ impl Ui {
                     | CompactMode::Music
                     | CompactMode::Download
                     | CompactMode::Message
-            )
-        {
+            ) {
             self.weather_fx_kind()
         } else {
             WeatherFxKind::None
@@ -3385,7 +3275,7 @@ impl Ui {
             radii,
             glass_k: if self.body_free { 0.0 } else { self.glass_k.x.clamp(0.0, 1.0) },
             lum,
-            refraction: self.refraction && !solid && !self.body_free,
+            refraction: false,
             solid,
             seam_x,
             seam_y,
@@ -3394,6 +3284,7 @@ impl Ui {
             fx: fx_id,
             fx_k: if fx_id > 0.5 { 1.0 } else { 0.0 },
             time: now.rem_euclid(3600.0) as f32,
+            breath: self.compact_breath(now),
         };
         let aux_glass = None;
 
@@ -3405,7 +3296,7 @@ impl Ui {
                 &mut images,
                 &mut texts,
                 &mut compact_hits,
-                &body,
+                &body_paint,
                 mode,
                 compact_alpha,
                 now,
@@ -3451,7 +3342,6 @@ impl Ui {
                     hover: self.hover_action,
                     ink_lums: Some(lums),
                     ink_global_lum: lum,
-                    theme: self.theme,
                 };
                 self.paint_expanded(
                     &mut p,
@@ -3492,7 +3382,6 @@ impl Ui {
                     hover: self.hover_action,
                     ink_lums: Some(lums),
                     ink_global_lum: lum,
-                    theme: self.theme,
                 };
                 self.paint_nav_bar(
                     &mut np,
@@ -3521,9 +3410,10 @@ impl Ui {
                 hover: self.hover_action,
                 ink_lums: Some(lums),
                 ink_global_lum: lum,
-                theme: self.theme,
             };
-            self.paint_split_clock(&mut p, &body, 1.0);
+            if let Some(mr) = split_rect {
+                self.paint_split_clock(&mut p, &mr, 1.0);
+            }
         }
 
         Scene {
@@ -3577,7 +3467,6 @@ impl Ui {
             hover: self.hover_action,
             ink_lums: Some(ink_lums),
             ink_global_lum,
-            theme: self.theme,
         };
         let cx = body.cx();
         let cy = body.cy();
@@ -3640,15 +3529,17 @@ impl Ui {
                 // 文案在主票面内水平居中，仅炎热/大雾时为右上角烧缺/灯笼让位
                 let text_left = base_row.x + 9.0;
                 let text_right = base_row.x + base_row.w - 9.0 - self.weather_fx_avoid();
-                let text_cx = (text_left + text_right) * 0.5;
+                let text_cx = {
+                    ((text_left + text_right) * 0.5).round()
+                };
                 let max_w = (text_right - text_left).max(24.0);
                 let wsize = if estimate_text_width(&weather, 12.5) > max_w {
                     10.0
                 } else {
                     12.5
                 };
-                let wcol = if p.theme == ThemeKind::Create { CR_INK } else { TEXT };
-                let dcol = if p.theme == ThemeKind::Create { CR_INK3 } else { TEXT2 };
+                let wcol = { CR_INK };
+                let dcol = { CR_INK3 };
                 p.text(
                     weather,
                     text_cx,
@@ -3926,10 +3817,7 @@ impl Ui {
     }
 
     /// 收起态车票存根里的时间文字（存根与灵动岛外轮廓在 gfx 里按同一块玻璃绘制）。
-    fn paint_split_clock(&self, p: &mut Painter, body: &Rect, alpha: f32) {
-        let Some(mr) = self.split_clock_rect(*body) else {
-            return;
-        };
+    fn paint_split_clock(&self, p: &mut Painter, mr: &Rect, alpha: f32) {
         let k = self.split_clock.x.clamp(0.0, 1.0);
         if k <= 0.12 || mr.w < 24.0 {
             return;
@@ -3939,22 +3827,20 @@ impl Ui {
         p.alpha = alpha * smoothstep(0.30, 0.95, k);
         let time_str = format!("{:02}:{:02}", hh, mm);
         let serial = format!("NO. {:02}{:02}", mo, day);
-        let is_create = p.theme == ThemeKind::Create;
-        let col = if is_create { CR_CREAM } else { TEXT };
-        let sub_col = if is_create {
+        
+        let col = { CR_CREAM };
+        let sub_col = {
             with_a(CR_CREAM, 225)
-        } else {
-            with_a(TEXT, 190)
         };
         // 车票存根排版：上方当日票号小字、下方大号时间，整块在存根内留白居中，不贴内外框线。
-        let (serial_y, time_y, serial_size, time_size) = if is_create && !self.is_side_edge() {
+        let (serial_y, time_y, serial_size, time_size) = if !self.is_side_edge() {
             ((mr.cy() - 16.0).round(), (mr.cy() - 4.0).round(), 7.5, 15.0)
         } else {
             ((mr.cy() - 12.4).round(), (mr.cy() - 4.5).round(), 7.2, 14.2)
         };
         let serial_w = (mr.w - 12.0).max(16.0);
         let time_w = (mr.w - 8.0).max(16.0);
-        if is_create {
+        {
             // 奶油字压在紫铜底上，1px 整数偏移深色投影保证小字号清晰
             p.text(
                 serial.clone(),
@@ -4022,22 +3908,101 @@ impl Ui {
         self.weather_fx_anim
     }
 
-    /// 收起态待机“呼吸”的连续幅度（0..1）：3.6 秒一吸一呼，乘以包络后只在 ≥0.5 时胀出整格。
+    /// 当前呼吸包络 × 自然呼吸曲线 [0,1]（4.4s 一周期：吸气 1.6s、屏息 0.4s、呼气 1.8s、停歇 0.6s）。
     fn compact_breath(&self, now: f64) -> f32 {
-        if self.theme != ThemeKind::Create {
-            return 0.0;
-        }
-        let env = self.breath_env.x.clamp(0.0, 1.0);
-        if env <= 0.001 {
-            return 0.0;
-        }
-        let ph = now.rem_euclid(3.6) / 3.6 * std::f64::consts::TAU;
-        env * (0.5 - 0.5 * ph.cos()) as f32
+        {}
+        self.breath_env.x.clamp(0.0, 1.0) * breath_wave(now)
     }
 
-    /// 取走“呼吸整格切换”置脏标记（主线程据此在 30Hz 空闲轮询里补一帧重绘）。
-    pub fn take_breath_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.breath_dirty)
+    /// 收起态是否正在呼吸或正在淡入/淡出呼吸包络（供主循环决定 60fps 重绘与轮询间隔）。
+    pub fn breath_active(&self) -> bool {
+        true
+            && (self.breath_calm || self.breath_env.x.abs() > 0.002 || self.breath_env.active())
+    }
+
+    /// 计算收起态呼吸下的「整票外框 / 存根矩形 / 主票矩形」：
+    /// - 非呼吸态（allow=false 或包络≈0）严格返回原几何，保证展开过渡与液态主题零变化；
+    /// - 呼吸态贴屏幕一侧锚定（顶边 y=0 不动），向画布内侧鼓起最多 4px、沿边两侧各外扩最多 2px；
+    /// - 外缘坐标按 1 物理像素取整、存根宽取偶数个物理像素，配合 `glass_uniform_for` 的 1px 原点 + 整格 half
+    ///   保证内部 2px 像素格精确落在物理像素边界上，文字坐标也全部整数化；
+    /// - 整张票宽高一起微胀微缩，拼接缝、存根文字、主票天气/日期与天气动效都跟着同一个外框走。
+    fn compact_breath_layout(
+        &self,
+        body: Rect,
+        now: f64,
+        scale: f32,
+        allow: bool,
+    ) -> (Rect, Option<Rect>, Rect) {
+        let sr0 = self.split_clock_rect(body);
+        let (u0x0, u0y0, u0x1, u0y1) = if let Some(s) = sr0 {
+            if self.is_side_edge() {
+                let top = s.y.min(body.y);
+                let bottom = (s.y + s.h).max(body.y + body.h);
+                (body.x, top, body.x + body.w, bottom)
+            } else {
+                let left = s.x.min(body.x);
+                let right = (s.x + s.w).max(body.x + body.w);
+                (left, body.y, right, body.y + body.h)
+            }
+        } else {
+            (body.x, body.y, body.x + body.w, body.y + body.h)
+        };
+        let orig_union = Rect::new(u0x0, u0y0, (u0x1 - u0x0).max(1.0), (u0y1 - u0y0).max(1.0));
+        let b = if allow { self.compact_breath(now) } else { 0.0 };
+        if b < 0.002 {
+            return (orig_union, sr0, body);
+        }
+
+        let sc = scale.max(0.25);
+        let qpx = |v: f32| (v * sc).round() / sc;
+        let qeven = |v: f32| ((v * sc * 0.5).round() * 2.0) / sc;
+        let (x0, y0, x1, y1) = if self.is_side_edge() {
+            let len_swell = 4.0 * b;
+            let th_swell = 3.0 * b;
+            let (x0, x1) = match self.edge {
+                Edge::Left => (qpx(u0x0).max(0.0), qpx(u0x1 + th_swell)),
+                Edge::Right => (qpx(u0x0 - th_swell), qpx(u0x1).min(WIN_W)),
+                _ => (qpx(u0x0), qpx(u0x1)),
+            };
+            let y0 = qpx(u0y0 - len_swell * 0.5).max(0.0);
+            let y1 = qpx(u0y1 + len_swell * 0.5).min(WIN_H).max(y0 + 8.0);
+            (x0, y0, x1, y1)
+        } else {
+            let w_swell = 4.0 * b;
+            let h_swell = 4.0 * b;
+            let x0 = qpx(u0x0 - w_swell * 0.5).max(0.0);
+            let x1 = qpx(u0x1 + w_swell * 0.5).min(WIN_W).max(x0 + 32.0);
+            let (y0, y1) = match self.edge {
+                Edge::Top => (qpx(u0y0).max(0.0), (qpx(u0y1 + h_swell)).min(WIN_H)),
+                Edge::Bottom => ((qpx(u0y0 - h_swell)).max(0.0), qpx(u0y1).min(WIN_H)),
+                _ => (qpx(u0y0), qpx(u0y1)),
+            };
+            (x0, y0, x1.max(x0 + 32.0), y1.max(y0 + 8.0))
+        };
+        let union_r = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        if let Some(s) = sr0 {
+            if self.is_side_edge() {
+                let sw0 = s.h / orig_union.h.max(1.0);
+                let new_sw = qeven((y1 - y0) * sw0).clamp(16.0, ((y1 - y0) - 24.0).max(16.0));
+                let above = s.y < body.y;
+                if above {
+                    let ms = Rect::new(x0, y0, x1 - x0, new_sw);
+                    let mb = Rect::new(x0, y0 + new_sw, x1 - x0, (y1 - y0 - new_sw).max(8.0));
+                    return (union_r, Some(ms), mb);
+                } else {
+                    let mb = Rect::new(x0, y0, x1 - x0, (y1 - y0 - new_sw).max(8.0));
+                    let ms = Rect::new(x0, mb.y + mb.h, x1 - x0, new_sw);
+                    return (union_r, Some(ms), mb);
+                }
+            } else {
+                let sw0 = s.w / orig_union.w.max(1.0);
+                let new_sw = qeven((x1 - x0) * sw0).clamp(24.0, ((x1 - x0) - 64.0).max(24.0));
+                let ms = Rect::new(x0, y0, new_sw, y1 - y0);
+                let mb = Rect::new(x0 + new_sw, y0, (x1 - x0 - new_sw).max(32.0), y1 - y0);
+                return (union_r, Some(ms), mb);
+            }
+        }
+        (union_r, None, union_r)
     }
 
     fn weather_icon_kind(&self) -> WeatherIconKind {
@@ -4094,8 +4059,7 @@ impl Ui {
         if desc.contains("多云")
             || desc.contains("阴")
             || desc.is_empty()
-            || matches!(code, 2 | 3)
-        {
+            || matches!(code, 2 | 3) {
             return WeatherIconKind::Cloudy;
         }
         if desc.contains("晴") {
@@ -4133,9 +4097,7 @@ impl Ui {
 
     /// 天气特效需要给右上角烧缺 / 灯笼让位时，右侧天气文字额外左让的距离。
     fn weather_fx_avoid(&self) -> f32 {
-        if self.theme != ThemeKind::Create {
-            return 0.0;
-        }
+        {}
         match self.weather_fx_kind() {
             WeatherFxKind::Heat => 43.0,
             WeatherFxKind::Fog => 21.0,
@@ -4146,7 +4108,7 @@ impl Ui {
     /// 收起态横向主岛右侧天气信息区的宽度：空闲车票与音乐/下载/消息共用同一块天气+日期文案区，
 /// 遇到炎热/大雾时让出特效距离。消息/音乐/下载态都靠它把天气信息接在右侧。
     fn compact_weather_slot(&self) -> f32 {
-        if self.theme != ThemeKind::Create || self.is_side_edge() {
+        if self.is_side_edge() {
             return 0.0;
         }
         WEATHER_INFO_W + WEATHER_INFO_PAD + self.weather_fx_avoid()
@@ -4154,14 +4116,14 @@ impl Ui {
 
     /// 收起态音乐/下载/消息右侧的天气+日期两行文案（与空闲车票右侧保持同一套信息）。
     fn paint_compact_weather_info(&self, p: &mut Painter, row: Rect) {
-        if self.is_side_edge() || self.theme != ThemeKind::Create {
+        if self.is_side_edge() {
             return;
         }
         let weather = self.weather_display_text();
         let (_, _, mo, day, wd) = local_time_parts();
         let date = compact_date_label(local_year_short(), mo, day, wd);
         let right = row.x + row.w - 8.0 - self.weather_fx_avoid();
-        let cx = right - WEATHER_INFO_W * 0.5;
+        let cx = (right - WEATHER_INFO_W * 0.5).round();
         let wsize = if estimate_text_width(&weather, 11.0) > WEATHER_INFO_W {
             9.2
         } else {
@@ -4212,10 +4174,8 @@ impl Ui {
             body.w - 6.0,
             1,
         );
-        let line = if p.theme == ThemeKind::Create {
+        let line = {
             with_a(CR_OUTLINE, 190)
-        } else {
-            [255, 255, 255, 34]
         };
         p.rect(
             Rect::new(body.x + 12.0, body.y + 47.0, body.w - 24.0, 1.0),
@@ -4309,7 +4269,7 @@ impl Ui {
         p.rect(Rect::new(track_x, track_y, track_w, 4.0), [255, 255, 255, 44], 2.0);
         if d.total > 0 {
             let fw = (track_w * frac).max(4.0);
-            let col = if p.theme == ThemeKind::Create { CR_COPPER } else { [200, 235, 255, 235] };
+            let col = { CR_COPPER };
             p.rect(Rect::new(track_x, track_y, fw, 4.0), col, 2.0);
         } else {
             let tt = (now * 0.55).fract() as f32;
@@ -4350,10 +4310,8 @@ impl Ui {
             drew_cover = true;
         }
         if !drew_cover {
-            let bg = if p.theme == ThemeKind::Create {
+            let bg = {
                 with_a(CR_SLATE_LIGHT, 255)
-            } else {
-                [255, 255, 255, 30]
             };
             p.rect(cr, bg, 9.0);
             draw_note(p, cr.cx(), cr.cy(), 18.0, [246, 250, 255, 205]);
@@ -4391,7 +4349,7 @@ impl Ui {
         let dur = media.duration.max(0.01);
         let frac = (pos / dur).clamp(0.0, 1.0) as f32;
         if frac > 0.002 {
-            let col = if p.theme == ThemeKind::Create { CR_COPPER } else { [210, 240, 255, 235] };
+            let col = { CR_COPPER };
             p.rect(Rect::new(track_x, track_y, (track_w * frac).max(2.0), 2.6), col, 1.3);
         }
 
@@ -4521,10 +4479,8 @@ impl Ui {
         // 左侧微信绿色圆形图标
         let cr = Rect::new(body.x + 10.0, header_cy - 12.0, 24.0, 24.0);
         p.rect(cr, WECHAT, 12.0);
-        let on_wechat = if p.theme == ThemeKind::Create {
+        let on_wechat = {
             CR_CREAM
-        } else {
-            [255, 255, 255, 255]
         };
         p.icon("\u{E8BD}", cr.cx(), header_cy - 0.5, 13.0, on_wechat);
 
@@ -4613,7 +4569,7 @@ impl Ui {
                 body.w - 20.0,
                 (detail_avail - 11.0).max(1.0),
             );
-            if p.theme == ThemeKind::Create {
+            {
                 p.rect_border(
                     box_r,
                     with_a(CR_CREAM, (255.0 * op) as u8),
@@ -4621,18 +4577,10 @@ impl Ui {
                     with_a(CR_COPPER, (255.0 * op) as u8),
                     1.0,
                 );
-            } else {
-                p.rect(
-                    box_r,
-                    [10, 22, 38, (120.0 * op) as u8],
-                    12.0,
-                );
             }
             let clip = [box_r.x + 1.0, box_r.y + 1.0, (box_r.w - 2.0).max(1.0), (box_r.h - 2.0).max(1.0)];
-            let label_col = if p.theme == ThemeKind::Create {
+            let label_col = {
                 with_a(CR_INK2, (255.0 * op).min(255.0) as u8)
-            } else {
-                [246, 250, 255, (190.0 * op) as u8]
             };
             p.text_clipped(
                 "消息内容",
@@ -4646,10 +4594,8 @@ impl Ui {
                 0,
                 clip,
             );
-            let link_col = if p.theme == ThemeKind::Create {
+            let link_col = {
                 with_a(CR_COPPER, (255.0 * op).min(255.0) as u8)
-            } else {
-                [121, 216, 255, (225.0 * op) as u8]
             };
             p.text_clipped(
                 "点击打开微信",
@@ -4665,10 +4611,8 @@ impl Ui {
             );
             let detail = msg.detail_text();
             let text_w = box_r.w - 20.0;
-            let body_col = if p.theme == ThemeKind::Create {
+            let body_col = {
                 with_a(CR_INK, (255.0 * op).min(255.0) as u8)
-            } else {
-                [246, 250, 255, (230.0 * op) as u8]
             };
             let lines = wrap_text_lines(&detail, 12.0, text_w, 4);
             for (i, line) in lines.iter().enumerate() {
@@ -4703,22 +4647,17 @@ impl Ui {
         p.alpha = saved * alpha.clamp(0.0, 1.0);
         let cy = row.cy();
         let icon = Rect::new(row.x + 12.0, cy - 9.0, 18.0, 18.0);
-        if p.theme == ThemeKind::Create {
+        {
             p.rect_border(icon, with_a(CR_COPPER, (255.0 * alpha) as u8), 5.0, CR_OUTLINE, 1.0);
             p.icon("\u{E8BD}", icon.cx(), icon.cy(), 10.0, CR_CREAM);
-        } else {
-            p.rect(icon, WECHAT, 9.0);
-            p.icon("\u{E8BD}", icon.cx(), icon.cy(), 10.0, [255, 255, 255, 255]);
         }
         let label = format!("账号 · {}", truncate_chars(msg.account_name.trim(), 22));
         let text_w = (row.w - 48.0).max(20.0);
-        let col = if p.theme == ThemeKind::Create { CR_INK } else { TEXT };
+        let col = { CR_INK };
         p.text(&label, row.x + 36.0, cy - 8.5, 12.0, 17.0, true, col, text_w, 0);
         if row.h >= 24.0 {
-            let line = if p.theme == ThemeKind::Create {
+            let line = {
                 with_a(CR_OUTLINE, (210.0 * alpha) as u8)
-            } else {
-                [255, 255, 255, (30.0 * alpha) as u8]
             };
             p.rect(
                 Rect::new(row.x + 12.0, row.y + row.h - 1.5, row.w - 24.0, 1.0),
@@ -4799,10 +4738,8 @@ impl Ui {
         }
 
         p.alpha = saved_alpha * reveal;
-        let on_wechat = if p.theme == ThemeKind::Create {
+        let on_wechat = {
             CR_CREAM
-        } else {
-            [255, 255, 255, 255]
         };
 
         if stacked {
@@ -4844,10 +4781,8 @@ impl Ui {
                 body.w - 12.0,
                 1,
             );
-            let line_col = if p.theme == ThemeKind::Create {
+            let line_col = {
                 with_a(CR_OUTLINE, 210)
-            } else {
-                [255, 255, 255, 34]
             };
             p.rect(Rect::new(body.x + 14.0, my + 83.0, body.w - 28.0, 1.0), line_col, 0.5);
             let title = if msg.chat.is_empty() { "微信".to_string() } else { msg.chat.clone() };
@@ -4911,7 +4846,7 @@ impl Ui {
                     (body.y + body.h - detail_top_limit - 10.0).max(1.0),
                 )
             };
-            if p.theme == ThemeKind::Create {
+            {
                 p.rect_border(
                     box_r,
                     with_a(CR_CREAM, (255.0 * op) as u8),
@@ -4919,14 +4854,10 @@ impl Ui {
                     with_a(CR_COPPER, (255.0 * op) as u8),
                     1.0,
                 );
-            } else {
-                p.rect(box_r, [10, 22, 38, (120.0 * op) as u8], 10.0);
             }
             let clip = [box_r.x + 1.0, box_r.y + 1.0, (box_r.w - 2.0).max(1.0), (box_r.h - 2.0).max(1.0)];
-            let label_col = if p.theme == ThemeKind::Create {
+            let label_col = {
                 with_a(CR_INK2, (255.0 * op).min(255.0) as u8)
-            } else {
-                [246, 250, 255, (190.0 * op) as u8]
             };
             p.text_clipped(
                 "消息内容",
@@ -4940,10 +4871,8 @@ impl Ui {
                 0,
                 clip,
             );
-            let link_col = if p.theme == ThemeKind::Create {
+            let link_col = {
                 with_a(CR_COPPER, (255.0 * op).min(255.0) as u8)
-            } else {
-                [121, 216, 255, (225.0 * op) as u8]
             };
             p.text_clipped(
                 "点按打开微信",
@@ -4959,10 +4888,8 @@ impl Ui {
             );
             let detail = msg.detail_text();
             let text_w = box_r.w - 16.0;
-            let body_col = if p.theme == ThemeKind::Create {
+            let body_col = {
                 with_a(CR_INK, (255.0 * op).min(255.0) as u8)
-            } else {
-                [246, 250, 255, (230.0 * op) as u8]
             };
             let lh = 16.0;
             let max_lines = (((box_r.h - 26.0) / lh).floor() as usize).clamp(1, 5);
@@ -5129,7 +5056,7 @@ fn paint_compact_music(
         let layer_a = p.alpha;
         let rects = self.nav_paint_rects();
         let shortcuts = nav_shortcut_rects();
-        let create = self.theme == ThemeKind::Create;
+        
         let hover_action = p.hover;
         let base_bar_cx = (PANEL_X + PANEL_W * 0.5).round();
 
@@ -5140,7 +5067,7 @@ fn paint_compact_music(
 
         if bg_pairs > 0 {
             let mut bp = p.sub(layer_a);
-            if create {
+            {
                 bp.px_oct(nav_bg, 4.0, CR_OUTLINE);
                 bp.px_oct(nav_bg.inflate(-2.0), 2.0, CR_SLATE);
                 if cur_bar_w > 20.0 {
@@ -5158,8 +5085,6 @@ fn paint_compact_music(
                         CR_SLATE_DK,
                     );
                 }
-            } else {
-                bp.rect(nav_bg, [24, 28, 36, 210], (cur_bar_w * 0.2).min(10.0));
             }
         }
 
@@ -5175,7 +5100,7 @@ fn paint_compact_music(
             let pw = (((self.nav_pill_w.x - 2.0).max(NAV_ICON_W * 0.8)) / 2.0).round() * 2.0;
             let pill = Rect::new(px, (NAV_Y + 1.0).round(), pw, (NAV_H - 2.0).round());
             let mut pp = p.sub(layer_a);
-            if create {
+            {
                 pp.px_box(pill, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
                 if self.nav_px_pos[active_tab] >= NAV_PX_MAX && pill.w > 34.0 {
                     pp.hatch(
@@ -5187,13 +5112,6 @@ fn paint_compact_music(
                         CR_BRASS_DEEP,
                     );
                 }
-            } else {
-                pp.rect_grad(
-                    pill,
-                    [255, 255, 255, 26],
-                    [255, 255, 255, 8],
-                    (pill.h * 0.5).min(pill.w * 0.5),
-                );
             }
         }
 
@@ -5208,8 +5126,8 @@ fn paint_compact_music(
             if closing && p_step <= 2 {
                 let hlen = p.hits.len();
                 let mut sp = p.sub(layer_a);
-                paint_px_gem(&mut sp, r, p_step, create);
-                paint_px_particles(&mut sp, self.nav_px_pop[si], r.cx(), r.cy(), create);
+                paint_px_gem(&mut sp, r, p_step, true);
+                paint_px_particles(&mut sp, self.nav_px_pop[si], r.cx(), r.cy(), true);
                 p.hits.truncate(hlen);
                 continue;
             }
@@ -5229,7 +5147,7 @@ fn paint_compact_music(
             } else {
                 (Action::ScreenRecord, "录制", NavShortcutIcon::Record)
             };
-            let icon_k = if closing { 1.0 } else if p_step == 2 { 0.9 } else { 1.0 };
+            let icon_k = if closing { 1.0 } else { if p_step == 2 { 0.9 } else { 1.0 } };
             let hlen = p.hits.len();
             {
                 let mut sp = p.sub(layer_a);
@@ -5243,14 +5161,14 @@ fn paint_compact_music(
                     label,
                     icon,
                     hover_action == Some(action),
-                    create,
+                    true,
                 );
                 let icx = if pose.block {
                     (if r.w >= 52.0 { r.x + 18.0 } else { r.cx() }).round()
                 } else {
                     lerp(r.cx(), r.x + 18.0, smoothstep(34.0, 52.0, r.w)).round()
                 };
-                paint_px_particles(&mut sp, self.nav_px_pop[si], icx, r.cy(), create);
+                paint_px_particles(&mut sp, self.nav_px_pop[si], icx, r.cy(), true);
             }
             if !self.expanded_target || p_step < 4 {
                 p.hits.truncate(hlen);
@@ -5271,8 +5189,8 @@ fn paint_compact_music(
             let mut np = p.sub(layer_a);
 
             if closing && p_step <= 2 {
-                paint_px_gem(&mut np, r, p_step, create);
-                paint_px_particles(&mut np, self.nav_px_pop[i], r.cx(), r.cy(), create);
+                paint_px_gem(&mut np, r, p_step, true);
+                paint_px_particles(&mut np, self.nav_px_pop[i], r.cx(), r.cy(), true);
                 p.hits.truncate(hlen);
                 continue;
             }
@@ -5291,34 +5209,28 @@ fn paint_compact_music(
 
             if p_step == 1 {
                 // 第 1 帧：中线处冒出一颗 12×12 黄铜像素种子块
-                let seed_col = if create { CR_BRASS } else { [236, 240, 255, 255] };
-                let seed_bd = if create { CR_OUTLINE } else { [255, 255, 255, 255] };
+                let seed_col = { CR_BRASS };
+                let seed_bd = { CR_OUTLINE };
                 np.rect_border(r, seed_col, 0.0, seed_bd, 1.0);
-            } else if pose.block {
+            } else { if pose.block {
                 // 第 2~4 帧：方块成型并挤压拉伸（选中项直接长成黄铜块，不另起飞行胶囊）
-                let (fill, bd) = if create {
+                let (fill, bd) = {
                     if active {
                         (CR_BRASS, CR_OUTLINE)
                     } else {
                         (CR_SLATE_LIGHT, if p_step == 2 { CR_BRASS } else { CR_OUTLINE })
                     }
-                } else if active {
-                    ([236, 240, 250, 245], [255, 255, 255, 255])
-                } else {
-                    ([52, 58, 70, 245], [255, 255, 255, 200])
                 };
                 np.rect_border(r, fill, 0.0, bd, 1.0);
-            } else if !active {
+            } else { if !active {
                 // 第 5~6 帧：落位微跳，悬停高亮改为干脆的实心块出现（不做透明度渐变）
                 let hov = self.nav_hover_amt[i].x > 0.5;
                 if hov {
-                    if create {
+                    {
                         np.px_box(r, CR_SLATE_LIGHT, CR_SLATE_HI, CR_SLATE_DK, CR_OUTLINE);
-                    } else {
-                        np.rect(r, [255, 255, 255, 28], r.h * 0.5);
                     }
                 }
-            }
+            } } }
 
             if p_step >= 2 {
                 let bounce = if p_step >= NAV_PX_MAX {
@@ -5335,27 +5247,23 @@ fn paint_compact_music(
                 // 字号固定 15（仅落位后悬停弹跳按 0.5 像素粒度量化），全程不触发字形重排
                 let fs = if closing {
                     if p_step == 4 { 14.0 } else { 12.0 }
-                } else if p_step >= NAV_PX_MAX {
+                } else { if p_step >= NAV_PX_MAX {
                     (((15.0 * (1.0 + 0.19 * bounce)).clamp(11.5, 20.5)) * 2.0).round() * 0.5
                 } else {
                     15.0
-                };
+                } };
                 let icon_col = if pose.block || p_step == 5 {
                     if active {
-                        if create { CR_INK } else { [24, 28, 36, 255] }
-                    } else if create {
-                        CR_CREAM
+                        { CR_INK }
                     } else {
-                        [255, 255, 255, 255]
+                        CR_CREAM
                     }
-                } else if create {
+                } else {
                     if active {
                         CR_INK
                     } else {
                         CR_PAPER_LIGHT
                     }
-                } else {
-                    TEXT
                 };
                 np.icon(glyph, icon_cx, icon_cy, fs, icon_col);
 
@@ -5365,12 +5273,8 @@ fn paint_compact_music(
                     let clip_w = px_text_clip_w(pose.text_lvl, full_max_w);
                     if clip_w > 1.0 {
                         let lx = (icon_cx + 13.0).round();
-                        let col = if create {
+                        let col = {
                             CR_INK
-                        } else if active {
-                            [24, 28, 36, 255]
-                        } else {
-                            TEXT
                         };
                         np.text_clipped(
                             label,
@@ -5395,10 +5299,10 @@ fn paint_compact_music(
                 // 状态小方点（像素方块代替柔边圆点，落位后也保持 4×4 方正感）
                 let dot = match pg {
                     Page::Downloads if active_dl => {
-                        Some(if create { CR_COPPER } else { ACCENT })
+                        Some({ CR_COPPER })
                     }
                     Page::Stash if !stash.is_empty() => {
-                        Some(if create { CR_CREAM } else { [255, 255, 255, 235] })
+                        Some({ CR_CREAM })
                     }
                     _ => None,
                 };
@@ -5412,7 +5316,7 @@ fn paint_compact_music(
                     }
                 }
 
-                paint_px_particles(&mut np, self.nav_px_pop[i], icon_cx, icon_cy, create);
+                paint_px_particles(&mut np, self.nav_px_pop[i], icon_cx, icon_cy, true);
             }
 
             np.hit(r, Action::Nav(pg));
@@ -5465,7 +5369,6 @@ fn paint_compact_music(
             hover: p.hover,
             ink_lums: p.ink_lums,
             ink_global_lum: p.ink_global_lum,
-            theme: p.theme,
         };
 
         match self.page {
@@ -5499,8 +5402,8 @@ fn paint_home(
         let ccy = media_r.y + 39.0 - 2.5 * hov;
         let cr = Rect::new(ccx - cs * 0.5, ccy - cs * 0.5, cs, cs);
         // 封面主色柔光（悬停时扩散更开）；Create 主题禁用光晕，改为单块硬边平涂投影
-        let create = p.theme == ThemeKind::Create;
-        if create {
+        
+        {
             if has_media && cover.is_some() {
                 p.rect(
                     Rect::new(cr.x + 4.0, cr.y + 4.0, cr.w, cr.h),
@@ -5515,27 +5418,6 @@ fn paint_home(
                 p.px_inset(cr, CR_PAPER_LIGHT);
                 draw_note(p, cr.cx(), cr.cy(), 22.0, CR_INK2);
             }
-        } else {
-            let glow = cover.map(|c| c.glow).unwrap_or([132, 158, 255]);
-            let gstr = 0.12 + 0.88 * hov;
-            for i in 0..9 {
-                let t = i as f32 / 8.0;
-                let grow = 7.0 + t * 54.0;
-                let a = (15.0 * (1.0 - t).powf(1.6) * gstr).round() as u8;
-                if a > 0 {
-                    p.rect(
-                        cr.inflate(grow),
-                        [glow[0], glow[1], glow[2], a],
-                        cr.w * 0.5 + grow,
-                    );
-                }
-            }
-            if has_media && cover.is_some() {
-                p.cover(cr, 13.0, 1.0);
-            } else {
-                p.rect(cr, [255, 255, 255, 30], 13.0);
-                draw_note(p, cr.cx(), cr.cy(), 22.0, [246, 250, 255, 153]);
-            }
         }
         // 标题压在封面下沿（旧版 CoverTitle 的位置），先画一层柔和阴影保证可读
         let title = if has_media {
@@ -5547,38 +5429,21 @@ fn paint_home(
         } else {
             "未在播放".to_string()
         };
-        let title_y = if create {
+        let title_y = {
             // Create：标题落在封面下方的羊皮纸上，固定炭墨字，避免奶油字压羊皮纸不可读
             cr.y + cr.h + 2.0
-        } else {
-            cr.y + cr.h - 12.0
         };
-        if create {
+        {
             p.text(title, ccx, title_y, 12.5, 20.0, true, CR_INK, 184.0, 1);
-        } else {
-            p.text(title.clone(), ccx + 0.6, title_y + 1.0, 13.5, 21.0, true, [0, 0, 0, 128], 184.0, 1);
-            p.text(
-                title,
-                ccx,
-                title_y,
-                13.5,
-                21.0,
-                true,
-                if has_media { TEXT } else { TEXT2 },
-                184.0,
-                1,
-            );
         }
 
         // 进度条 + 时间（旧版 Progress：轨道中心 y=550、高 4~7；悬停加粗）
         let bar_y = media_r.y + 100.0;
         let track = Rect::new(HOME_SEEK_X, bar_y - (4.0 + 2.0 * hov) * 0.5, HOME_SEEK_W, 4.0 + 2.0 * hov);
-        if create {
+        {
             let track_px = Rect::new(HOME_SEEK_X, (bar_y - 5.0).round(), HOME_SEEK_W, 10.0);
             p.px_oct(track_px, 2.0, CR_OUTLINE);
             p.px_oct(track_px.inflate(-2.0), 0.0, CR_PARCH_DK);
-        } else {
-            p.rect(track, TRACK, track.h * 0.5);
         }
         let (pos, dur) = if has_media {
             (media.position_at(now), media.duration)
@@ -5590,7 +5455,7 @@ fn paint_home(
         } else {
             0.0
         };
-        if create {
+        {
             let track_px = Rect::new(HOME_SEEK_X, (bar_y - 5.0).round(), HOME_SEEK_W, 10.0);
             p.px_meter_bar(track_px, frac, CR_BRASS, CR_BRASS_DEEP);
             if dur > 0.0 {
@@ -5602,25 +5467,6 @@ fn paint_home(
                     CR_BRASS_DARK,
                     CR_OUTLINE,
                 );
-            }
-        } else {
-            if frac > 0.0 {
-                let fw = (HOME_SEEK_W * frac).max(4.0);
-                p.rect(
-                    Rect::new(HOME_SEEK_X, track.y, fw, track.h),
-                    [245, 250, 255, 240],
-                    track.h * 0.5,
-                );
-            }
-            if hov > 0.03 && dur > 0.0 {
-                let kr = 4.2 + 2.0 * hov;
-                let thumb = Rect::new(
-                    HOME_SEEK_X + HOME_SEEK_W * frac - kr * 0.5,
-                    bar_y - kr * 0.5,
-                    kr,
-                    kr,
-                );
-                p.rect(thumb, [255, 255, 255, 245], kr * 0.5);
             }
         }
         let fmt = |t: f64| {
@@ -5659,29 +5505,21 @@ fn paint_home(
         let prev = Rect::new(180.0, cy - 17.0, 34.0, 34.0);
         let play = Rect::new(222.0, cy - 20.0, 40.0, 40.0);
         let next = Rect::new(270.0, cy - 17.0, 34.0, 34.0);
-        let ctrl_col = if create {
+        let ctrl_col = {
             if has_media { CR_INK } else { with_a(CR_INK2, 150) }
-        } else if has_media {
-            TEXT
-        } else {
-            [246, 250, 255, 96]
         };
-        let hover_bg = if create {
+        let hover_bg = {
             with_a(CR_COPPER_LIGHT, 52)
-        } else {
-            [255, 255, 255, 42]
         };
-        if create {
+        {
             let prev_face = if p.hover == Some(Action::MediaPrev) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
             p.px_box(prev, prev_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
-        } else if p.hover == Some(Action::MediaPrev) {
-            p.rect(prev, hover_bg, 17.0);
         }
-        draw_triangle(p, prev.cx() - 4.0, prev.cy(), 9.0, 11.0, -1, if create { CR_INK } else { ctrl_col });
+        draw_triangle(p, prev.cx() - 4.0, prev.cy(), 9.0, 11.0, -1, { CR_INK });
         p.hit(prev, Action::MediaPrev);
         let play_hov = if p.hover == Some(Action::MediaPlayPause) { 1.0 } else { 0.0 };
         let pr = 20.0 + 1.2 * play_hov;
-        if create {
+        {
             let play_fill = if has_media { CR_BRASS } else { CR_PARCH_SH };
             p.px_box(
                 Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
@@ -5690,31 +5528,19 @@ fn paint_home(
                 if has_media { CR_BRASS_DARK } else { CR_PARCH_DK },
                 CR_OUTLINE,
             );
-        } else {
-            p.rect(
-                Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
-                if has_media {
-                    [246, 250, 255, 238]
-                } else {
-                    [246, 250, 255, 112]
-                },
-                pr,
-            );
         }
-        let play_icon = if create { CR_INK } else { DARK };
+        let play_icon = { CR_INK };
         if has_media && media.playing {
             draw_pause(p, play.cx(), play.cy(), 3.2, 13.0, play_icon);
         } else {
             draw_triangle(p, play.cx() - 4.5, play.cy(), 10.5, 14.0, 1, play_icon);
         }
         p.hit(play, Action::MediaPlayPause);
-        if create {
+        {
             let next_face = if p.hover == Some(Action::MediaNext) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
             p.px_box(next, next_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
-        } else if p.hover == Some(Action::MediaNext) {
-            p.rect(next, hover_bg, 17.0);
         }
-        draw_triangle(p, next.cx() - 4.5, next.cy(), 9.0, 11.0, 1, if create { CR_INK } else { ctrl_col });
+        draw_triangle(p, next.cx() - 4.5, next.cy(), 9.0, 11.0, 1, { CR_INK });
         p.hit(next, Action::MediaNext);
 
         // ── 右侧：2×2 快捷操作（150×124，靠内容区右侧并垂直居中，旧版 Action 同款无底悬浮按钮）──
@@ -5726,34 +5552,33 @@ fn paint_home(
         let tile = |i: usize, j: usize| Rect::new(gx + j as f32 * (cw + gap), gy + i as f32 * (ch + gap), cw, ch);
         let pin_glyph = if self.pinned { "\u{E718}" } else { "\u{E77A}" };
         action_tile(p, tile(0, 0), pin_glyph, "保持展开", Action::TogglePin, self.pinned);
-        if create {
-            action_tile(
-                p,
-                tile(0, 1),
-                "\u{E890}",
-                "切回液态",
-                Action::SetTheme(ThemeKind::Liquid),
-                false,
-            );
-        } else {
-            action_tile(
-                p,
-                tile(0, 1),
-                "\u{E890}",
-                "切换到 Create",
-                Action::SetTheme(ThemeKind::Create),
-                false,
-            );
-        }
         action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
-        action_tile(
-            p,
-            tile(1, 1),
+        // 右侧整高磁贴：天气动效开关（液态主题移除后不再放主题切换按钮）
+        let wt = Rect::new(tile(0, 1).x, gy, cw, ch * 2.0 + gap);
+        let whov = p.hover == Some(Action::ToggleWeatherFx);
+        p.card_rect(wt, whov, 6.0);
+        if self.weather_fx_enabled {
+            p.px_raw(Rect::new(wt.cx() - 9.0, wt.y + 5.0, 18.0, 3.0), CR_BRASS);
+        }
+        p.icon(
             "\u{E753}",
-            "天气动效",
-            Action::ToggleWeatherFx,
-            self.weather_fx_enabled,
+            wt.cx(),
+            wt.cy() - 11.0,
+            20.0,
+            if self.weather_fx_enabled { CR_COPPER } else { CR_INK },
         );
+        p.text(
+            "天气动效",
+            wt.cx(),
+            wt.cy() + 7.0,
+            11.5,
+            18.0,
+            self.weather_fx_enabled,
+            if self.weather_fx_enabled { CR_COPPER } else { CR_INK2 },
+            wt.w - 4.0,
+            1,
+        );
+        p.hit(wt, Action::ToggleWeatherFx);
 
         // ── 中部：随播放进度平滑滚动的歌词（填充左右两栏之间的空区）──
         self.paint_home_lyrics(p, now, media, lyrics);
@@ -5766,7 +5591,7 @@ fn paint_home(
         media: &MediaSnapshot,
         lyrics: Option<&Lyrics>,
     ) {
-        let create = p.theme == ThemeKind::Create;
+        
         let view = Rect::new(HOME_LYRIC_X, HOME_LYRIC_Y, HOME_LYRIC_W, HOME_LYRIC_H);
         let cx = view.cx();
         let has_media = media.has_session && !media.title.is_empty();
@@ -5777,10 +5602,8 @@ fn paint_home(
         };
 
         let Some(l) = usable else {
-            let col = if create {
+            let col = {
                 with_a(CR_INK2, 135)
-            } else {
-                with_a(TEXT, 120)
             };
             draw_note(p, cx, view.cy() - 14.0, 17.0, col);
             p.text(
@@ -5808,10 +5631,8 @@ fn paint_home(
         let anchor = view.y + view.h * HOME_LYRIC_ANCHOR_FRAC;
         let base_y = anchor - self.home_lyr_scroll.x;
         let clip = [view.x, view.y, view.w, view.h];
-        let (cur_col, trans_col, dim_col) = if create {
+        let (cur_col, trans_col, dim_col) = {
             (CR_INK, CR_INK2, CR_INK3)
-        } else {
-            (TEXT, TEXT2, TEXT)
         };
 
         for (i, row) in rows.iter().enumerate() {
@@ -5830,7 +5651,7 @@ fn paint_home(
             }
             let role = if !has_active {
                 0.72
-            } else if is_current {
+            } else { if is_current {
                 1.0
             } else {
                 match d_idx {
@@ -5838,7 +5659,7 @@ fn paint_home(
                     2 => 0.30,
                     _ => 0.15,
                 }
-            };
+            } };
             let a = (role * edge_fade).clamp(0.0, 1.0);
             let orig_col = if is_current { cur_col } else { dim_col };
             let orig_alpha = (255.0 * a).round().clamp(0.0, 255.0) as u8;
@@ -5886,23 +5707,20 @@ fn paint_home(
         let active_n = downloads.iter().filter(|d| d.active).count();
         let summary = if downloads.is_empty() {
             "暂无任务".to_string()
-        } else if active_n > 0 {
+        } else { if active_n > 0 {
             format!("{} 个进行中 · 共 {} 个", active_n, downloads.len())
         } else {
             format!("共 {} 个", downloads.len())
-        };
+        } };
         p.text(summary, c.x + c.w, c.y + 3.0, 11.5, 16.0, false, TEXT2, 220.0, 2);
 
-        let create = p.theme == ThemeKind::Create;
+        
         if downloads.is_empty() {
             let icx = c.cx();
             let icy = c.cy() - 12.0;
-            if create {
+            {
                 p.px_inset(Rect::new(icx - 24.0, icy - 24.0, 48.0, 48.0), CR_PAPER_LIGHT);
                 p.icon("\u{E896}", icx, icy, 19.0, CR_COPPER);
-            } else {
-                p.rect(Rect::new(icx - 23.0, icy - 23.0, 46.0, 46.0), [255, 255, 255, 24], 23.0);
-                p.icon("\u{E896}", icx, icy, 19.0, TEXT2);
             }
             p.text("当前没有下载任务", icx, icy + 32.0, 15.0, 21.0, true, TEXT, 300.0, 1);
             p.text(
@@ -5932,7 +5750,7 @@ fn paint_home(
             } else {
                 0.0
             };
-            if create {
+            {
                 p.rect_border(
                     Rect::new(r.x + 14.0, y + 9.0, 8.0, 8.0),
                     if d.active { CR_BRASS } else { CR_TEAL },
@@ -5940,9 +5758,6 @@ fn paint_home(
                     CR_OUTLINE,
                     1.0,
                 );
-            } else {
-                let dot_col = if d.active { ACCENT } else { GREEN };
-                p.rect(Rect::new(r.x + 15.0, y + 10.0, 6.0, 6.0), dot_col, 3.0);
             }
             p.text(&d.name, r.x + 28.0, y + 6.0, 12.5, 18.0, true, TEXT, 320.0, 0);
             let info = if d.active {
@@ -5973,7 +5788,7 @@ fn paint_home(
             let track_x = r.x + 15.0;
             let track_y = y + 29.0;
             let track_w = r.w - 30.0;
-            if create {
+            {
                 let tr = Rect::new(track_x, track_y - 2.0, track_w, 8.0);
                 if d.active && d.total == 0 {
                     let t = (now * 0.6).fract() as f32;
@@ -5986,20 +5801,6 @@ fn paint_home(
                     let fill = if d.active { frac } else { 1.0 };
                     let col = if d.active { CR_COPPER_LIGHT } else { CR_TEAL };
                     p.px_meter_bar(tr, fill, col, CR_COPPER_DARK);
-                }
-            } else {
-                p.rect(Rect::new(track_x, track_y, track_w, 4.0), TRACK, 2.0);
-                if d.active && d.total == 0 {
-                    let fw = track_w * 0.30;
-                    let t = (now * 0.6).fract() as f32;
-                    let fx =
-                        track_x + (track_w - fw) * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                    p.rect(Rect::new(fx, track_y, fw, 4.0), [190, 232, 255, 230], 2.0);
-                } else {
-                    let fill = if d.active { frac } else { 1.0 };
-                    let fw = (track_w * fill).max(4.0);
-                    let col = if d.active { [245, 250, 255, 238] } else { [79, 224, 176, 220] };
-                    p.rect(Rect::new(track_x, track_y, fw, 4.0), col, 2.0);
                 }
             }
         }
@@ -6033,7 +5834,7 @@ fn paint_home(
         if stash.is_empty() {
             let icx = c.cx().round();
             let icy = c.cy().round() - 30.0;
-            if p.theme == ThemeKind::Create {
+            {
                 // 像素箱子精灵：紫铜箱体 + 箱盖 + 黄铜箍带 + 中央黄铜锁扣（全 2px 整数块）
                 p.rect_border(
                     Rect::new(icx - 24.0, icy - 4.0, 48.0, 28.0),
@@ -6061,25 +5862,6 @@ fn paint_home(
                     2.0,
                 );
                 p.px_raw(Rect::new(icx - 1.0, icy - 3.0, 2.0, 4.0), CR_COPPER_DARK);
-            } else {
-                p.rect(
-                    Rect::new(icx - 20.0, icy - 6.0, 40.0, 26.0),
-                    [255, 255, 255, 36],
-                    6.0,
-                );
-                p.rect_border(
-                    Rect::new(icx - 20.0, icy - 6.0, 40.0, 26.0),
-                    [255, 255, 255, 8],
-                    6.0,
-                    [255, 255, 255, 110],
-                    1.2,
-                );
-                p.rect(
-                    Rect::new(icx - 24.0, icy - 13.0, 48.0, 6.0),
-                    [255, 255, 255, 135],
-                    3.0,
-                );
-                p.rect(Rect::new(icx - 3.0, icy + 2.0, 6.0, 10.0), [10, 22, 38, 130], 3.0);
             }
             p.text(
                 "把文件拖到灵动岛上即可暂存",
@@ -6123,7 +5905,7 @@ fn paint_home(
                 [185, 160, 255, 60]
             };
             let badge = Rect::new(r.x + 12.0, y + 8.0, 26.0, 26.0);
-            if p.theme == ThemeKind::Create {
+            {
                 let face = if is_file { CR_BRASS } else { CR_COPPER };
                 p.px_box(
                     badge,
@@ -6132,8 +5914,6 @@ fn paint_home(
                     if is_file { CR_BRASS_DARK } else { CR_COPPER_DARK },
                     CR_OUTLINE,
                 );
-            } else {
-                p.rect(badge, icon_col, 8.0);
             }
             p.text(
                 if is_file {
@@ -6146,10 +5926,8 @@ fn paint_home(
                 11.5,
                 16.0,
                 true,
-                if p.theme == ThemeKind::Create {
+                {
                     if is_file { CR_INK } else { CR_CREAM }
-                } else {
-                    TEXT
                 },
                 30.0,
                 1,
@@ -6175,7 +5953,7 @@ fn paint_home(
             let del = Rect::new(r.x + r.w - 38.0, y + 10.0, 24.0, 24.0);
             let dact = Action::RemoveStash(it.id);
             let dhover = p.hover == Some(dact);
-            if p.theme == ThemeKind::Create {
+            {
                 p.px_box(
                     del,
                     if dhover { CR_COPPER_LIGHT } else { CR_PAPER_LIGHT },
@@ -6190,13 +5968,6 @@ fn paint_home(
                     10.5,
                     if dhover { CR_CREAM } else { CR_INK },
                 );
-            } else {
-                p.rect(
-                    del,
-                    if dhover { [255, 255, 255, 56] } else { [255, 255, 255, 20] },
-                    12.0,
-                );
-                p.icon("\u{E74D}", del.cx(), del.cy(), 10.5, TEXT2);
             }
             p.hit(del, dact);
         }
@@ -6224,22 +5995,22 @@ fn paint_home(
         // 内容区顶部页标题，与设置页一致；下方 33px 起始留白避免压住控件。
         p.text("控制", c.x, c.y, 15.5, 22.0, true, TEXT, 120.0, 0);
         // 左侧：音量 / 亮度粗滑块（旧版 iOS 控制中心风格）
-        let create = p.theme == ThemeKind::Create;
-        let (vol_r, bri_r) = controls_slider_rects_for(create);
+        
+        let (vol_r, bri_r) = controls_slider_rects_for(true);
         let vol_glyph = if controls.muted {
             "\u{E74F}"
-        } else if controls.volume < 0.34 {
+        } else { if controls.volume < 0.34 {
             "\u{E995}"
         } else {
             "\u{E767}"
-        };
+        } };
         let vol_label = if controls.muted {
             "静音".to_string()
-        } else if controls.audio_ready {
+        } else { if controls.audio_ready {
             format!("{:.0}", (controls.volume * 100.0).round())
         } else {
             "不支持".to_string()
-        };
+        } };
         draw_control_slider(
             p,
             vol_r,
@@ -6274,7 +6045,7 @@ fn paint_home(
 
         // 右侧：2×2 磁贴（WLAN / 蓝牙 / 系统代理 / 捕获设置）+ 第三行开机自启动。
         // 代理未运行时也保留完整 2×2 网格，避免中间空出一行。
-        let (wifi_r, bt_r, proxy_r, capture_r, startup_r) = controls_tile_rects_for(create);
+        let (wifi_r, bt_r, proxy_r, capture_r, startup_r) = controls_tile_rects_for(true);
         let wifi_sub = if controls.wifi_available {
             if controls.wifi_on {
                 if !controls.wifi_ssid.is_empty() {
@@ -6332,11 +6103,11 @@ fn paint_home(
             } else {
                 "已开启".to_string()
             }
-        } else if controls.clash_running {
+        } else { if controls.clash_running {
             "已关闭".to_string()
         } else {
             "未运行".to_string()
-        };
+        } };
         draw_control_tile(
             p,
             proxy_r,
@@ -6382,7 +6153,7 @@ fn paint_home(
     /// 控制页“捕获设置”浮层：替换控制页内容区，分「截图 / 录制 / 滤镜 / 输出」四页；
     /// 面板高度与其他 Tab 一致，每页 4 行，超出内容用右侧滚动条或滚轮翻页。
     fn paint_capture_settings(&self, p: &mut Painter, panel: Rect) {
-        let create = p.theme == ThemeKind::Create;
+        
         let c = content_rect(panel);
         let cfg = &self.capture_cfg;
 
@@ -6394,7 +6165,7 @@ fn paint_home(
             15.5,
             22.0,
             true,
-            if create { CR_INK } else { TEXT },
+            { CR_INK },
             84.0,
             0,
         );
@@ -6404,23 +6175,16 @@ fn paint_home(
             let r = Rect::new(tx, c.y + 2.0, tab_w, tab_h);
             let active = self.capture_tab == i as u8;
             let hovered = p.hover == Some(Action::CaptureTab(i as u8));
-            if create {
+            {
                 let (face, hi, lo, col) = if active {
                     (CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_INK)
-                } else if hovered {
+                } else { if hovered {
                     (CR_BRASS_PALE, CR_CREAM, CR_PARCH_DK, CR_INK)
                 } else {
                     (CR_PAPER_LIGHT, CR_CREAM, CR_PARCH_SH, CR_INK2)
-                };
+                } };
                 p.px_box(r, face, hi, lo, CR_OUTLINE);
                 p.text(*label, r.cx(), (r.cy() - 7.0).round(), 11.5, 14.0, active, col, r.w - 8.0, 1);
-            } else if active {
-                p.rect(r, [121, 216, 255, 224], 12.0);
-                p.text(*label, r.cx(), r.y + 5.0, 11.5, 14.0, true, DARK, r.w - 6.0, 1);
-            } else {
-                let fill = if hovered { [255, 255, 255, 60] } else { [255, 255, 255, 26] };
-                p.rect_border(r, fill, 12.0, [255, 255, 255, 66], 1.0);
-                p.text(*label, r.cx(), r.y + 5.0, 11.5, 14.0, false, TEXT, r.w - 6.0, 1);
             }
             p.hit(r, Action::CaptureTab(i as u8));
             tx += tab_w + tab_gap;
@@ -6430,7 +6194,7 @@ fn paint_home(
 
         // 滚动视口卡片：内容区统一 252 高，头部 32 + 卡片 + 底部提示 26 + 间距 8
         let body = Rect::new(c.x, c.y + 32.0, c.w, (c.h - 32.0 - 8.0 - 26.0).max(140.0));
-        p.card_rect(body, false, if create { 6.0 } else { 16.0 });
+        p.card_rect(body, false, { 6.0 });
         let inner_x = body.x + 18.0;
         let right = body.x + body.w - 32.0;
         let row_h = 34.0f32;
@@ -6555,7 +6319,7 @@ fn paint_home(
                 (1, 2) => {
                     capture_row_label(p, inner_x, ry, "录制格式");
                     let field = Rect::new(right - 262.0, cy, 262.0, control_h);
-                    paint_capture_field(p, field, "MP4 · 系统屏幕录制", create);
+                    paint_capture_field(p, field, "MP4 · 系统屏幕录制", true);
                 }
                 (1, 3) => {
                     capture_row_label(p, inner_x, ry, "文件整理");
@@ -6671,7 +6435,7 @@ fn paint_home(
                 (2, 5) => {
                     capture_row_label(p, inner_x, ry, "作用范围");
                     let r = Rect::new(right - 288.0, cy, 288.0, control_h);
-                    paint_capture_field(p, r, "截图 · 标注 · 长截图 · 拼接", create);
+                    paint_capture_field(p, r, "截图 · 标注 · 长截图 · 拼接", true);
                 }
                 (3, 0) => {
                     let field_x = inner_x + 100.0;
@@ -6680,7 +6444,7 @@ fn paint_home(
                     capture_row_label(p, inner_x, ry, "截图目录");
                     let f0 = Rect::new(field_x, cy, field_w, control_h);
                     let shot_path = crate::capture::shot_dir(cfg).display().to_string();
-                    paint_capture_field(p, f0, &shot_path, create);
+                    paint_capture_field(p, f0, &shot_path, true);
                     let b0 = Rect::new(right - btn_w, cy, btn_w, control_h);
                     p.button(b0, "选择目录", Action::CapturePickShotDir, false);
                 }
@@ -6691,7 +6455,7 @@ fn paint_home(
                     capture_row_label(p, inner_x, ry, "录制目录");
                     let f1 = Rect::new(field_x, cy, field_w, control_h);
                     let rec_path = crate::capture::rec_dir(cfg).display().to_string();
-                    paint_capture_field(p, f1, &rec_path, create);
+                    paint_capture_field(p, f1, &rec_path, true);
                     let b1 = Rect::new(right - btn_w, cy, btn_w, control_h);
                     p.button(b1, "选择目录", Action::CapturePickRecDir, false);
                 }
@@ -6711,7 +6475,7 @@ fn paint_home(
                     } else {
                         self.capture_status.trim()
                     };
-                    paint_capture_field(p, f3, status, create);
+                    paint_capture_field(p, f3, status, true);
                 }
                 _ => {}
             }
@@ -6720,15 +6484,11 @@ fn paint_home(
         // 滚动条：仅在当前页内容超过一屏时出现，点击轨道或滚轮翻页
         if max_page > 0 {
             let pages = max_page + 1;
-            let sb = if create {
+            let sb = {
                 Rect::new(body.x + body.w - 16.0, body.y + 12.0, 8.0, body.h - 24.0)
-            } else {
-                Rect::new(body.x + body.w - 14.0, body.y + 12.0, 5.0, body.h - 24.0)
             };
-            if create {
+            {
                 p.rect_border(sb, CR_PARCH_SH, 0.0, CR_OUTLINE, 1.0);
-            } else {
-                p.rect(sb, [255, 255, 255, 28], 2.5);
             }
             let seg_h = sb.h / pages as f32;
             let thumb_r = Rect::new(
@@ -6737,10 +6497,8 @@ fn paint_home(
                 sb.w,
                 (seg_h - 4.0).max(10.0),
             );
-            if create {
+            {
                 p.px_box(thumb_r, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
-            } else {
-                p.rect(thumb_r, [246, 250, 255, 210], 2.5);
             }
             for pg in 0..pages {
                 let hit_r = Rect::new(sb.x - 4.0, sb.y + pg as f32 * seg_h, sb.w + 8.0, seg_h);
@@ -6762,7 +6520,7 @@ fn paint_home(
             11.0,
             18.0,
             false,
-            if create { CR_INK2 } else { TEXT2 },
+            { CR_INK2 },
             360.0,
             0,
         );
@@ -6775,7 +6533,7 @@ fn paint_home(
                 10.5,
                 16.0,
                 false,
-                if create { CR_INK2 } else { TEXT2 },
+                { CR_INK2 },
                 42.0,
                 2,
             );
@@ -6784,11 +6542,11 @@ fn paint_home(
     }
 
     fn paint_clash_card(&self, p: &mut Painter, controls: &ControlsState) {
-        let create = p.theme == ThemeKind::Create;
-        let card = controls_card_rect_for(create);
-        p.card_rect(card, false, if create { 6.0 } else { 18.0 });
+        
+        let card = controls_card_rect_for(true);
+        p.card_rect(card, false, { 6.0 });
         let row1_y = card.y + CTRL_CARD_PAD_Y;
-        let open_r = controls_open_rect_for(create);
+        let open_r = controls_open_rect_for(true);
         let client = if controls.clash_client.is_empty() {
             "代理客户端"
         } else {
@@ -6801,7 +6559,7 @@ fn paint_home(
             13.0,
             CTRL_ROW1_H,
             true,
-            if create { CR_INK } else { TEXT },
+            { CR_INK },
             130.0,
             0,
         );
@@ -6811,11 +6569,11 @@ fn paint_home(
                 fmt_rate(controls.clash_up),
                 fmt_rate(controls.clash_down)
             )
-        } else if controls.clash_running {
+        } else { if controls.clash_running {
             "仅系统代理".to_string()
         } else {
             "未运行".to_string()
-        };
+        } };
         p.text(
             &speed,
             open_r.x - 6.0,
@@ -6823,12 +6581,12 @@ fn paint_home(
             11.5,
             CTRL_ROW1_H,
             false,
-            if create { CR_INK2 } else { TEXT2 },
+            { CR_INK2 },
             190.0,
             2,
         );
         // 打开代理客户端（旧版圆形 IconButton ±hover 底）
-        if create {
+        {
             let hov = p.hover == Some(Action::ClashOpenApp);
             p.px_box(
                 open_r,
@@ -6843,17 +6601,6 @@ fn paint_home(
                 open_r.cy(),
                 13.0,
                 CR_COPPER,
-            );
-        } else {
-            if p.hover == Some(Action::ClashOpenApp) {
-                p.rect(open_r, [255, 255, 255, 36], CTRL_ROW1_H * 0.5);
-            }
-            p.icon(
-                "\u{E8A7}",
-                open_r.cx(),
-                open_r.cy(),
-                13.0,
-                [246, 250, 255, 230],
             );
         }
         p.hit(open_r, Action::ClashOpenApp);
@@ -6871,10 +6618,8 @@ fn paint_home(
                 11.5,
                 CTRL_ROW2_H,
                 false,
-                if create {
+                {
                     with_a(CR_INK3, 200)
-                } else {
-                    [246, 250, 255, 150]
                 },
                 (card.w - CTRL_CARD_PAD_L - CTRL_CARD_PAD_R).max(40.0),
                 0,
@@ -6883,7 +6628,7 @@ fn paint_home(
         }
 
         // 第二行左：规则 / 全局 / 直连 分段选择（弹性滑块对齐旧版 Segmented）
-        let seg = controls_seg_rect_for(create);
+        let seg = controls_seg_rect_for(true);
         let seg_w = seg.w / 3.0;
         let sel = match controls.clash_mode.as_str() {
             "global" => 1usize,
@@ -6897,7 +6642,7 @@ fn paint_home(
             seg_w - 4.0,
             seg.h - 4.0,
         );
-        if create {
+        {
             p.px_inset(seg, CR_PARCH_SH);
             let pill_px = Rect::new(
                 (pill.x * 0.5).round() * 2.0,
@@ -6906,19 +6651,13 @@ fn paint_home(
                 pill.h.max(10.0),
             );
             p.px_box(pill_px, CR_COPPER_LIGHT, CR_COPPER, CR_COPPER_DARK, CR_OUTLINE);
-        } else {
-            p.rect(pill, [255, 255, 255, 150], pill.h * 0.5);
         }
         let modes = ["规则", "全局", "直连"];
         for (i, label) in modes.iter().enumerate() {
             let r = Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h);
             let active = i == sel;
-            let col = if create {
+            let col = {
                 if active { CR_CREAM } else { CR_INK }
-            } else if active {
-                DARK
-            } else {
-                [246, 250, 255, 153]
             };
             p.text(
                 *label,
@@ -6935,9 +6674,9 @@ fn paint_home(
         }
 
         // 第二行右：当前节点胶囊（地区 / 节点名 + 延迟）
-        let node_r = controls_node_rect_for(create, controls);
+        let node_r = controls_node_rect_for(true, controls);
         let node_hover = p.hover == Some(Action::ClashNodeMenu);
-        if create {
+        {
             p.px_box(
                 node_r,
                 if node_hover { CR_BRASS_PALE } else { CR_PAPER_LIGHT },
@@ -6945,15 +6684,13 @@ fn paint_home(
                 CR_PARCH_SH,
                 CR_OUTLINE,
             );
-        } else {
-            p.card_rect(node_r, node_hover, node_r.h * 0.5);
         }
         p.icon(
             "\u{E774}",
             node_r.x + 21.0,
             node_r.cy(),
             13.0,
-            if create { CR_COPPER } else { [246, 250, 255, 235] },
+            { CR_COPPER },
         );
         // 节点名 + 延迟：宽度不足时自动脱掉「2x专线-」这类前缀，始终保留地区与延迟
         let full = short_node(&controls.clash_node);
@@ -6990,11 +6727,11 @@ fn paint_home(
         };
         let shown = if estimate_text_width(&full, 12.5) <= budget {
             full.clone()
-        } else if estimate_text_width(region, 12.5) <= budget {
+        } else { if estimate_text_width(region, 12.5) <= budget {
             region.to_string()
         } else {
             fit_ellipsis(region)
-        };
+        } };
         p.text(
             shown,
             node_r.x + 33.0,
@@ -7002,7 +6739,7 @@ fn paint_home(
             12.5,
             node_r.h,
             false,
-            if create { CR_INK } else { [246, 250, 255, 235] },
+            { CR_INK },
             name_budget,
             0,
         );
@@ -7014,7 +6751,7 @@ fn paint_home(
                 11.5,
                 node_r.h,
                 false,
-                if create { CR_COPPER } else { [246, 250, 255, 196] },
+                { CR_COPPER },
                 delay_w + 2.0,
                 2,
             );
@@ -7043,8 +6780,8 @@ fn paint_home(
         // 深色浮层底上保持浅色字，不参与背景自适应墨色翻转
         let saved_lums = p.ink_lums;
         p.ink_lums = None;
-        let create = p.theme == ThemeKind::Create;
-        if create {
+        
+        {
             // Create：奶油羊皮纸浮层 + 1px 深描边 + 内侧细线，纯平涂无渐变
             p.rect_border(menu, CR_CREAM, 8.0, CR_OUTLINE, 1.0);
             p.rect_border(
@@ -7054,11 +6791,9 @@ fn paint_home(
                 with_a(CR_COPPER, 160),
                 0.8,
             );
-        } else {
-            p.rect_border(menu, [22, 26, 36, 238], 16.0, [255, 255, 255, 26], 1.0);
         }
         let row_w = menu.w - 16.0;
-        let dur_radius = if create { 4.0 } else { 8.0 };
+        let dur_radius = { 4.0 };
         for r in 0..rows {
             let idx = scroll + r;
             let Some(name) = controls.clash_nodes.get(idx) else {
@@ -7075,24 +6810,20 @@ fn paint_home(
             if p.hover == Some(act) {
                 p.rect(
                     rr,
-                    if create {
+                    {
                         with_a(CR_COPPER_LIGHT, 55)
-                    } else {
-                        [255, 255, 255, 34]
                     },
                     dur_radius,
                 );
-            } else if is_cur {
+            } else { if is_cur {
                 p.rect(
                     rr,
-                    if create {
+                    {
                         with_a(CR_COPPER_LIGHT, 95)
-                    } else {
-                        [121, 216, 255, 34]
                     },
                     dur_radius,
                 );
-            }
+            } }
             let short = short_node(name);
             let label = if let Some((prefix, _)) = name.split_once('@') {
                 format!("{short}    {prefix}")
@@ -7105,7 +6836,7 @@ fn paint_home(
                     rr.x + 18.0,
                     rr.cy(),
                     11.0,
-                    if create { CR_COPPER } else { ACCENT },
+                    { CR_COPPER },
                 );
             }
             p.text(
@@ -7115,7 +6846,7 @@ fn paint_home(
                 12.0,
                 rr.h,
                 is_cur,
-                if create { CR_INK } else { [246, 250, 255, 232] },
+                { CR_INK },
                 (rr.w - 44.0).max(20.0),
                 0,
             );
@@ -7124,10 +6855,8 @@ fn paint_home(
         let sep_y = menu.y + 8.0 + rows as f32 * CLASH_MENU_ROW_H + 4.0;
         p.rect(
             Rect::new(menu.x + 12.0, sep_y, menu.w - 24.0, 1.0),
-            if create {
+            {
                 with_a(CR_COPPER, 90)
-            } else {
-                [255, 255, 255, 32]
             },
             0.5,
         );
@@ -7141,10 +6870,8 @@ fn paint_home(
         if footer_hover {
             p.rect(
                 fr,
-                if create {
+                {
                     with_a(CR_COPPER_LIGHT, 55)
-                } else {
-                    [255, 255, 255, 34]
                 },
                 dur_radius,
             );
@@ -7156,7 +6883,7 @@ fn paint_home(
             12.0,
             fr.h,
             false,
-            if create { CR_INK } else { [246, 250, 255, 225] },
+            { CR_INK },
             (fr.w - 44.0).max(20.0),
             0,
         );
@@ -7167,10 +6894,8 @@ fn paint_home(
             let track_h = rows as f32 * CLASH_MENU_ROW_H - 4.0;
             p.rect(
                 Rect::new(track_x, track_y, 2.0, track_h),
-                if create {
+                {
                     with_a(CR_COPPER, 55)
-                } else {
-                    [255, 255, 255, 24]
                 },
                 1.0,
             );
@@ -7179,10 +6904,8 @@ fn paint_home(
                 + (track_h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
             p.rect(
                 Rect::new(track_x, thumb_y, 2.0, thumb_h),
-                if create {
+                {
                     CR_COPPER
-                } else {
-                    [255, 255, 255, 110]
                 },
                 1.0,
             );
@@ -7280,8 +7003,8 @@ fn draw_control_slider(
     hovered: bool,
 ) {
     let v = shown.clamp(0.0, 1.0);
-    let create = p.theme == ThemeKind::Create;
-    if create {
+    
+    {
         // 像素分段能量槽：20 格方块电平表（紫铜填充块带黄铜亮顶 + 羊皮纸暗槽空格），2px 整格硬边
         p.px_inset(r, CR_PAPER);
         let n_seg = 20usize;
@@ -7316,19 +7039,19 @@ fn draw_control_slider(
         let on_fill = lit_right >= icon_cx + 5.0;
         let icon_col = if !available {
             CR_INK2
-        } else if on_fill {
+        } else { if on_fill {
             CR_CREAM
         } else {
             CR_INK
-        };
+        } };
         p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
         let label_col = if !available {
             CR_INK2
-        } else if v > 0.9 {
+        } else { if v > 0.9 {
             CR_CREAM
         } else {
             CR_INK
-        };
+        } };
         p.text(
             label,
             r.x + r.w - 13.0,
@@ -7363,21 +7086,21 @@ fn draw_control_slider(
     let on_fill = fill_right >= icon_cx + 5.0;
     let icon_col = if on_fill {
         [28, 30, 36, 235]
-    } else if available {
+    } else { if available {
         [246, 250, 255, 217]
     } else {
         [246, 250, 255, 128]
-    };
+    } };
     p.icon(glyph, icon_cx, r.cy(), 15.0, icon_col);
 
     // 右侧数值 / 状态标签
     let label_col = if !available {
         [246, 250, 255, 120]
-    } else if v > 0.9 {
+    } else { if v > 0.9 {
         [28, 30, 36, 190]
     } else {
         TEXT2
-    };
+    } };
     p.text(
         label,
         r.x + r.w - 15.0,
@@ -7420,7 +7143,7 @@ fn capture_max_page_for(tab: u8) -> usize {
 }
 
 fn capture_row_label(p: &mut Painter, x: f32, y: f32, label: &str) {
-    let create = p.theme == ThemeKind::Create;
+    
     p.text(
         label,
         x,
@@ -7428,7 +7151,7 @@ fn capture_row_label(p: &mut Painter, x: f32, y: f32, label: &str) {
         12.5,
         19.0,
         true,
-        if create { CR_INK } else { TEXT },
+        { CR_INK },
         120.0,
         0,
     );
@@ -7441,29 +7164,27 @@ fn paint_capture_segmented(
     selected: usize,
     actions: &[Action],
 ) {
-    let create = p.theme == ThemeKind::Create;
+    
     if items.is_empty() {
         return;
     }
     let n = items.len();
     let seg_w = r.w / n as f32;
-    if create {
+    {
         p.px_inset(r, CR_PARCH_SH);
-    } else {
-        p.rect_border(r, [255, 255, 255, 22], r.h * 0.5, [255, 255, 255, 54], 1.0);
     }
     for (i, label) in items.iter().enumerate() {
         let seg = Rect::new(r.x + i as f32 * seg_w, r.y, seg_w, r.h);
         let action = actions.get(i).copied();
         let hovered = action.map(|a| p.hover == Some(a)).unwrap_or(false);
         let active = i == selected;
-        if create {
+        {
             let inner = Rect::new(seg.x + 2.0, seg.y + 2.0, (seg.w - 4.0).max(4.0), (seg.h - 4.0).max(4.0));
             if active {
                 p.px_box(inner, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
-            } else if hovered {
+            } else { if hovered {
                 p.px_oct(inner, 2.0, CR_PAPER_LIGHT);
-            }
+            } }
             p.text(
                 *label,
                 seg.cx(),
@@ -7473,30 +7194,12 @@ fn paint_capture_segmented(
                 active,
                 if active {
                     CR_INK
-                } else if hovered {
+                } else { if hovered {
                     CR_INK
                 } else {
                     CR_INK2
-                },
+                } },
                 (seg.w - 10.0).max(8.0),
-                1,
-            );
-        } else {
-            let inner = Rect::new(seg.x + 2.0, seg.y + 2.0, (seg.w - 4.0).max(4.0), (seg.h - 4.0).max(4.0));
-            if active {
-                p.rect(inner, [121, 216, 255, 224], inner.h * 0.5);
-            } else if hovered {
-                p.rect(inner, [255, 255, 255, 46], inner.h * 0.5);
-            }
-            p.text(
-                *label,
-                seg.cx(),
-                seg.y + 6.5,
-                11.5,
-                15.0,
-                active,
-                if active { DARK } else { TEXT },
-                seg.w - 6.0,
                 1,
             );
         }
@@ -7507,16 +7210,16 @@ fn paint_capture_segmented(
 }
 
 fn paint_capture_toggle(p: &mut Painter, r: Rect, label: &str, on: bool, action: Action) {
-    let create = p.theme == ThemeKind::Create;
+    
     let hovered = p.hover == Some(action);
-    if create {
+    {
         let (face, hi, lo, txt) = if on {
             (CR_BRASS_PALE, CR_CREAM, CR_PARCH_DK, CR_INK)
-        } else if hovered {
+        } else { if hovered {
             (CR_CREAM, CR_CREAM, CR_PARCH_DK, CR_INK)
         } else {
             (CR_PAPER_LIGHT, CR_CREAM, CR_PARCH_SH, CR_INK2)
-        };
+        } };
         p.px_box(r, face, hi, lo, CR_OUTLINE);
         // 像素复选方框：外黑框 + 奶油底 + 选中时 5 格像素勾（高对比、一眼可辨）
         let bx = (r.x + 8.0).round();
@@ -7540,48 +7243,24 @@ fn paint_capture_toggle(p: &mut Painter, r: Rect, label: &str, on: bool, action:
             (r.w - 34.0).max(12.0),
             0,
         );
-    } else {
-        let fill = if on {
-            [121, 216, 255, 210]
-        } else if hovered {
-            [255, 255, 255, 58]
-        } else {
-            [255, 255, 255, 26]
-        };
-        p.rect_border(r, fill, r.h * 0.5, [255, 255, 255, 72], 1.0);
-        let dot_r = Rect::new(r.x + 10.0, r.y + (r.h - 8.0) * 0.5, 8.0, 8.0);
-        p.rect(dot_r, if on { DARK } else { [255, 255, 255, 130] }, 4.0);
-        p.text(
-            label,
-            r.x + 25.0,
-            r.y + 6.5,
-            11.5,
-            15.0,
-            on,
-            if on { DARK } else { TEXT },
-            (r.w - 31.0).max(12.0),
-            0,
-        );
     }
     p.hit(r, action);
 }
 
 fn paint_capture_field(p: &mut Painter, r: Rect, text: &str, create: bool) {
-    if create {
+    {
         p.px_inset(r, CR_PAPER_LIGHT);
-    } else {
-        p.rect_border(r, [255, 255, 255, 20], 8.0, [255, 255, 255, 44], 1.0);
     }
     let max_w = (r.w - 18.0).max(12.0);
     let shown = truncate_to_width(text, 11.0, max_w);
     p.text(
         shown,
         r.x + 9.0,
-        if create { (r.cy() - 7.5).round() } else { r.y + 6.5 },
+        { (r.cy() - 7.5).round() },
         11.0,
         15.0,
         false,
-        if create { CR_INK } else { TEXT2 },
+        { CR_INK },
         max_w,
         0,
     );
@@ -7598,8 +7277,8 @@ fn draw_control_tile(
     action: Action,
 ) {
     let hovered = p.hover == Some(action);
-    let create = p.theme == ThemeKind::Create;
-    if create {
+    
+    {
         p.px_card(r, hovered);
         // 方形像素图标徽章（开启=紫铜面奶油图标；关闭=羊皮纸面炭墨图标）+ 右上角像素状态方灯
         let d = 26.0;
@@ -7620,11 +7299,11 @@ fn draw_control_tile(
             13.5,
             if on {
                 CR_CREAM
-            } else if enabled {
+            } else { if enabled {
                 CR_INK
             } else {
                 CR_INK2
-            },
+            } },
         );
         let show_led = action != Action::CaptureSettings && r.w >= 100.0;
         if show_led {
@@ -7742,7 +7421,7 @@ fn action_tile(
     on: bool,
 ) {
     let hovered = p.hover == Some(action);
-    if p.theme == ThemeKind::Create {
+    {
         p.card_rect(r, hovered, 6.0);
         if on {
             p.px_raw(Rect::new(r.cx() - 9.0, r.y + 5.0, 18.0, 3.0), CR_BRASS);
@@ -7799,7 +7478,6 @@ pub struct Painter<'a> {
     /// 6×4 背景局部亮度网格（自适应文字墨色，对齐旧版 ThemedPainter）
     pub ink_lums: Option<&'a [f32; 24]>,
     pub ink_global_lum: f32,
-    pub theme: ThemeKind,
 }
 
 impl<'a> Painter<'a> {
@@ -7817,7 +7495,6 @@ impl<'a> Painter<'a> {
             hover: self.hover,
             ink_lums: self.ink_lums,
             ink_global_lum: self.ink_global_lum,
-            theme: self.theme,
         }
     }
 
@@ -7954,11 +7631,11 @@ impl<'a> Painter<'a> {
         let (face, hi, lo, fg, bold) = if active {
             // 按下态：左上暗棱、右下亮棱的内凹按钮
             (CR_BRASS, CR_BRASS_DEEP, CR_BRASS_HI, CR_INK, true)
-        } else if hovered {
+        } else { if hovered {
             (CR_BRASS_PALE, CR_CREAM, CR_PARCH_DK, CR_INK, true)
         } else {
             (CR_PAPER_LIGHT, CR_CREAM, CR_PARCH_SH, CR_INK, false)
-        };
+        } };
         self.px_box(r, face, hi, lo, CR_OUTLINE);
         let fs = if r.w < 56.0 { 11.0 } else { 11.5 };
         self.text(
@@ -7976,10 +7653,8 @@ impl<'a> Painter<'a> {
     }
 
     fn rgba(&self, c: [u8; 4], a: f32) -> [f32; 4] {
-        let c = if self.theme == ThemeKind::Create {
+        let c = {
             create_map(c)
-        } else {
-            c
         };
         let alpha = (c[3] as f32 / 255.0) * self.alpha * a;
         [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, alpha.clamp(0.0, 1.0)]
@@ -7989,7 +7664,7 @@ impl<'a> Painter<'a> {
     /// 避免白字糊在亮桌面/白窗口上（旧版 ThemedPainter._bg_lum 同款阈值 0.52）。
     /// Create 主题是不透明羊皮纸面板，颜色固定，不做背景自适应翻转。
     fn adapt_ink(&self, color: [u8; 4], x: f32, y: f32) -> [u8; 4] {
-        if self.theme == ThemeKind::Create {
+        {
             return create_map(color);
         }
         let Some(lums) = self.ink_lums else {
@@ -8024,7 +7699,7 @@ impl<'a> Painter<'a> {
     /// 纵向渐变圆角矩形（color → border；shader 参数 z=1 关闭描边语义）
     /// Create 主题禁用渐变：回退为纯色平涂。
     pub fn rect_grad(&mut self, r: Rect, top: [u8; 4], bottom: [u8; 4], radius: f32) {
-        if self.theme == ThemeKind::Create {
+        {
             let flat = [
                 ((top[0] as u16 + bottom[0] as u16) / 2) as u8,
                 ((top[1] as u16 + bottom[1] as u16) / 2) as u8,
@@ -8048,7 +7723,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn rect(&mut self, r: Rect, color: [u8; 4], radius: f32) {
-        if self.theme == ThemeKind::Create {
+        {
             self.px_raw(r, color);
             return;
         }
@@ -8067,15 +7742,11 @@ impl<'a> Painter<'a> {
 
     /// 卡片：液态主题为半透明白圆角块；Create 主题为平涂奶油卡片 + 1px 紫铜外框 + 内侧细线。
     pub fn card_rect(&mut self, r: Rect, hovered: bool, radius: f32) {
-        match self.theme {
-            ThemeKind::Liquid => {
-                let c = if hovered { CARD_HOVER } else { CARD };
-                self.rect(r, c, radius);
-            }
-            ThemeKind::Create => {
+        {
+
                 self.px_card(r, hovered);
-            }
-        }
+            
+}
     }
 
     /// 任意角度细线（Create 主题的斜向排线用；angle 为弧度，正方向为顺时针）。
@@ -8095,7 +7766,7 @@ impl<'a> Painter<'a> {
 
     /// 3–5 笔一组的 45° 短斜排线，落在按钮/标题端头等小面积表面。
     pub fn hatch(&mut self, x: f32, cy: f32, count: usize, step: f32, len: f32, color: [u8; 4]) {
-        if self.theme == ThemeKind::Create {
+        {
             // 像素阶梯排线：每条斜纹用 4 颗 2×2 像素方块沿 45° 阶梯拼出，不画抗锯齿斜线
             let solid = with_a(color, 255);
             for i in 0..count {
@@ -8130,7 +7801,7 @@ impl<'a> Painter<'a> {
         border_color: [u8; 4],
         border_w: f32,
     ) {
-        if self.theme == ThemeKind::Create {
+        {
             let x0 = ((r.x + self.ox) * self.scale).round();
             let y0 = ((r.y + self.oy) * self.scale).round();
             let x1 = ((r.x + r.w + self.ox) * self.scale).round();
@@ -8281,7 +7952,7 @@ impl<'a> Painter<'a> {
         if a <= 0.001 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        if self.theme == ThemeKind::Create {
+        {
             let x0 = ((r.x + self.ox) * self.scale).round();
             let y0 = ((r.y + self.oy) * self.scale).round();
             let x1 = ((r.x + r.w + self.ox) * self.scale).round();
@@ -8309,7 +7980,7 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, r: Rect, label: &str, action: Action, active: bool) {
         let hovered = self.hover == Some(action);
-        if self.theme == ThemeKind::Create {
+        {
             self.px_button(r, label, action, active);
             return;
         }
@@ -8322,7 +7993,7 @@ impl<'a> Painter<'a> {
             } else {
                 [255, 255, 255, 28]
             };
-            let rad = if self.theme == ThemeKind::Create { 4.0 } else { r.h * 0.5 };
+            let rad = { 4.0 };
             self.rect_border(r, fill, rad, [255, 255, 255, 74], 1.0);
             self.text(label, r.cx(), r.y + 7.0, 11.5, 16.0, false, TEXT, r.w - 8.0, 1);
         }
@@ -8350,6 +8021,23 @@ fn weekday_cn(wd: u16) -> &'static str {
 }
 
 /// 收起态日期格式：`（YY/MM/DD）周X`
+/// 自然呼吸波形（周期 4.4s）：1.6s 吸气上升 → 0.4s 肺满屏息 → 1.8s 呼气回落 → 0.6s 肺底停歇。
+/// 吸/呼段使用五次 smootherstep，首尾一阶与二阶导数均为 0，没有折角与机械等速感。
+fn breath_wave(t: f64) -> f32 {
+    let p = t.rem_euclid(4.4);
+    let smoother = |u: f64| u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let v = if p < 1.6 {
+        smoother(p / 1.6)
+    } else { if p < 2.0 {
+        1.0
+    } else { if p < 3.8 {
+        1.0 - smoother((p - 2.0) / 1.8)
+    } else {
+        0.0
+    } } };
+    v as f32
+}
+
 fn compact_date_label(yy: u16, mo: u16, day: u16, wd: u16) -> String {
     format!("（{:02}/{:02}/{:02}）{}", yy % 100, mo, day, weekday_cn(wd))
 }
@@ -8418,7 +8106,7 @@ mod tests {
 
     #[test]
     fn idle_clock_uses_ticket_stub_with_weather_and_date() {
-        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         ui.weather_place = "潞州区".into();
@@ -8473,74 +8161,184 @@ mod tests {
     }
 
     #[test]
-    fn create_compact_ticket_breathes_one_pixel_cell_at_rest() {
+    fn create_compact_breath_wave_is_continuous_smooth_and_natural() {
+        // 1. 波形连续无跳变、单调吸/呼与屏息/停歇节奏正确
+        let dt: f64 = 0.016;
+        let n = (4.4 / dt).round() as usize;
+        let mut max_step = 0.0f32;
+        let mut prev = breath_wave(0.0);
+        let mut mid_levels = std::collections::HashSet::new();
+        for i in 1..=n {
+            let t = i as f64 * dt;
+            let v = breath_wave(t);
+            assert!((0.0..=1.0).contains(&v), "呼吸波形值域必须在 [0,1] 内，实际 {v}");
+            max_step = max_step.max((v - prev).abs());
+            prev = v;
+            if v > 0.05 && v < 0.95 {
+                mid_levels.insert((v * 100.0).round() as i32);
+            }
+            // 各阶段单调性
+            let v_next = breath_wave(t + 0.001);
+            if t >= 0.05 && t <= 1.55 {
+                assert!(v_next >= v - 1e-6, "吸气段应单调上升 t={t}");
+            } else { if (1.6..=1.99).contains(&t) {
+                assert!(v > 0.999, "屏息段应保持在满吸状态 t={t}");
+            } else { if (2.01..=3.75).contains(&t) {
+                assert!(v_next <= v + 1e-6, "呼气段应单调下降 t={t}");
+            } else { if (3.8..4.4).contains(&t) {
+                assert!(v < 0.001, "停歇段应回到自然放松基线 t={t}");
+            } } } }
+        }
+        assert!(max_step < 0.03, "16ms 帧间波形变化必须足够细腻（最大步进 {max_step}，旧跳变版会达 1.0）");
+        assert!(mid_levels.len() >= 50, "吸/呼过程必须包含丰富的中间态而非两档切换，实际 {}", mid_levels.len());
+        // 首尾周期衔接连续
+        assert!((breath_wave(4.3999) - breath_wave(4.4001)).abs() < 0.001);
+    }
+
+    #[test]
+    fn create_compact_ticket_breathes_whole_ticket_with_text_in_sync() {
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
         let t0 = Instant::now();
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Top;
         ui.body_along = WIN_W * 0.5;
-        // 呼吸周期 3.6s：1.8s 是波峰，3.6s 是波谷；先停在波峰相位把包络拉满
-        for i in 0..90 {
+        let (hh, mm, _, _, _) = local_time_parts();
+        let time_str = format!("{:02}:{:02}", hh, mm);
+
+        // 先远离光标静置 4.8s，让收起弹簧与呼吸包络都进入平稳状态
+        for i in 0..300 {
+            let t_sec = i as f64 * 0.016;
             ui.tick(
                 0.016,
                 t0 + Duration::from_millis(i * 16),
-                Some((40.0, 400.0)),
+                Some((40.0, 500.0)),
                 &[],
                 0,
                 &media,
                 None,
-                1.8,
+                t_sec,
                 &controls,
             );
-            let _ = ui.take_breath_dirty();
         }
-        assert!(ui.breath_swell, "稳定收起态呼吸应在波峰胀出一整格");
-        let body = ui.body_rect();
-        let on = ui.build_scene(
-            1.8,
-            &[],
-            &[],
-            0.25,
-            &[0.25; 24],
-            1.0,
-            &media,
-            None,
-            None,
-            &controls,
+        assert!(ui.breath_active(), "稳定收起态应处于呼吸激活状态");
+
+        // 在波谷相位（p=0.0）与吸气满屏息相位（p=1.8，差 1.8s）对比整张票的几何与文字位置
+        let mut sample_at = |t_sec: f64| {
+            for _ in 0..4 {
+                ui.tick(
+                    0.05,
+                    t0 + Duration::from_secs_f64(t_sec),
+                    Some((40.0, 500.0)),
+                    &[],
+                    0,
+                    &media,
+                    None,
+                    t_sec,
+                    &controls,
+                );
+            }
+            ui.build_scene(
+                t_sec,
+                &[],
+                &[],
+                0.25,
+                &[0.25; 24],
+                1.0,
+                &media,
+                None,
+                None,
+                &controls,
+            )
+        };
+        // 包络已经完全为 1（从前面 4.8s 平静累积）：取 p=0.02 与 p=1.80
+        let s_low = sample_at(4.4 * 2.0 + 0.02);
+        let s_high = sample_at(4.4 * 2.0 + 1.80);
+        let top_low = s_low.glass.cy - s_low.glass.half_h;
+        let top_high = s_high.glass.cy - s_high.glass.half_h;
+        assert!(top_low.abs() < 0.05, "顶边贴屏幕侧必须锚定不动，实际 top={top_low}");
+        assert!(top_high.abs() < 0.05, "顶边贴屏幕侧必须锚定不动，实际 top={top_high}");
+
+        assert!(
+            (s_low.glass.half_h - 24.0).abs() < 0.05,
+            "波谷票面半高应回到静止 24，实际 {}",
+            s_low.glass.half_h
         );
-        // 顶边吸附：顶边锚定不动，整张票面向下鼓 1 格（2px）→ 半高 +1、中心 +1
-        assert!((on.glass.half_h - (body.h * 0.5 + 1.0)).abs() < 0.01);
-        assert!((on.glass.cy - (body.cy() + 1.0)).abs() < 0.01);
-        for i in 0..90 {
+        assert!(
+            (s_high.glass.half_h - 26.0).abs() < 0.05,
+            "吸气峰值票面半高应平滑涨到 26（+2 半高 = +4px 全高），实际 {}",
+            s_high.glass.half_h
+        );
+        let dw = s_high.glass.half_w - s_low.glass.half_w;
+        assert!(dw > 1.5 && dw < 2.5, "吸气时票面宽度也应随之舒展（半宽增量约 2px），实际 {dw}");
+
+        // 存根时间文字与主票日期文字都必须跟着各自半张票一起位移（不是钉死在原地）
+        let find_t = |sc: &Scene, needle: &str, color: [u8; 4]| -> (f32, f32) {
+            let t = sc
+                .texts
+                .iter()
+                .find(|t| t.text == needle && t.color[0] == color[0] && t.color[1] == color[1] && t.color[2] == color[2])
+                .unwrap_or_else(|| panic!("找不到文字 {needle}"));
+            (t.x, t.y)
+        };
+        let (_, _, m0, d0, _) = local_time_parts();
+        let serial = format!("NO. {:02}{:02}", m0, d0);
+        let date = compact_date_label(local_year_short(), m0, d0, local_time_parts().4);
+
+        let (sx_lo, sy_lo) = find_t(&s_low, &serial, CR_CREAM);
+        let (sx_hi, sy_hi) = find_t(&s_high, &serial, CR_CREAM);
+        let (dx_lo, dy_lo) = find_t(&s_low, &date, CR_INK3);
+        let (dx_hi, dy_hi) = find_t(&s_high, &date, CR_INK3);
+        let _ = time_str;
+        assert!(
+            sy_hi > sy_lo && dy_hi > dy_lo,
+            "吸气鼓起时存根时间（{sy_lo}->{sy_hi}）与主票日期（{dy_lo}->{dy_hi}）都应随票面向下微移"
+        );
+        assert!(
+            (sy_hi - sy_lo - (dy_hi - dy_lo)).abs() <= 2.0,
+            "存根与主票应同呼吸协调移动，而不是各动各的"
+        );
+        // 中点保持：主岛 + 存根整体视觉中心 x 在呼吸前后保持对称于原中点
+        let gcx_lo = s_low.glass.cx;
+        let gcx_hi = s_high.glass.cx;
+        assert!((gcx_hi - gcx_lo).abs() <= 1.0, "整票水平中心只允许 1px 取整微步进：{gcx_lo} -> {gcx_hi}");
+
+        // 连续扫过整个 4.4s 周期：半高必须经历多个不同档位（非二值跳变），且相邻采样平滑
+        let mut half_hs = Vec::new();
+        let mut breaths = Vec::new();
+        for k in 0..88 {
+            let t = 4.4 * 3.0 + k as f64 * 0.05;
             ui.tick(
-                0.016,
-                t0 + Duration::from_millis((90 + i) * 16),
-                Some((40.0, 400.0)),
+                0.05,
+                t0 + Duration::from_secs_f64(t),
+                Some((40.0, 500.0)),
                 &[],
                 0,
                 &media,
                 None,
-                3.6,
+                t,
                 &controls,
             );
-            let _ = ui.take_breath_dirty();
+            let sc = ui.build_scene(t, &[], &[], 0.25, &[0.25; 24], 1.0, &media, None, None, &controls);
+            half_hs.push(sc.glass.half_h);
+            breaths.push(sc.glass.breath);
+            let seam_abs = sc.glass.cx + sc.glass.seam_x;
+            // 拼接缝位置必须等于主票左边界（与紧凑布局同一推导），且齿孔撕裂线坐标非异常
+            assert!(seam_abs > sc.glass.cx - sc.glass.half_w && seam_abs < sc.glass.cx + sc.glass.half_w);
         }
-        assert!(!ui.breath_swell, "波谷相位应收回到静止高度");
-        let off = ui.build_scene(
-            3.6,
-            &[],
-            &[],
-            0.25,
-            &[0.25; 24],
-            1.0,
-            &media,
-            None,
-            None,
-            &controls,
-        );
-        assert!((off.glass.half_h - body.h * 0.5).abs() < 0.01);
-        assert!((off.glass.cy - body.cy()).abs() < 0.01);
+        let min_h = half_hs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_h = half_hs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_h - min_h >= 1.95, "一个完整呼吸周期内票面全高起伏应有 4px（半高 2px）幅度：{min_h}..{max_h}");
+        let distinct: std::collections::HashSet<_> = half_hs.iter().map(|v| (v * 100.0).round() as i32).collect();
+        assert!(distinct.len() >= 4, "呼吸外框半高应多档细腻起伏：{distinct:?}");
+        // 连续面色呼吸（不受 2px 像素网格量化限制）：一个周期内 >=40 个连续强度值，相邻帧变化平滑，能吸满与呼尽
+        let b_distinct: std::collections::HashSet<_> = breaths.iter().map(|v| (v * 1000.0).round() as i32).collect();
+        assert!(b_distinct.len() >= 40, "呼吸面色强度必须连续多值而非两档硬跳：{}", b_distinct.len());
+        let b_max = breaths.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let b_min = breaths.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!(b_max > 0.98 && b_min < 0.02, "呼吸应能充分吸满与呼尽：{b_min}..{b_max}");
+        let max_step = breaths.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 0.08, "相邻采样帧呼吸强度变化必须平滑细腻：max_step={max_step}");
     }
 
     #[test]
@@ -8549,7 +8347,7 @@ mod tests {
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
         for edge in [Edge::Bottom, Edge::Right] {
-            let mut ui = Ui::new(false, true, ThemeKind::Create);
+            let mut ui = Ui::new(false);
             ui.edge = edge;
             ui.body_along = if edge.horizontal() {
                 WIN_W * 0.5
@@ -8628,7 +8426,7 @@ mod tests {
 
     #[test]
     fn create_compact_ticket_has_stub_proportion_and_centered_text() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Top;
         ui.body_along = WIN_W * 0.5;
         ui.weather_place = "潞州区".into();
@@ -8701,7 +8499,7 @@ mod tests {
 
     #[test]
     fn weather_icon_and_ticket_fx_follow_condition_and_temperature() {
-        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.weather_place = "测试区".into();
         ui.weather_desc = "小雨".into();
         ui.weather_code = Some(61);
@@ -8761,13 +8559,13 @@ mod tests {
         assert_eq!(ui.weather_fx_kind(), WeatherFxKind::Cloudy);
 
         // 空数据（尚未拉到天气）不触发任何车票特效
-        let loading = Ui::new(false, true, ThemeKind::Create);
+        let loading = Ui::new(false);
         assert_eq!(loading.weather_fx_kind(), WeatherFxKind::None);
     }
 
     #[test]
     fn idle_clock_weather_text_and_fx_reach_glass_scene_without_icon() {
-        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         ui.weather_place = "测试区".into();
@@ -8790,6 +8588,9 @@ mod tests {
                 &controls,
             );
         }
+        // 本测试校验静态票面文案居中，固定呼吸包络为 0 避免待机呼吸位移干扰像素断言
+        ui.breath_env = Spring::new(0.0, 36.0, 1.0);
+        ui.breath_calm = false;
         let scene = ui.build_scene(
             crate::model::now_unix(),
             &[],
@@ -8834,7 +8635,7 @@ mod tests {
         let cfg: crate::model::Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.weather_fx);
 
-        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         assert!(ui.weather_fx_enabled);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
@@ -8888,7 +8689,7 @@ mod tests {
 
     #[test]
     fn weather_fx_and_right_info_stay_in_music_and_message_states() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         ui.weather_place = "测试区".into();
@@ -9014,7 +8815,7 @@ mod tests {
 
     #[test]
     fn create_music_capsule_caps_width_and_shrinks_long_lyrics() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.weather_place = "测试区".into();
         ui.weather_desc = "晴".into();
@@ -9037,7 +8838,7 @@ mod tests {
 
 #[test]
     fn home_weather_fx_tile_replaces_quit_and_is_clickable() {
-        let mut ui = Ui::new(true, true, ThemeKind::Create);
+        let mut ui = Ui::new(true);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         let media = MediaSnapshot::default();
@@ -9081,7 +8882,7 @@ mod tests {
 
     #[test]
     fn compact_music_pause_stays_clickable_without_hover_expand() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         ui.set_compact_view(CompactView::Music);
@@ -9150,7 +8951,7 @@ mod tests {
 
     #[test]
     fn stacked_message_doubles_height_above_playing_music() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         ui.set_compact_view(CompactView::Music);
@@ -9249,7 +9050,7 @@ mod tests {
 
     #[test]
     fn media_starting_during_single_message_stacks_into_extra_row() {
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Bottom;
         ui.body_along = WIN_W * 0.5;
         let media = MediaSnapshot {
@@ -9385,7 +9186,6 @@ mod tests {
                     hover: None,
                     ink_lums: None,
                     ink_global_lum: 0.25,
-                    theme: ThemeKind::Create,
                 };
                 ui.paint_nav_bar(&mut np, (body.w - 12.0).max(4.0), &[], &[]);
             }
@@ -9393,7 +9193,7 @@ mod tests {
         };
 
         for edge in [Edge::Top, Edge::Bottom] {
-            let mut ui = Ui::new(false, true, ThemeKind::Create);
+            let mut ui = Ui::new(false);
             ui.edge = edge;
             let media = MediaSnapshot::default();
             let controls = ControlsState::default();
@@ -9582,7 +9382,7 @@ mod tests {
 
     #[test]
     fn nav_bar_pixel_wave_goes_center_out_on_open_and_outer_in_on_close() {
-        let mut ui = Ui::new(false, true, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
         let t0 = Instant::now();
@@ -9654,7 +9454,7 @@ mod tests {
             );
         }
 
-        let mut ui = Ui::new(true, true, ThemeKind::Create);
+        let mut ui = Ui::new(true);
         ui.edge = Edge::Bottom;
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
@@ -9690,9 +9490,9 @@ mod tests {
         let media = MediaSnapshot::default();
         let controls = ControlsState::default();
         let t0 = Instant::now();
-        for theme in [ThemeKind::Create, ThemeKind::Liquid] {
-            let create = theme == ThemeKind::Create;
-            let mut ui = Ui::new(true, true, theme);
+        {
+            
+            let mut ui = Ui::new(true);
             ui.edge = Edge::Bottom;
             ui.set_page(Page::Controls);
             for i in 0..120 {
@@ -9724,19 +9524,19 @@ mod tests {
                 .texts
                 .iter()
                 .find(|t| t.text == "控制" && t.size > 14.0)
-                .unwrap_or_else(|| panic!("{theme:?} 控制页顶部应显示「控制」页标题"));
+                .unwrap_or_else(|| panic!("控制页顶部应显示「控制」页标题"));
             let (vol, _) = ui.control_slider_rects();
             let (dx, dy) = ui.content_offset();
-            let first_tile = controls_tile_rects_for(create).0.shift(dx, dy);
+            let first_tile = controls_tile_rects_for(true).0.shift(dx, dy);
             assert!(
                 title.y + title.line_h <= vol.y + 0.01,
-                "{theme:?} 控制页标题不应压住音量滑条（标题底 {:.1}，滑条顶 {:.1}）",
+                "控制页标题不应压住音量滑条（标题底 {:.1}，滑条顶 {:.1}）",
                 title.y + title.line_h,
                 vol.y
             );
             assert!(
                 title.y + title.line_h <= first_tile.y + 0.01,
-                "{theme:?} 控制页标题不应压住右侧磁贴"
+                "控制页标题不应压住右侧磁贴"
             );
         }
     }
@@ -9763,7 +9563,7 @@ mod tests {
         let nav_ys: Vec<f32> = pages
             .iter()
             .map(|&page| {
-                let mut ui = Ui::new(true, true, ThemeKind::Create);
+                let mut ui = Ui::new(true);
                 ui.edge = Edge::Top;
                 ui.set_page(page);
                 let (_, dy) = ui.content_offset();
@@ -9780,7 +9580,7 @@ mod tests {
 
     #[test]
     fn capture_settings_keep_tab_height_and_scroll_overflow_pages() {
-        let mut ui = Ui::new(true, true, ThemeKind::Create);
+        let mut ui = Ui::new(true);
         ui.edge = Edge::Top;
         ui.set_page(Page::Controls);
         ui.capture_settings_open = true;
@@ -9847,7 +9647,6 @@ mod tests {
                 hover: None,
                 ink_lums: None,
                 ink_global_lum: 0.3,
-                theme: ThemeKind::Create,
             };
             p.px_box(Rect::new(3.3, 5.7, 80.4, 30.2), CR_PAPER_LIGHT, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
             p.px_box(Rect::new(3.0, 40.0, 8.0, 8.0), CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
@@ -9861,7 +9660,7 @@ mod tests {
         }
 
         // 2) 展开态 5 个 Tab + 捕获设置各子页 + 展开像素动效途中帧 + 收起紧凑态
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Top;
         ui.body_along = WIN_W * 0.5;
         ui.set_compact_view(CompactView::Clock);
@@ -9941,7 +9740,7 @@ mod tests {
     #[test]
     fn create_texts_fit_max_width_without_wrapping() {
         // cosmic-text 的 max_w 是折行宽度：所有单行标签文字宽必须 <= max_w，避免折行叠到邻字
-        let mut ui = Ui::new(false, false, ThemeKind::Create);
+        let mut ui = Ui::new(false);
         ui.edge = Edge::Top;
         ui.body_along = WIN_W * 0.5;
         ui.pinned = true;

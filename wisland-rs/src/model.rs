@@ -16,28 +16,52 @@ pub fn now_unix() -> f64 {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("WISLAND_RS_DATA") {
-        let p = PathBuf::from(p);
-        let _ = fs::create_dir_all(&p);
-        return p;
-    }
-    let p = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("data");
+    let env_dir = std::env::var("WISLAND_RS_DATA").ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let p = resolve_data_dir(exe_dir.as_deref(), env_dir.as_deref());
     let _ = fs::create_dir_all(&p);
     p
 }
 
+/// 数据目录解析（纯函数，便于测试）：
+/// 1. 显式 `WISLAND_RS_DATA` 优先（启动器 / 测试可指定）；
+/// 2. 开发仓库布局 `.../wisland-rs/target/{release,debug}/wisland-rs.exe`：若上级 `wisland-rs/data/config.json`
+///    已存在则沿用 `wisland-rs/data`，避免直接双击 exe 与 VBS 启动读到两份不同配置；
+/// 3. 其余情况固定用 exe 同级 `data\`，不再依赖 `current_dir()`（安装版自动更新后直接拉起 exe 时
+///    工作目录可能变成 system32 或临时目录，会导致读不到原来的 config.json 而丢失设置与定位）。
+fn resolve_data_dir(exe_dir: Option<&Path>, env_override: Option<&str>) -> PathBuf {
+    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(dir) = exe_dir {
+        let is_target_profile = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n == "release" || n == "debug")
+            .unwrap_or(false)
+            && dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|n| n == "target")
+                .unwrap_or(false);
+        if is_target_profile {
+            if let Some(repo_wis) = dir.parent().and_then(|p| p.parent()) {
+                let cand = repo_wis.join("data");
+                if cand.join("config.json").exists() {
+                    return cand;
+                }
+            }
+        }
+        return dir.join("data");
+    }
+    PathBuf::from("data")
+}
+
 // ───────────────────────── 配置 ─────────────────────────
 
-/// 界面主题：液态玻璃（默认）/ Create 四风融一画风（羊皮纸 · 紫铜 · 黄铜）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemeKind {
-    #[default]
-    Liquid,
-    Create,
-}
 
 /// 灵动岛吸附的屏幕边缘。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,20 +308,19 @@ pub struct Config {
     pub edge: String,
     #[serde(default)]
     pub pinned: bool, // 常驻展开
-    #[serde(default = "default_true")]
-    pub refraction: bool,
     /// 收起态天气动效（雨/雪/烧角/云/灯笼）开关，默认开启
     #[serde(default = "default_true")]
     pub weather_fx: bool,
-    #[serde(default)]
-    pub theme: ThemeKind,
     /// 原点（“回原点”按钮回到的位置）；对齐旧版 config.json 的 island.home.pos
     #[serde(default)]
     pub home_pos: Option<f64>,
     /// 原点所在边（旧配置缺失时按底边处理）
     #[serde(default)]
     pub home_edge: Option<String>,
-    /// 天气定位（区县名 / 经纬度）；缺省时按 IP 自动定位
+    /// 是否启用手动指定天气地点/坐标（默认 false = 每次自动定位跟随当前位置；只有用户明确手动指定时才为 true）
+    #[serde(default)]
+    pub weather_manual: bool,
+    /// 手动指定天气地点时的区县名；`weather_manual = false` 时忽略并清空
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_place: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,11 +348,10 @@ impl Default for Config {
             pos: 0.5,
             edge: "bottom".into(),
             pinned: false,
-            refraction: true,
             weather_fx: true,
-            theme: ThemeKind::Liquid,
             home_pos: None,
             home_edge: None,
+            weather_manual: false,
             weather_place: None,
             weather_lat: None,
             weather_lon: None,
@@ -436,8 +458,13 @@ impl Config {
         if cfg.home_pos.is_none() {
             cfg.home_pos = Some(cfg.pos.clamp(0.0, 1.0));
         }
-        // 折射已固定默认开启：旧配置里存过 false 也强制打开
-        cfg.refraction = true;
+        // 旧版本/测试可能往 config.json 写过固定的 weather_lat/lon/place（如把潞州区写死），
+        // 未显式开启 weather_manual 时一律清除，恢复自动定位，避免人搬走了还一直显示旧区县。
+        if !cfg.weather_manual {
+            cfg.weather_place = None;
+            cfg.weather_lat = None;
+            cfg.weather_lon = None;
+        }
         cfg.capture.normalize();
         cfg
     }
@@ -1083,5 +1110,52 @@ pub fn format_bytes(v: f64) -> String {
         format!("{:.1} MB", v / 1024.0 / 1024.0)
     } else {
         format!("{:.2} GB", v / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_is_stable_and_clears_stale_weather_override() {
+        // 显式环境变量优先
+        assert_eq!(
+            resolve_data_dir(Some(Path::new("D:/Wisland")), Some("E:/custom-data")),
+            PathBuf::from("E:/custom-data")
+        );
+        // 安装版 exe 在 D:/Wisland/wisland-rs.exe：无论 cwd 怎么变，都用 exe 同级 data
+        assert_eq!(
+            resolve_data_dir(Some(Path::new("D:/Wisland")), None),
+            PathBuf::from("D:/Wisland/data")
+        );
+        // 未开启 weather_manual 时，Config::load 必须清掉旧配置里残留的固定坐标/地名
+        let dir = std::env::temp_dir().join(format!(
+            "wisland_cfg_manual_test_{}_{}",
+            std::process::id(),
+            now_unix() as u64
+        ));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("config.json"),
+            r#"{"pos":0.5,"edge":"top","weather_place":"潞州区","weather_lat":36.1954,"weather_lon":113.1163}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&dir);
+        assert!(!cfg.weather_manual);
+        assert_eq!(cfg.weather_place, None);
+        assert_eq!(cfg.weather_lat, None);
+        assert_eq!(cfg.weather_lon, None);
+
+        fs::write(
+            dir.join("config.json"),
+            r#"{"pos":0.5,"edge":"top","weather_manual":true,"weather_place":"上党区","weather_lat":36.12,"weather_lon":113.08}"#,
+        )
+        .unwrap();
+        let cfg2 = Config::load(&dir);
+        assert!(cfg2.weather_manual);
+        assert_eq!(cfg2.weather_place.as_deref(), Some("上党区"));
+        assert_eq!(cfg2.weather_lat, Some(36.12));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

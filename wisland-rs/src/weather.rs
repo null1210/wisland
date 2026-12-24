@@ -1,4 +1,5 @@
-//! 收起态时钟右侧的天气：IP 定位（或本地配置坐标）→ 区县反查 → Open-Meteo 当前天气。
+//! 收起态时钟右侧的天气：Windows 系统定位（Wi-Fi 级精度优先）→ IP 定位兜底 → 区县反查 → Open-Meteo 当前天气。
+//! 只有显式 `weather_manual = true` 时才使用配置里的固定坐标/地名；默认每次刷新都重新定位，跟随真实位置移动。
 //! 免费接口、无需 Key；放在后台线程，失败时定期重试，不阻塞首帧。
 
 use serde_json::Value;
@@ -7,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
-const REFRESH_SECS: u64 = 900;
+const REFRESH_SECS: u64 = 600;
 const RETRY_SECS: u64 = 45;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -98,9 +99,24 @@ fn fetch(
     lon_cfg: Option<f64>,
     place_hint: Option<&str>,
 ) -> Result<WeatherSnapshot, ()> {
-    let (lat, lon) = match (lat_cfg, lon_cfg) {
-        (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() => (lat, lon),
-        _ => ip_location(agent)?,
+    // 定位优先级：手动指定（仅 weather_manual=true 时由 main 传入）→ Windows 系统定位（Wi-Fi 精度百米级）→ IP 定位兜底。
+    // 不再只看运营商 IP 的省市级粗略位置（移动宽带 IP 常被误判到太原或长治市中心潞州区）。
+    let (lat, lon, source_desc, acc_str) = match (lat_cfg, lon_cfg) {
+        (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() => {
+            (lat, lon, "手动指定".to_string(), "-".to_string())
+        }
+        _ => match windows_location() {
+            Some((la, lo, acc, src)) => (
+                la,
+                lo,
+                src,
+                format!("{acc:.0}m"),
+            ),
+            None => {
+                let (la, lo) = ip_location(agent)?;
+                (la, lo, "IP兜底".to_string(), "粗略".to_string())
+            }
+        },
     };
     let place = match place_hint.filter(|s| !s.trim().is_empty()) {
         Some(p) => p.trim().to_string(),
@@ -117,12 +133,89 @@ fn fetch(
         .get("temperature_2m")
         .and_then(|v| v.as_f64())
         .map(|v| v as f32);
+    crate::wisland_log(&format!(
+        "天气定位: 来源={source_desc} 坐标={lat:.4},{lon:.4} 精度={acc_str} 地点={place} 天气={desc}"
+    ));
     Ok(WeatherSnapshot {
         place,
         desc,
         code,
         temp_c,
     })
+}
+
+/// Windows 系统定位（WinRT Geolocator）：有 Wi-Fi 时走 Wi-Fi 定位（实测误差约百米级），
+/// 无 Wi-Fi 时退到系统 IP 位置（微软库对中国运营商定位通常比国外 IP 库准）。外层加超时保护，绝不卡死天气线程。
+fn windows_location() -> Option<(f64, f64, f64, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::Builder::new()
+        .name("wisland-geolocator".into())
+        .spawn(move || {
+            let _ = tx.send(windows_location_inner());
+        })
+        .ok()?;
+    rx.recv_timeout(Duration::from_secs(11)).ok().flatten()
+}
+
+fn windows_location_inner() -> Option<(f64, f64, f64, String)> {
+    use std::future::IntoFuture;
+    use windows::Devices::Geolocation::{
+        GeolocationAccessStatus, Geolocator, PositionAccuracy, PositionSource,
+    };
+    use windows::Foundation::{PropertyValue, TimeSpan};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::Interface;
+
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let access = pollster::block_on(Geolocator::RequestAccessAsync().ok()?.into_future()).ok()?;
+    if access != GeolocationAccessStatus::Allowed {
+        crate::wisland_log("天气定位: Windows 位置访问未允许（退到 IP 兜底）");
+        return None;
+    }
+    let geo = Geolocator::new().ok()?;
+    let _ = geo.SetDesiredAccuracy(PositionAccuracy::Default);
+    if let Ok(pv) = PropertyValue::CreateUInt32(500) {
+        if let Ok(r) = pv.cast::<windows::Foundation::IReference<u32>>() {
+            let _ = geo.SetDesiredAccuracyInMeters(&r);
+        }
+    }
+    // 最多接受 10 分钟内的缓存位置并限制 8s 等待，防止拿到几小时前在别的区县的旧缓存
+    let pos = geo
+        .GetGeopositionAsyncWithAgeAndTimeout(
+            TimeSpan { Duration: 10 * 60 * 10_000_000 },
+            TimeSpan { Duration: 8 * 10_000_000 },
+        )
+        .ok()
+        .and_then(|op| pollster::block_on(op.into_future()).ok())
+        .or_else(|| {
+            geo.GetGeopositionAsync()
+                .ok()
+                .and_then(|op| pollster::block_on(op.into_future()).ok())
+        })?;
+    let c = pos.Coordinate().ok()?;
+    let lat = c.Latitude().ok()?;
+    let lon = c.Longitude().ok()?;
+    let acc = c.Accuracy().unwrap_or(2000.0);
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    if lat.abs() < 0.01 && lon.abs() < 0.01 {
+        return None;
+    }
+    // 精度特别离谱（>150km）时宁可不用
+    if acc.is_finite() && acc > 150_000.0 {
+        return None;
+    }
+    let src_name = match c.PositionSource().ok() {
+        Some(s) if s == PositionSource::WiFi => "Wi-Fi",
+        Some(s) if s == PositionSource::Satellite => "GNSS",
+        Some(s) if s == PositionSource::Cellular => "基站",
+        Some(s) if s == PositionSource::IPAddress => "系统IP",
+        _ => "系统",
+    };
+    Some((lat, lon, acc, format!("Windows/{src_name}")))
 }
 
 fn demo_snapshot() -> Option<WeatherSnapshot> {
@@ -289,8 +382,13 @@ mod tests {
             .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .build();
+        let win = windows_location();
+        eprintln!("windows_location: {:?}", win);
+        assert!(win.is_some(), "本机 Windows 定位应可用");
         let s = fetch(&agent, None, None, None).expect("live weather");
-        eprintln!("weather live: {} {}", s.place, s.desc);
+        eprintln!("weather live: {} {} code={} temp={:?}", s.place, s.desc, s.code, s.temp_c);
         assert!(!s.place.is_empty() && !s.desc.is_empty());
+        // 用户当前在长治市上党区苏店：自动定位应落到长治市辖区，而不是固定写死的潞州区或外市
+        assert_ne!(s.place, "当前位置");
     }
 }

@@ -161,6 +161,7 @@ try {
 Set fso = CreateObject("Scripting.FileSystemObject")
 dir = fso.GetParentFolderName(WScript.ScriptFullName)
 Set ws = CreateObject("WScript.Shell")
+ws.Environment("PROCESS")("WISLAND_RS_DATA") = dir & "\data"
 ws.CurrentDirectory = dir
 exe = dir & "\wisland-rs.exe"
 If Not fso.FileExists(exe) Then
