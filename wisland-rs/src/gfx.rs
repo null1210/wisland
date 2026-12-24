@@ -1248,9 +1248,15 @@ let br = clamp(u.fx_time.y, 0.0, 1.0);
             let pyi = i32(floor(lp.y));
             if (bk >= 0 && bk < 20) {
                 let on = ((710445u >> u32(bk)) & 1u) == 1u;
-                if (on && pyi >= 17 && pyi < 43) {
+                // 条码高度随主票高度缩放并在上下内框之间居中：
+                // 64px 票高时为 17..43（底点 45..47），50px 扁票时为 13..33（底点 35..37），不碰内框线
+                let bh_px = u.half.y * 2.0;
+                let bar_h = floor(bh_px * 0.40625);
+                let bar_top = floor((bh_px - bar_h) * 0.5) - 2.0;
+                let dot_top = bar_top + bar_h + 2.0;
+                if (on && f32(pyi) >= bar_top && f32(pyi) < bar_top + bar_h) {
                     col = dark;
-                } else if (pyi >= 45 && pyi < 47 && (bk & 1) == 0 && (((710445u >> u32(bk)) & 1u) == 1u || ((710445u >> u32(bk + 1)) & 1u) == 1u)) {
+                } else if (f32(pyi) >= dot_top && f32(pyi) < dot_top + 2.0 && (bk & 1) == 0 && (((710445u >> u32(bk)) & 1u) == 1u || ((710445u >> u32(bk + 1)) & 1u) == 1u)) {
                     col = tear_ink;
                 }
             }

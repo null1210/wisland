@@ -15,13 +15,13 @@ pub const WIN_H: f32 = 680.0;
 pub const COMPACT_W: f32 = 190.0;
 /// Create 主题收起空闲态右侧主岛宽度（不含天气特效让位）：比通用胶囊更紧凑。
 const COMPACT_W_CREATE: f32 = 180.0;
-pub const COMPACT_H: f32 = 64.0;
+pub const COMPACT_H: f32 = 50.0;
 const MSG_COMPACT_W: f32 = 348.0;
 const MSG_DETAIL_H: f32 = 112.0;
 /// 多微信号时叠在消息上方的一行账号名（与消息预览行同高）
 const ACCOUNT_ROW_H: f32 = 36.0;
 /// 收起态车票存根式时间块：与灵动岛同厚，左侧为像素圆角紫铜存根联。
-/// 紧凑态 56 宽 × 48 高（近方存根联），主票 136 宽，整票约 192×48 的横式车票比例。
+/// 紧凑态 56 宽 × 50 高（扁方存根联），Create 空闲主票 180 宽，整票约 236×50 的扁横车票比例。
 const STUB_W: f32 = 56.0;
 const STUB_H_SIDE: f32 = 46.0;
 /// 车票存根与窗口边缘保留的安全边距（与 split_clock_rect 的 3px 判定一致）
@@ -57,7 +57,6 @@ const PANEL_X: f32 = (WIN_W - PANEL_W) * 0.5;
 const PANEL_PREF_H: f32 = 252.0;
 pub const HOME_PANEL_H: f32 = PAD + PANEL_PREF_H + CONTENT_GAP + NAV_H + (PAD - 2.0);
 /// 主页原内容按 196 内容高排版；统一到 252 后整体上移 28px，在内容区垂直居中。
-const HOME_LAYOUT_SHIFT: f32 = -28.0;
 
 /// 把灵动岛视觉中点夹紧在窗口内，保证主岛 + 存根整体完整可见。
 fn clamp_island_mid(along: f32, total: f32, win: f32) -> f32 {
@@ -322,21 +321,81 @@ pub enum CompactView {
     Music,
 }
 
-// 旧版主页媒体卡：200×156，位于内容区左侧并垂直居中（内容顶 430 → 450）
-const HOME_MEDIA_X: f32 = 142.0;
-const HOME_MEDIA_Y: f32 = 450.0;
+// ── 主页三栏统一网格：媒体卡 200 + 间距 12 + 歌词卡 256 + 间距 12 + 快捷列 136 = 616（内容区全宽），三栏同顶同底 ──
+const HOME_COL_GAP: f32 = 12.0;
 const HOME_MEDIA_W: f32 = 200.0;
-const HOME_MEDIA_H: f32 = 156.0;
-const HOME_SEEK_X: f32 = HOME_MEDIA_X + 10.0;
-const HOME_SEEK_W: f32 = HOME_MEDIA_W - 20.0;
 
-fn home_media_rect() -> Rect {
-    Rect::new(HOME_MEDIA_X, HOME_MEDIA_Y, HOME_MEDIA_W, HOME_MEDIA_H)
+#[derive(Clone, Copy)]
+struct HomeGrid {
+    media_card: Rect,
+    lyric_card: Rect,
+    quick: [Rect; 3],
+    cover_box: Rect,
+    seek_bar: Rect,
+    seek_hit: Rect,
+    btn_prev: Rect,
+    btn_play: Rect,
+    btn_next: Rect,
+    lyric_view: Rect,
 }
 
-/// 主页进度条点击换算（x 为窗口本地逻辑坐标）
+fn home_base_panel() -> Rect {
+    Rect::new(PANEL_X, WIN_H - HOME_PANEL_H, PANEL_W, HOME_PANEL_H)
+}
+
+fn home_grid(panel: Rect) -> HomeGrid {
+    let c = content_rect(panel);
+    let media_card = Rect::new(c.x, c.y, HOME_MEDIA_W, c.h);
+    let lyric_x = (media_card.x + media_card.w) + HOME_COL_GAP;
+    let lyric_card = Rect::new(lyric_x, c.y, HOME_LYRIC_W, c.h);
+    let quick_x = (lyric_card.x + lyric_card.w) + HOME_COL_GAP;
+    let quick_w = ((c.x + c.w) - quick_x).max(96.0);
+    let qh = ((c.h - 2.0 * HOME_COL_GAP) / 3.0).floor(); // (252 - 24)/3 = 76
+    let quick_h_total = qh * 3.0 + HOME_COL_GAP * 2.0;
+    let quick_y0 = c.y + ((c.h - quick_h_total) * 0.5).floor();
+    let quick = std::array::from_fn(|i| {
+        Rect::new(quick_x, quick_y0 + i as f32 * (qh + HOME_COL_GAP), quick_w, qh)
+    });
+    let cover_box = Rect::new((media_card.cx() - 36.0).round(), media_card.y + 16.0, 72.0, 72.0);
+    let seek_bar = Rect::new(
+        media_card.x + 16.0,
+        media_card.y + 140.0,
+        HOME_MEDIA_W - 32.0,
+        12.0,
+    );
+    let seek_hit = Rect::new(seek_bar.x - 4.0, seek_bar.y - 8.0, seek_bar.w + 8.0, seek_bar.h + 16.0);
+    let btn_cy = media_card.y + 218.0;
+    let btn_prev = Rect::new(media_card.cx() - 68.0, btn_cy - 18.0, 36.0, 36.0);
+    let btn_play = Rect::new(media_card.cx() - 22.0, btn_cy - 22.0, 44.0, 44.0);
+    let btn_next = Rect::new(media_card.cx() + 32.0, btn_cy - 18.0, 36.0, 36.0);
+    let lyric_view = Rect::new(
+        lyric_card.x + 8.0,
+        lyric_card.y + 12.0,
+        lyric_card.w - 16.0,
+        lyric_card.h - 24.0,
+    );
+    HomeGrid {
+        media_card,
+        lyric_card,
+        quick,
+        cover_box,
+        seek_bar,
+        seek_hit,
+        btn_prev,
+        btn_play,
+        btn_next,
+        lyric_view,
+    }
+}
+
+fn home_media_rect() -> Rect {
+    home_grid(home_base_panel()).media_card
+}
+
+/// 主页进度条点击换算（x 为窗口本地逻辑坐标，已扣除 content_offset().0）
 pub fn seek_fraction(lx: f32) -> f64 {
-    ((lx - HOME_SEEK_X) / HOME_SEEK_W).clamp(0.0, 1.0) as f64
+    let s = home_grid(home_base_panel()).seek_bar;
+    ((lx - s.x) / s.w).clamp(0.0, 1.0) as f64
 }
 
 // ─────────────── 底部导航栏：旧版 NavBar 同款图标 + 展开文字 ───────────────
@@ -348,11 +407,13 @@ const NAV_TABS: [(Page, &str, &str); 5] = [
     (Page::Settings, "\u{E713}", "设置"),
 ];
 const NAV_Y: f32 = WIN_H - 10.0 - NAV_H; // 634：贴面板底部，与页面高度无关
-const NAV_ICON_W: f32 = 34.0;
-const NAV_GAP: f32 = 16.0;
-/// 底部导航栏左侧的截图 / 录制快捷按钮（落在导航胶囊与第一个导航项之间的留白里）。
+/// 5 个 Tab 固定等宽槽：槽位不随选中项横向跑动，全部显示图标+文字，统一内高 32。
+const NAV_SLOT_W: f32 = 86.0;
+const NAV_SLOT_GAP: f32 = 8.0;
+const NAV_INNER_H: f32 = NAV_H - 4.0; // 32：槽盒与快捷键盒同一内高，居中于 36 热区
+/// 底部导航栏左侧的截图 / 录制快捷按钮（锚定在深色底栏左内缘，与右侧槽盒同高）。
 const NAV_SHORTCUT_W: f32 = 64.0;
-const NAV_SHORTCUT_H: f32 = 30.0;
+const NAV_SHORTCUT_H: f32 = NAV_INNER_H;
 const NAV_SHORTCUT_GAP: f32 = 6.0;
 const NAV_SHORTCUT_INSET: f32 = 8.0;
 /// 悬停切页使用 0ms 定时器：进入导航图标的当帧排入，到期即执行。
@@ -368,18 +429,18 @@ fn page_index(page: Page) -> usize {
     }
 }
 
-/// 当前项展开宽度 = 图标宽 + 文字宽 + 46（旧版 nav.py 的 full_w）。
-fn nav_full_w(index: usize) -> f32 {
-    NAV_ICON_W + estimate_text_width(NAV_TABS[index].2, 12.5) + 46.0
-}
-
-fn nav_rects_from(widths: &[f32; 5]) -> [Rect; 5] {
-    let total: f32 = widths.iter().sum::<f32>() + NAV_GAP * (NAV_TABS.len() as f32 - 1.0);
-    let mut x = PANEL_X + (PANEL_W - total) * 0.5;
+/// 固定等宽 5 槽：紧贴底栏右内缘（右内边距 8 与左侧快捷键左内边距 8 对称），消除右侧大片空白与切页位移。
+fn nav_slot_rects() -> [Rect; 5] {
+    let right_inner = PANEL_X + PAD - 4.0 + (PANEL_W - 2.0 * (PAD - 4.0)) - NAV_SHORTCUT_INSET;
+    let total_w = NAV_TABS.len() as f32 * NAV_SLOT_W + (NAV_TABS.len() as f32 - 1.0) * NAV_SLOT_GAP;
+    let x0 = (right_inner - total_w).round();
     std::array::from_fn(|i| {
-        let r = Rect::new(x, NAV_Y, widths[i].max(NAV_ICON_W * 0.7), NAV_H);
-        x += r.w + NAV_GAP;
-        r
+        Rect::new(
+            x0 + i as f32 * (NAV_SLOT_W + NAV_SLOT_GAP),
+            NAV_Y,
+            NAV_SLOT_W,
+            NAV_H,
+        )
     })
 }
 
@@ -1073,12 +1134,9 @@ const WEATHER_INFO_PAD: f32 = 16.0;
 const MUSIC_FONT: f32 = 13.0;
 const MUSIC_TEXT_PAD: f32 = 24.0;
 
-// 主页展开态中部歌词区：夹在左侧媒体卡（342 结束）与右侧操作格（608 开始）之间
-const HOME_LYRIC_X: f32 = 354.0;
-const HOME_LYRIC_Y: f32 = 442.0;
-const HOME_LYRIC_W: f32 = 244.0;
-const HOME_LYRIC_H: f32 = 166.0;
-const HOME_LYRIC_TEXT_W: f32 = HOME_LYRIC_W - 14.0;
+// 主页展开态中部歌词卡：位于三栏中段（与左右各留 12 间距），卡内再留 8px 边框与 6px 文字边距
+const HOME_LYRIC_W: f32 = 256.0;
+const HOME_LYRIC_TEXT_W: f32 = HOME_LYRIC_W - 28.0;
 const HOME_LYRIC_ANCHOR_FRAC: f32 = 0.47;
 const HOME_LYRIC_FONT: f32 = 14.5;
 const HOME_LYRIC_LINE_H: f32 = 20.5;
@@ -1475,11 +1533,15 @@ impl Ui {
             (COMPACT_W, COMPACT_H)
         };
         let (glass_k, compact_a, content_a) = if pinned { (1.0, 0.0, 1.0) } else { (0.0, 1.0, 0.0) };
-        let home_full = nav_full_w(0);
-        let nav_w: [Spring; 5] =
-            std::array::from_fn(|i| Spring::new(if i == 0 { home_full } else { NAV_ICON_W }, 700.0, 0.62));
-        let init_widths = [home_full, NAV_ICON_W, NAV_ICON_W, NAV_ICON_W, NAV_ICON_W];
-        let init_rects = nav_rects_from(&init_widths);
+        // 实机验收用初始页开关（仅显式设置 WISLAND_QA_PAGE=0..4 时生效，正常启动恒为主页）
+        let init_page = std::env::var("WISLAND_QA_PAGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| NAV_TABS.get(i).map(|t| t.0))
+            .unwrap_or(Page::Home);
+        let init_idx = page_index(init_page);
+        let nav_w: [Spring; 5] = std::array::from_fn(|_| Spring::new(NAV_SLOT_W, 700.0, 0.62));
+        let init_rects = nav_slot_rects();
         Self {
             sw: Spring::new(sw, 950.0, 0.80),
             sh: Spring::new(sh, 760.0, 0.82),
@@ -1497,8 +1559,8 @@ impl Ui {
             box_open: Spring::new(0.0, 520.0, 0.72),
             page_t: Spring::new(1.0, 520.0, 0.95),
             nav_w,
-            nav_pill_x: Spring::new(init_rects[0].x, 1000.0, 0.70),
-            nav_pill_w: Spring::new(init_rects[0].w, 1000.0, 0.70),
+            nav_pill_x: Spring::new(init_rects[init_idx].x, 1000.0, 0.70),
+            nav_pill_w: Spring::new(init_rects[init_idx].w, 1000.0, 0.70),
             nav_bounce: std::array::from_fn(|_| Spring::new(0.0, 340.0, 0.34)),
             nav_hover_amt: std::array::from_fn(|_| Spring::new(0.0, 400.0, 1.0)),
             nav_hover_idx: None,
@@ -1578,7 +1640,7 @@ impl Ui {
             stash_box_active: false,
             stash_count: 0,
             stash_has_items: false,
-            page: Page::Home,
+            page: init_page,
             hover_action: None,
             hits: Vec::new(),
             cursor: None,
@@ -1636,7 +1698,7 @@ impl Ui {
     /// 主页媒体区在当前窗口中的实际矩形（用于封面悬停弹簧）。
     pub fn home_media_rect_actual(&self) -> Rect {
         let (dx, dy) = self.content_offset();
-        home_media_rect().shift(dx, dy + HOME_LAYOUT_SHIFT)
+        home_media_rect().shift(dx, dy)
     }
 
     /// 本体几何：综合边吸附、回弹挤压、展开时的沿边夹紧与自由拖动。
@@ -1784,31 +1846,21 @@ impl Ui {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
-    /// 静止状态的导航项矩形（悬停判定 / 点击 / 胶囊目标都用它，避免宽度动画时目标在光标下漂移）
+    /// 静止状态的导航项矩形：5 个固定等宽槽，悬停判定与实际绘制完全一致、绝不漂移。
     fn nav_settled_rects(&self) -> [Rect; 5] {
-        let active = page_index(self.page);
-        let widths: [f32; 5] = std::array::from_fn(|i| {
-            if i == active {
-                nav_full_w(i)
-            } else {
-                NAV_ICON_W
-            }
-        });
-        nav_rects_from(&widths)
+        nav_slot_rects()
     }
 
     fn nav_paint_rects(&self) -> [Rect; 5] {
-        let widths: [f32; 5] = std::array::from_fn(|i| self.nav_w[i].x.max(NAV_ICON_W * 0.7));
-        nav_rects_from(&widths)
+        nav_slot_rects()
     }
 
     fn snap_nav_layout(&mut self) {
         let active = page_index(self.page);
         for i in 0..NAV_TABS.len() {
-            let target = if i == active { nav_full_w(i) } else { NAV_ICON_W };
-            self.nav_w[i].x = target;
+            self.nav_w[i].x = NAV_SLOT_W;
             self.nav_w[i].v = 0.0;
-            self.nav_w[i].target = target;
+            self.nav_w[i].target = NAV_SLOT_W;
         }
         let r = self.nav_settled_rects()[active];
         self.nav_pill_x.x = r.x;
@@ -1919,11 +1971,9 @@ impl Ui {
             self.page_t.x = 0.0;
             self.page_t.v = 0.0;
             self.page_t.to(1.0, 580.0, 0.48);
-            // 旧版导航：选中项展开成「图标 + 文字」，其它项收成图标，宽度果冻过冲
-            let active = page_index(page);
+            // 固定等宽槽：切页不再改变槽宽，仅选中黄铜胶囊在槽位间滑动
             for i in 0..NAV_TABS.len() {
-                let target = if i == active { nav_full_w(i) } else { NAV_ICON_W };
-                self.nav_w[i].to(target, 700.0, 0.62);
+                self.nav_w[i].to(NAV_SLOT_W, 700.0, 0.62);
             }
             // 页面高度自适应：展开态直接平滑长高 / 收矮
             if self.expanded_target && self.perp_started {
@@ -3516,22 +3566,22 @@ impl Ui {
                 let max_w = (body.w - 20.0 - self.weather_fx_avoid()).max(24.0);
                 let safe_w = (body.w - 96.0 - self.weather_fx_avoid()).max(32.0);
                 let cy_text = if (body.h - base_row.h).abs() < 6.0 { body.cy() } else { base_cy };
-                let mut wsize = 13.0f32;
+                let mut wsize = 12.5f32;
                 while wsize > 8.5 && estimate_text_width(&weather, wsize) > safe_w {
                     wsize -= 0.5;
                 }
-                let mut dsize = 11.0f32;
+                let mut dsize = 10.5f32;
                 while dsize > 8.0 && estimate_text_width(&date, dsize) > safe_w {
                     dsize -= 0.5;
                 }
-                p.text(weather, text_cx, (cy_text - 19.0).round(), wsize, 17.0, true, CR_INK, max_w, 1);
-                p.text(date, text_cx, (cy_text + 2.0).round(), dsize, 14.0, false, CR_INK3, max_w, 1);
+                p.text(weather, text_cx, (cy_text - 16.0).round(), wsize, 16.0, true, CR_INK, max_w, 1);
+                p.text(date, text_cx, (cy_text + 2.0).round(), dsize, 13.0, false, CR_INK3, max_w, 1);
                 if self.stash_count > 0 {
-                    // 暂存架有内容：黄铜小方灯放在检票孔下方空白处（避开正文）
+                    // 暂存架有内容：黄铜小方灯放在检票孔下方空白处（避开正文与扁票下内框）
                     p.rect(
                         Rect::new(
                             (body.x + body.w - 20.5).round(),
-                            (cy_text + 12.0).round(),
+                            (cy_text + 10.0).round(),
                             5.0,
                             5.0,
                         ),
@@ -5056,24 +5106,22 @@ fn paint_compact_music(
         let closing = !self.expanded_target;
         let item_rs = nav_px_item_rects(&self.nav_px_pos, closing, base_bar_cx, &rects, &shortcuts, &contain);
 
-        // ── 选中胶囊：激活项进入落位段（第 5~6 帧）后压在其脚下，位置按 2px 网格步进 ──
+        // ── 选中胶囊：固定等宽槽间滑动，统一内高 32、与未选中槽盒同宽同高 ──
         let active_tab = page_index(self.page);
         if self.nav_px_pos[active_tab] >= 5 && bg_pairs >= NAV_PX_BG_PAIRS / 2 {
-            let px = ((self.nav_pill_x.x + 1.0) / 2.0).round() * 2.0;
-            let pw = (((self.nav_pill_w.x - 2.0).max(NAV_ICON_W * 0.8)) / 2.0).round() * 2.0;
-            let pill = Rect::new(px, (NAV_Y + 1.0).round(), pw, (NAV_H - 2.0).round());
+            let px = self.nav_pill_x.x.round();
+            let pw = self.nav_pill_w.x.round().clamp(NAV_SLOT_W * 0.6, NAV_SLOT_W + 6.0);
+            let pill = Rect::new(
+                px,
+                (NAV_Y + (NAV_H - NAV_INNER_H) * 0.5).round(),
+                pw,
+                NAV_INNER_H,
+            );
             let mut pp = p.sub(layer_a);
             {
                 pp.px_box(pill, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
-                if self.nav_px_pos[active_tab] >= NAV_PX_MAX && pill.w > 34.0 {
-                    pp.hatch(
-                        (pill.x + pill.w - 25.0).round(),
-                        pill.cy().round(),
-                        3,
-                        5.0,
-                        8.0,
-                        CR_BRASS_DEEP,
-                    );
+                if self.nav_px_pos[active_tab] >= NAV_PX_MAX {
+                    pp.hatch(pill.x + 6.0, pill.y + pill.h - 9.0, 1, 5.0, 8.0, CR_BRASS_DEEP);
                 }
             }
         }
@@ -5185,15 +5233,20 @@ fn paint_compact_music(
                     }
                 };
                 np.rect_border(r, fill, 0.0, bd, 1.0);
-            } else { if !active {
-                // 第 5~6 帧：落位微跳，悬停高亮改为干脆的实心块出现（不做透明度渐变）
-                let hov = self.nav_hover_amt[i].x > 0.5;
-                if hov {
-                    {
-                        np.px_box(r, CR_SLATE_LIGHT, CR_SLATE_HI, CR_SLATE_DK, CR_OUTLINE);
-                    }
+            } else {
+                // 第 5~6 帧落位：未选中项也画统一高度与宽度的板岩槽盒（不再裸图标漂浮），选中项由黄铜胶囊承载
+                if !active {
+                    let hov = self.nav_hover_amt[i].x > 0.5;
+                    let sr = Rect::new(
+                        r.x.round(),
+                        (NAV_Y + (NAV_H - NAV_INNER_H) * 0.5).round(),
+                        r.w.round(),
+                        NAV_INNER_H,
+                    );
+                    let face = if hov { CR_SLATE_HI } else { CR_SLATE_LIGHT };
+                    np.px_box(sr, face, CR_SLATE_HI, CR_SLATE_DK, CR_OUTLINE);
                 }
-            } } }
+            } }
 
             if p_step >= 2 {
                 let bounce = if p_step >= NAV_PX_MAX {
@@ -5201,10 +5254,11 @@ fn paint_compact_music(
                 } else {
                     0.0
                 };
+                let reveal_t = (pose.text_lvl as f32 / 4.0).clamp(0.0, 1.0);
                 let icon_cx = if pose.block && pose.text_lvl == 0 {
                     r.cx().round()
                 } else {
-                    (r.x + NAV_ICON_W * 0.5).round()
+                    lerp(r.cx(), r.cx() - 15.0, reveal_t).round()
                 };
                 let icon_cy = (r.cy() + pose.icon_hop + (-6.0 * bounce).round()).round();
                 // 字号固定 15（仅落位后悬停弹跳按 0.5 像素粒度量化），全程不触发字形重排
@@ -5215,37 +5269,23 @@ fn paint_compact_music(
                 } else {
                     15.0
                 } };
-                let icon_col = if pose.block || p_step == 5 {
-                    if active {
-                        { CR_INK }
-                    } else {
-                        CR_CREAM
-                    }
-                } else {
-                    if active {
-                        CR_INK
-                    } else {
-                        CR_PAPER_LIGHT
-                    }
-                };
+                let icon_col = if active { CR_INK } else { CR_CREAM };
                 np.icon(glyph, icon_cx, icon_cy, fs, icon_col);
 
-                // 文字：固定 max_w、纯 8px 像素块裁剪揭开，零省略号、零重排
-                if active && pose.text_lvl > 0 {
+                // 全部 Tab 常驻文字：固定 max_w、按 8px 像素块揭开，图标+文字成组居中于各自等宽槽
+                if pose.text_lvl > 0 {
                     let full_max_w = estimate_text_width(label, 12.5) + 8.0;
                     let clip_w = px_text_clip_w(pose.text_lvl, full_max_w);
                     if clip_w > 1.0 {
-                        let lx = (icon_cx + 13.0).round();
-                        let col = {
-                            CR_INK
-                        };
+                        let lx = (icon_cx + 12.0).round();
+                        let col = if active { CR_INK } else { CR_CREAM };
                         np.text_clipped(
                             label,
                             lx,
                             (r.cy() - 10.0).round(),
                             12.5,
                             20.0,
-                            true,
+                            active,
                             col,
                             full_max_w,
                             0,
@@ -5272,7 +5312,7 @@ fn paint_compact_music(
                 if let Some(col) = dot {
                     if p_step >= 4 {
                         np.rect(
-                            Rect::new((icon_cx + 7.0).round(), (r.y + 6.0).round(), 4.0, 4.0),
+                            Rect::new((r.x + r.w - 12.0).round(), (r.y + 6.0).round(), 4.0, 4.0),
                             col,
                             0.0,
                         );
@@ -5314,12 +5354,7 @@ fn paint_compact_music(
         if page_alpha <= 0.005 {
             return;
         }
-        let page_dy = (1.0 - raw_pt) * 12.0
-            + if self.page == Page::Home {
-                HOME_LAYOUT_SHIFT
-            } else {
-                0.0
-            };
+        let page_dy = (1.0 - raw_pt) * 12.0;
         let mut pp = Painter {
             shapes: &mut *p.shapes,
             images: &mut *p.images,
@@ -5353,61 +5388,62 @@ fn paint_home(
         lyrics: Option<&Lyrics>,
         cover: Option<&CoverData>,
     ) {
-        let _ = (panel, downloads, lyrics);
-        let media_r = home_media_rect();
+        let _ = downloads;
+        let g = home_grid(panel);
         let hov = self.media_hover.x.clamp(0.0, 1.2);
         let has_media = media.has_session && !media.title.is_empty();
 
-        // ── 左侧：透明媒体区（旧版 MediaCard：无卡片底，封面 + 压在下沿的标题 + 进度条 + 控制键）──
-        let cs = 58.0 * (1.0 + 0.07 * hov);
-        let ccx = media_r.cx();
-        // 旧版 CoverTitle：widget 顶 6（卡片上边距）+ 内部 4px，封面中心 39；悬停上浮 2.5
-        let ccy = media_r.y + 39.0 - 2.5 * hov;
-        let cr = Rect::new(ccx - cs * 0.5, ccy - cs * 0.5, cs, cs);
-        // 封面主色柔光（悬停时扩散更开）；Create 主题禁用光晕，改为单块硬边平涂投影
-        
-        {
-            if has_media && cover.is_some() {
-                p.rect(
-                    Rect::new(cr.x + 4.0, cr.y + 4.0, cr.w, cr.h),
-                    CR_COPPER_DARK,
-                    4.0,
-                );
-            }
-            if has_media && cover.is_some() {
-                p.cover(cr, 0.0, 1.0);
-                p.rect_border(cr, [0, 0, 0, 0], 0.0, CR_OUTLINE, 2.0);
-            } else {
-                p.px_inset(cr, CR_PAPER_LIGHT);
-                draw_note(p, cr.cx(), cr.cy(), 22.0, CR_INK2);
-            }
+        // ── 左栏：媒体卡（卡片容器 + 封面框 + 标题/歌手 + 单次绘制的刻槽进度条 + 同排三键 |◀ ▶ ▶|）──
+        p.card_rect(g.media_card, false, 0.0);
+        p.px_raw(
+            Rect::new(g.media_card.cx() - 12.0, g.media_card.y + 6.0, 24.0, 3.0),
+            CR_BRASS,
+        );
+
+        let cs = (72.0 + (2.0 * hov).round() * 2.0).round();
+        let ccx = g.media_card.cx().round();
+        let ccy = (g.cover_box.cy() - 2.0 * hov.round()).round();
+        let cr = Rect::new((ccx - cs * 0.5).round(), (ccy - cs * 0.5).round(), cs, cs);
+        p.px_box(cr.inflate(2.0), CR_PARCH_SH, CR_CREAM, CR_PARCH_DK, CR_OUTLINE);
+        if has_media && cover.is_some() {
+            p.cover(cr, 0.0, 1.0);
+        } else {
+            p.px_inset(cr, CR_PARCH_SH);
+            draw_px_note(p, cr.cx(), cr.cy(), CR_COPPER);
         }
-        // 标题压在封面下沿（旧版 CoverTitle 的位置），先画一层柔和阴影保证可读
-        let title = if has_media {
-            if media.artist.is_empty() {
-                media.title.clone()
-            } else {
-                format!("{} · {}", media.title, media.artist)
-            }
+
+        let raw_title = if has_media {
+            media.title.clone()
         } else {
             "未在播放".to_string()
         };
-        let title_y = {
-            // Create：标题落在封面下方的羊皮纸上，固定炭墨字，避免奶油字压羊皮纸不可读
-            cr.y + cr.h + 2.0
-        };
-        {
-            p.text(title, ccx, title_y, 12.5, 20.0, true, CR_INK, 184.0, 1);
+        let title_txt = truncate_to_width(&raw_title, 13.0, g.media_card.w - 22.0);
+        p.text(
+            title_txt,
+            ccx,
+            g.media_card.y + 96.0,
+            13.0,
+            18.0,
+            true,
+            CR_INK,
+            g.media_card.w - 20.0,
+            1,
+        );
+        if has_media && !media.artist.is_empty() {
+            let artist_txt = truncate_to_width(&media.artist, 11.0, g.media_card.w - 24.0);
+            p.text(
+                artist_txt,
+                ccx,
+                g.media_card.y + 115.0,
+                11.0,
+                15.0,
+                false,
+                CR_INK2,
+                g.media_card.w - 20.0,
+                1,
+            );
         }
 
-        // 进度条 + 时间（旧版 Progress：轨道中心 y=550、高 4~7；悬停加粗）
-        let bar_y = media_r.y + 100.0;
-        let track = Rect::new(HOME_SEEK_X, bar_y - (4.0 + 2.0 * hov) * 0.5, HOME_SEEK_W, 4.0 + 2.0 * hov);
-        {
-            let track_px = Rect::new(HOME_SEEK_X, (bar_y - 5.0).round(), HOME_SEEK_W, 10.0);
-            p.px_oct(track_px, 2.0, CR_OUTLINE);
-            p.px_oct(track_px.inflate(-2.0), 0.0, CR_PARCH_DK);
-        }
         let (pos, dur) = if has_media {
             (media.position_at(now), media.duration)
         } else {
@@ -5418,133 +5454,115 @@ fn paint_home(
         } else {
             0.0
         };
-        {
-            let track_px = Rect::new(HOME_SEEK_X, (bar_y - 5.0).round(), HOME_SEEK_W, 10.0);
-            p.px_meter_bar(track_px, frac, CR_BRASS, CR_BRASS_DEEP);
-            if dur > 0.0 {
-                let tx = ((HOME_SEEK_X + (HOME_SEEK_W - 4.0) * frac - 3.0) / 2.0).round() * 2.0;
-                p.px_box(
-                    Rect::new(tx, (bar_y - 5.0).round(), 8.0, 10.0),
-                    CR_BRASS,
-                    CR_BRASS_HI,
-                    CR_BRASS_DARK,
-                    CR_OUTLINE,
-                );
-            }
+        p.px_meter_bar(g.seek_bar, frac, CR_BRASS, CR_BRASS_DEEP);
+        if has_media && dur > 0.0 {
+            let kx = (g.seek_bar.x + 2.0 + (g.seek_bar.w - 4.0) * frac - 4.0)
+                .clamp(g.seek_bar.x, (g.seek_bar.x + g.seek_bar.w) - 8.0);
+            let kr = Rect::new(
+                (kx / 2.0).round() * 2.0,
+                (g.seek_bar.cy() - 7.0).round(),
+                8.0,
+                14.0,
+            );
+            p.px_box(kr, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
         }
         let fmt = |t: f64| {
             let s = t.max(0.0) as u64;
             format!("{:02}:{:02}", s / 60, s % 60)
         };
+        let time_y = g.seek_bar.y + 18.0;
         p.text(
             if has_media { fmt(pos) } else { "00:00".to_string() },
-            HOME_SEEK_X,
-            bar_y + 9.0,
+            g.seek_bar.x,
+            time_y,
             10.5,
-            12.5,
+            13.0,
             false,
-            TEXT3,
-            60.0,
+            CR_INK2,
+            64.0,
             0,
         );
         p.text(
             if has_media { fmt(dur) } else { "00:00".to_string() },
-            HOME_SEEK_X + HOME_SEEK_W,
-            bar_y + 9.0,
+            (g.seek_bar.x + g.seek_bar.w),
+            time_y,
             10.5,
-            12.5,
+            13.0,
             false,
-            TEXT3,
-            60.0,
+            CR_INK2,
+            64.0,
             2,
         );
-        p.hit(
-            Rect::new(HOME_SEEK_X - 4.0, bar_y - 8.0, HOME_SEEK_W + 8.0, 30.0),
-            Action::SeekZone,
-        );
+        p.hit(g.seek_hit, Action::SeekZone);
 
-        // 播放控制：上一首 34 / 播放 40 / 下一首 34，间距 8，水平居中（旧版布局中心 y=586）
-        let cy = media_r.y + 136.0;
-        let prev = Rect::new(180.0, cy - 17.0, 34.0, 34.0);
-        let play = Rect::new(222.0, cy - 20.0, 40.0, 40.0);
-        let next = Rect::new(270.0, cy - 17.0, 34.0, 34.0);
-        let ctrl_col = {
-            if has_media { CR_INK } else { with_a(CR_INK2, 150) }
-        };
-        let hover_bg = {
-            with_a(CR_COPPER_LIGHT, 52)
-        };
-        {
-            let prev_face = if p.hover == Some(Action::MediaPrev) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
-            p.px_box(prev, prev_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
-        }
-        draw_triangle(p, prev.cx() - 4.0, prev.cy(), 9.0, 11.0, -1, { CR_INK });
-        p.hit(prev, Action::MediaPrev);
-        let play_hov = if p.hover == Some(Action::MediaPlayPause) { 1.0 } else { 0.0 };
-        let pr = 20.0 + 1.2 * play_hov;
-        {
-            let play_fill = if has_media { CR_BRASS } else { CR_PARCH_SH };
-            p.px_box(
-                Rect::new(play.cx() - pr, play.cy() - pr, pr * 2.0, pr * 2.0),
-                play_fill,
-                if has_media { CR_BRASS_HI } else { CR_CREAM },
-                if has_media { CR_BRASS_DARK } else { CR_PARCH_DK },
-                CR_OUTLINE,
-            );
-        }
-        let play_icon = { CR_INK };
+        // 三键共享垂直中心线、互不重叠的热区；prev/next 带竖条符号不再与播放键混淆
+        let prev_face = if p.hover == Some(Action::MediaPrev) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
+        p.px_box(g.btn_prev, prev_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
+        draw_px_skip(p, g.btn_prev.cx(), g.btn_prev.cy(), -1, CR_INK);
+        p.hit(g.btn_prev, Action::MediaPrev);
+
+        let play_hov: f32 = if p.hover == Some(Action::MediaPlayPause) { 1.0 } else { 0.0 };
+        let pr = 22.0 + (play_hov * 2.0).round();
+        let prc = Rect::new(
+            (g.btn_play.cx() - pr).round(),
+            (g.btn_play.cy() - pr).round(),
+            pr * 2.0,
+            pr * 2.0,
+        );
+        let play_fill = if has_media { CR_BRASS } else { CR_PARCH_SH };
+        p.px_box(
+            prc,
+            play_fill,
+            if has_media { CR_BRASS_HI } else { CR_CREAM },
+            if has_media { CR_BRASS_DARK } else { CR_PARCH_DK },
+            CR_OUTLINE,
+        );
         if has_media && media.playing {
-            draw_pause(p, play.cx(), play.cy(), 3.2, 13.0, play_icon);
+            draw_px_pause(p, prc.cx(), prc.cy(), CR_INK);
         } else {
-            draw_triangle(p, play.cx() - 4.5, play.cy(), 10.5, 14.0, 1, play_icon);
+            draw_px_play(p, prc.cx(), prc.cy(), CR_INK);
         }
-        p.hit(play, Action::MediaPlayPause);
-        {
-            let next_face = if p.hover == Some(Action::MediaNext) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
-            p.px_box(next, next_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
-        }
-        draw_triangle(p, next.cx() - 4.5, next.cy(), 9.0, 11.0, 1, { CR_INK });
-        p.hit(next, Action::MediaNext);
+        p.hit(prc, Action::MediaPlayPause);
 
-        // ── 右侧：2×2 快捷操作（150×124，靠内容区右侧并垂直居中，旧版 Action 同款无底悬浮按钮）──
-        let gx = 608.0;
-        let gy = 466.0;
-        let cw = 71.0;
-        let ch = 58.0;
-        let gap = 8.0;
-        let tile = |i: usize, j: usize| Rect::new(gx + j as f32 * (cw + gap), gy + i as f32 * (ch + gap), cw, ch);
+        let next_face = if p.hover == Some(Action::MediaNext) { CR_BRASS_PALE } else { CR_PAPER_LIGHT };
+        p.px_box(g.btn_next, next_face, CR_CREAM, CR_PARCH_SH, CR_OUTLINE);
+        draw_px_skip(p, g.btn_next.cx(), g.btn_next.cy(), 1, CR_INK);
+        p.hit(g.btn_next, Action::MediaNext);
+
+        // ── 中栏：歌词卡片容器 + 平滑滚动歌词视口 ──
+        p.card_rect(g.lyric_card, false, 0.0);
+
+        // ── 右栏：三张同宽同高（136×76）快捷卡纵向等距铺满内容区高度，左图标徽章 + 右标题/状态 ──
         let pin_glyph = if self.pinned { "\u{E718}" } else { "\u{E77A}" };
-        action_tile(p, tile(0, 0), pin_glyph, "保持展开", Action::TogglePin, self.pinned);
-        action_tile(p, tile(1, 0), "\u{E80F}", "回原点", Action::GoHome, false);
-        // 右侧整高磁贴：天气动效开关（液态主题移除后不再放主题切换按钮）
-        let wt = Rect::new(tile(0, 1).x, gy, cw, ch * 2.0 + gap);
-        let whov = p.hover == Some(Action::ToggleWeatherFx);
-        p.card_rect(wt, whov, 6.0);
-        if self.weather_fx_enabled {
-            p.px_raw(Rect::new(wt.cx() - 9.0, wt.y + 5.0, 18.0, 3.0), CR_BRASS);
-        }
-        p.icon(
+        quick_action_card(
+            p,
+            g.quick[0],
+            pin_glyph,
+            "保持展开",
+            if self.pinned { "已开启" } else { "已关闭" },
+            Action::TogglePin,
+            Some(self.pinned),
+        );
+        quick_action_card(
+            p,
+            g.quick[1],
+            "\u{E80F}",
+            "回原点",
+            "收起回原位",
+            Action::GoHome,
+            None,
+        );
+        quick_action_card(
+            p,
+            g.quick[2],
             "\u{E753}",
-            wt.cx(),
-            wt.cy() - 11.0,
-            20.0,
-            if self.weather_fx_enabled { CR_COPPER } else { CR_INK },
-        );
-        p.text(
             "天气动效",
-            wt.cx(),
-            wt.cy() + 7.0,
-            11.5,
-            18.0,
-            self.weather_fx_enabled,
-            if self.weather_fx_enabled { CR_COPPER } else { CR_INK2 },
-            wt.w - 4.0,
-            1,
+            if self.weather_fx_enabled { "已开启" } else { "已关闭" },
+            Action::ToggleWeatherFx,
+            Some(self.weather_fx_enabled),
         );
-        p.hit(wt, Action::ToggleWeatherFx);
 
-        // ── 中部：随播放进度平滑滚动的歌词（填充左右两栏之间的空区）──
-        self.paint_home_lyrics(p, now, media, lyrics);
+        self.paint_home_lyrics(p, now, media, lyrics, g.lyric_view);
     }
 
     fn paint_home_lyrics(
@@ -5553,9 +5571,9 @@ fn paint_home(
         now: f64,
         media: &MediaSnapshot,
         lyrics: Option<&Lyrics>,
+        view: Rect,
     ) {
-        
-        let view = Rect::new(HOME_LYRIC_X, HOME_LYRIC_Y, HOME_LYRIC_W, HOME_LYRIC_H);
+
         let cx = view.cx();
         let has_media = media.has_session && !media.title.is_empty();
         let usable = if has_media && !self.home_lyr_rows.is_empty() {
@@ -5565,19 +5583,23 @@ fn paint_home(
         };
 
         let Some(l) = usable else {
-            let col = {
-                with_a(CR_INK2, 135)
-            };
-            draw_note(p, cx, view.cy() - 14.0, 17.0, col);
+            let badge = Rect::new(
+                (cx - 24.0).round(),
+                (view.cy() - 42.0).round(),
+                48.0,
+                48.0,
+            );
+            p.px_box(badge, CR_PARCH_SH, CR_CREAM, CR_PARCH_DK, CR_OUTLINE);
+            draw_px_note(p, cx, badge.cy() + 1.0, CR_COPPER);
             p.text(
                 if has_media { "暂无歌词" } else { "等待播放" },
                 cx,
-                view.cy() + 8.0,
-                11.5,
-                17.0,
+                (view.cy() + 16.0).round(),
+                12.0,
+                18.0,
                 false,
-                col,
-                160.0,
+                CR_INK2,
+                view.w - 16.0,
                 1,
             );
             return;
@@ -7352,52 +7374,90 @@ fn draw_control_tile(
     p.hit(r, action);
 }
 
-fn action_tile(
+/// 播放三角：9 行 2px 像素条，x_base 为竖直底边；dir=1 尖朝右，dir=-1 尖朝左。
+fn draw_px_tri(p: &mut Painter, x_base: f32, cy: f32, dir: i32, color: [u8; 4]) {
+    let widths = [2.0f32, 4.0, 6.0, 8.0, 10.0, 8.0, 6.0, 4.0, 2.0];
+    let xb = x_base.round();
+    let cy = cy.round();
+    for (i, ww) in widths.iter().enumerate() {
+        let y = cy - 9.0 + i as f32 * 2.0;
+        let x = if dir >= 0 { xb } else { xb - *ww };
+        p.px_raw(Rect::new(x, y, *ww, 2.0), color);
+    }
+}
+
+fn draw_px_play(p: &mut Painter, cx: f32, cy: f32, color: [u8; 4]) {
+    draw_px_tri(p, (cx - 4.0).round(), cy.round(), 1, color);
+}
+
+fn draw_px_pause(p: &mut Painter, cx: f32, cy: f32, color: [u8; 4]) {
+    let cx = cx.round();
+    let cy = cy.round();
+    p.px_raw(Rect::new(cx - 6.0, cy - 8.0, 4.0, 16.0), color);
+    p.px_raw(Rect::new(cx + 2.0, cy - 8.0, 4.0, 16.0), color);
+}
+
+/// 上一首 |◀（dir<0）/ 下一首 ▶|（dir>0）：三角 + 竖条，整体视觉外框严格居中于 cx。
+fn draw_px_skip(p: &mut Painter, cx: f32, cy: f32, dir: i32, color: [u8; 4]) {
+    let cx = cx.round();
+    let cy = cy.round();
+    if dir < 0 {
+        p.px_raw(Rect::new(cx - 7.0, cy - 7.0, 2.0, 14.0), color);
+        draw_px_tri(p, cx + 7.0, cy, -1, color);
+    } else {
+        draw_px_tri(p, cx - 7.0, cy, 1, color);
+        p.px_raw(Rect::new(cx + 5.0, cy - 7.0, 2.0, 14.0), color);
+    }
+}
+
+/// 像素八分音符占位图（纯整数硬边矩形，不依赖字体字形）。
+fn draw_px_note(p: &mut Painter, cx: f32, cy: f32, color: [u8; 4]) {
+    let cx = cx.round();
+    let cy = cy.round();
+    p.px_raw(Rect::new(cx - 10.0, cy + 4.0, 12.0, 8.0), color);
+    p.px_raw(Rect::new(cx - 8.0, cy + 2.0, 8.0, 12.0), color);
+    p.px_raw(Rect::new(cx - 2.0, cy - 14.0, 4.0, 20.0), color);
+    p.px_raw(Rect::new(cx + 2.0, cy - 14.0, 8.0, 4.0), color);
+    p.px_raw(Rect::new(cx + 6.0, cy - 10.0, 4.0, 6.0), color);
+}
+
+/// 主页右栏快捷卡：136×76 统一规格，左 36×36 图标徽章（开=紫铜底奶油图标）+ 右标题/状态两行。
+fn quick_action_card(
     p: &mut Painter,
     r: Rect,
     glyph: &str,
-    label: &str,
+    title: &str,
+    status: &str,
     action: Action,
-    on: bool,
+    on: Option<bool>,
 ) {
     let hovered = p.hover == Some(action);
-    {
-        p.card_rect(r, hovered, 6.0);
-        if on {
-            p.px_raw(Rect::new(r.cx() - 9.0, r.y + 5.0, 18.0, 3.0), CR_BRASS);
-        }
-        let icon_col = if on { CR_COPPER } else { CR_INK };
-        p.icon(glyph, r.cx(), r.y + 19.0, 18.0, icon_col);
-        p.text(
-            label,
-            r.cx(),
-            r.y + 32.0,
-            11.5,
-            18.0,
-            on,
-            if on { CR_COPPER } else { CR_INK2 },
-            r.w - 4.0,
-            1,
-        );
-        p.hit(r, action);
-        return;
+    p.card_rect(r, hovered, 0.0);
+    let active_on = on == Some(true);
+    let b = Rect::new((r.x + 12.0).round(), (r.cy() - 18.0).round(), 36.0, 36.0);
+    if active_on {
+        p.px_box(b, CR_COPPER, CR_COPPER_LIGHT, CR_COPPER_DARK, CR_OUTLINE);
+    } else {
+        p.px_box(b, CR_PARCH_SH, CR_CREAM, CR_PARCH_DK, CR_OUTLINE);
     }
-    if hovered {
-        let hr = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
-        p.rect(hr, [255, 255, 255, 36], 16.0);
-    }
-    let icon_col = if on { ACCENT } else { [246, 250, 255, 230] };
-    p.icon(glyph, r.cx(), r.y + 19.0, 18.0, icon_col);
+    let icon_col = if active_on { CR_CREAM } else { CR_INK };
+    p.icon(glyph, (b.cx()).round(), (b.cy()).round(), 18.0, icon_col);
+
+    let tx = ((b.x + b.w) + 12.0).round();
+    let max_w = (((r.x + r.w) - 8.0) - tx).max(40.0);
+    let title_s = truncate_to_width(title, 12.0, max_w - 2.0);
+    let status_s = truncate_to_width(status, 10.5, max_w - 2.0);
+    p.text(title_s, tx, (r.y + 22.0).round(), 12.0, 16.0, true, CR_INK, max_w, 0);
     p.text(
-        label,
-        r.cx(),
-        r.y + 32.0,
-        11.5,
-        18.0,
-        on,
-        if on { ACCENT } else { TEXT2 },
-        r.w - 4.0,
-        1,
+        status_s,
+        tx,
+        (r.y + 40.0).round(),
+        10.5,
+        14.0,
+        false,
+        if active_on { CR_COPPER } else { CR_INK2 },
+        max_w,
+        0,
     );
     p.hit(r, action);
 }
@@ -8454,6 +8514,61 @@ mod tests {
     }
 
     #[test]
+    fn compact_ticket_flatter_50px_keeps_text_inside_inner_frame() {
+        assert!((COMPACT_H - 50.0).abs() < 1e-4, "收起态主票高应为 50px 扁票");
+        let mut ui = Ui::new(false);
+        ui.edge = Edge::Top;
+        ui.body_along = WIN_W * 0.5;
+        ui.weather_place = "上党区".into();
+        ui.weather_desc = "阴".into();
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..120 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                Some((80.0, 500.0)),
+                &[],
+                0,
+                &media,
+                None,
+                0.0,
+                &controls,
+            );
+        }
+        // 锁定非呼吸静止几何，验证静态票面内框净区（上下内框线在 y=6 与 y=h-8 处，内侧净区 [y+8, y+h-8)）
+        ui.breath_env = Spring::new(0.0, 36.0, 1.0);
+        ui.breath_calm = false;
+        let body = ui.body_rect();
+        assert!((body.h - 50.0).abs() < 0.5, "静止态主票高应稳定在 50，实际 {}", body.h);
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            None,
+            None,
+            &controls,
+        );
+        let top_clear = body.y + 8.0;
+        let bot_clear = body.y + body.h - 8.0;
+        let mut checked = 0;
+        for t in &scene.texts {
+            if t.text.contains("上党区") || t.text.starts_with("（") || t.text.starts_with("NO.") || (t.text.contains(':') && t.text.len() == 5) {
+                let glyph_top = t.y + 1.0;
+                let glyph_bot = t.y + t.size + 2.0;
+                assert!(glyph_top >= top_clear && glyph_bot <= bot_clear, "文字 {:?} 纵向超出扁票内框净区: y={}..{} 净区={}..{}", t.text, glyph_top, glyph_bot, top_clear, bot_clear);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4, "应至少检查到天气/日期/票号/时间四段文字，实际 {checked}");
+    }
+
+    #[test]
     fn compact_date_label_matches_requested_format() {
         assert_eq!(compact_date_label(26, 12, 22, 2), "（26/12/22）周二");
         assert_eq!(compact_date_label(5, 1, 4, 0), "（05/01/04）周日");
@@ -8490,8 +8605,8 @@ mod tests {
         let island = ui.island_rect();
         let ratio = island.w / island.h;
         assert!(
-            (3.4..=4.6).contains(&ratio),
-            "整票应呈横式车票比例，实际宽高比 {} ({}x{})",
+            (4.3..=5.2).contains(&ratio),
+            "压扁后整票应呈更扁的横式车票比例，实际宽高比 {} ({}x{})",
             ratio,
             island.w,
             island.h
@@ -9478,16 +9593,21 @@ mod tests {
             assert!(r.x >= nav_bg.x && r.x + r.w <= nav_bg.x + nav_bg.w);
             assert!(r.y >= nav_top && r.y + r.h <= nav_bottom);
         }
-        for active in 0..NAV_TABS.len() {
-            let widths: [f32; 5] = std::array::from_fn(|i| {
-                if i == active { nav_full_w(i) } else { NAV_ICON_W }
-            });
-            let first_nav = nav_rects_from(&widths)[0];
-            assert!(
-                rects[1].x + rects[1].w + 8.0 <= first_nav.x,
-                "shortcut group should stay clear of first nav tab (active={active})"
-            );
+        let tabs = nav_slot_rects();
+        assert!(
+            rects[1].x + rects[1].w + 8.0 <= tabs[0].x,
+            "shortcut group should stay clear of first nav tab"
+        );
+        for (i, w) in tabs.iter().enumerate() {
+            assert!((w.w - NAV_SLOT_W).abs() < 0.01, "all 5 tab slots must share fixed width");
+            assert!((w.h - NAV_H).abs() < 0.01);
+            assert!((w.y - NAV_Y).abs() < 0.01);
+            if i > 0 {
+                assert!(w.x - (tabs[i - 1].x + tabs[i - 1].w) >= NAV_SLOT_GAP - 0.01, "slots must not overlap");
+            }
         }
+        assert!(rects[0].w - rects[0].h == NAV_SHORTCUT_W - NAV_SHORTCUT_H);
+        assert!(((rects[0].y + rects[0].h * 0.5) - (tabs[0].y + NAV_INNER_H * 0.5 + 2.0)).abs() <= 2.0);
 
         let mut ui = Ui::new(true);
         ui.edge = Edge::Bottom;
@@ -9517,6 +9637,179 @@ mod tests {
                 .map(|(r, _)| *r)
                 .unwrap_or_else(|| panic!("{label} 快捷按钮应注册点击区域"));
             assert_eq!(ui.hit_test(hit.cx(), hit.cy()), Some(action));
+        }
+    }
+
+    #[test]
+    fn home_layout_columns_share_edges_and_controls_dont_overlap() {
+        let base_panel = home_base_panel();
+        let c = content_rect(base_panel);
+        let g = home_grid(base_panel);
+        assert!((g.media_card.y - c.y).abs() < 0.01 && (g.lyric_card.y - c.y).abs() < 0.01);
+        assert!(((g.media_card.y + g.media_card.h) - (c.y + c.h)).abs() < 0.01);
+        assert!(((g.lyric_card.y + g.lyric_card.h) - (c.y + c.h)).abs() < 0.01);
+        assert!((g.quick[0].y - c.y).abs() < 0.01);
+        assert!(((g.quick[2].y + g.quick[2].h) - (c.y + c.h)).abs() < 0.01);
+        assert!(((g.quick[2].x + g.quick[2].w) - (c.x + c.w)).abs() < 0.01);
+        assert!((g.lyric_card.x - (g.media_card.x + g.media_card.w) - HOME_COL_GAP).abs() < 0.01);
+        assert!((g.quick[0].x - (g.lyric_card.x + g.lyric_card.w) - HOME_COL_GAP).abs() < 0.01);
+        for i in 1..3 {
+            assert!((g.quick[i].y - (g.quick[i - 1].y + g.quick[i - 1].h) - HOME_COL_GAP).abs() < 0.01);
+            assert!((g.quick[i].h - g.quick[0].h).abs() < 0.01);
+        }
+
+        let mut ui = Ui::new(true);
+        ui.edge = Edge::Top;
+        ui.body_along = WIN_W * 0.5;
+        let media = MediaSnapshot {
+            has_session: true,
+            app_id: "qa".into(),
+            app_name: "QA".into(),
+            title: "这是一首名字特别特别长用来验证主页标题不会换行也不会撑破卡片的测试歌曲".into(),
+            artist: "Plume & Friends Long Artist Name".into(),
+            album: "QA".into(),
+            playing: true,
+            position: 72.0,
+            duration: 240.0,
+            stamp: crate::model::now_unix(),
+            can_prev: true,
+            can_next: true,
+            song_id: "qa1".into(),
+            source: "qa".into(),
+        };
+        let lyr = crate::lyrics::Lyrics::new(
+            vec![
+                (0.0, "晚风把云吹成了海".to_string()),
+                (60.0, "我把没说完的话折成纸船顺着夜色慢慢漂向远方".to_string()),
+                (120.0, "窗台的月光轻轻落在指尖".to_string()),
+            ],
+            vec![(60.0, "Fold the unsaid into a paper boat".to_string())],
+        );
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..150 {
+            ui.tick(
+                0.016,
+                t0 + Duration::from_millis(i * 16),
+                None,
+                &[],
+                0,
+                &media,
+                lyr.as_ref(),
+                crate::model::now_unix(),
+                &controls,
+            );
+        }
+        let scene = ui.build_scene(
+            crate::model::now_unix(),
+            &[],
+            &[],
+            0.25,
+            &[0.25; 24],
+            1.0,
+            &media,
+            lyr.as_ref(),
+            None,
+            &controls,
+        );
+        for t in &scene.texts {
+            if t.font != 1 {
+                assert!(
+                    estimate_text_width(&t.text, t.size) <= t.max_w + 2.0,
+                    "text overflows max_w: {} ({} > {})",
+                    t.text, estimate_text_width(&t.text, t.size), t.max_w
+                );
+            }
+        }
+        assert!(scene.texts.iter().any(|t| t.text.ends_with('…') && t.size == 13.0), "超长标题应省略号截断");
+
+        let find_hit = |a: Action| -> Rect {
+            ui.hits.iter().find(|(_, x)| *x == a).map(|(r, _)| *r).unwrap_or_else(|| panic!("missing hit {:?}", a))
+        };
+        let seek_h = find_hit(Action::SeekZone);
+        let prev_h = find_hit(Action::MediaPrev);
+        let play_h = find_hit(Action::MediaPlayPause);
+        let next_h = find_hit(Action::MediaNext);
+        for (name, a, b) in [
+            ("seek-prev", seek_h, prev_h),
+            ("seek-play", seek_h, play_h),
+            ("seek-next", seek_h, next_h),
+            ("prev-play", prev_h, play_h),
+            ("play-next", play_h, next_h),
+            ("prev-next", prev_h, next_h),
+        ] {
+            let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            assert!(ox <= 0.01 || oy <= 0.01, "hit overlap {name}: {:?} {:?}", a, b);
+        }
+        for (act, r) in [(Action::MediaPrev, prev_h), (Action::MediaPlayPause, play_h), (Action::MediaNext, next_h)] {
+            assert_eq!(ui.hit_test(r.cx(), r.cy()), Some(act), "hit_test must match button center");
+        }
+        assert!((prev_h.cy() - play_h.cy()).abs() < 0.01 && (next_h.cy() - play_h.cy()).abs() < 0.01);
+        let mc = ui.home_media_rect_actual();
+        assert!(((prev_h.cx() + next_h.cx()) * 0.5 - play_h.cx()).abs() < 1.0, "prev/next symmetric about play");
+        assert!((play_h.cx() - mc.cx()).abs() < 1.5, "transport group centered on media card");
+
+        let s = g.seek_bar;
+        assert!((seek_fraction(s.x) - 0.0).abs() < 1e-6);
+        assert!((seek_fraction(s.cx()) - 0.5).abs() < 1e-6);
+        assert!((seek_fraction((s.x + s.w)) - 1.0).abs() < 1e-6);
+
+        for act in [Action::TogglePin, Action::GoHome, Action::ToggleWeatherFx] {
+            let r = find_hit(act);
+            assert_eq!(ui.hit_test(r.cx(), r.cy()), Some(act));
+        }
+        assert!(scene.texts.iter().any(|t| t.text == "天气动效"));
+        assert!(scene.texts.iter().any(|t| t.text == "回原点"));
+        for (pg, _, label) in NAV_TABS {
+            assert!(scene.texts.iter().any(|t| t.text == label && t.font == 0), "tab label {label} always visible");
+            let r = find_hit(Action::Nav(pg));
+            assert_eq!(ui.hit_test(r.cx(), r.cy()), Some(Action::Nav(pg)));
+        }
+    }
+
+    #[test]
+    fn nav_slots_stay_fixed_when_switching_and_hovering() {
+        let mut ui = Ui::new(true);
+        ui.edge = Edge::Bottom;
+        ui.body_along = WIN_W * 0.5;
+        let media = MediaSnapshot::default();
+        let controls = ControlsState::default();
+        let t0 = Instant::now();
+        for i in 0..120 {
+            ui.tick(0.016, t0 + Duration::from_millis(i * 16), None, &[], 0, &media, None, 0.0, &controls);
+        }
+        let before = ui.nav_settled_rects();
+        ui.set_page(Page::Settings);
+        for i in 120..260 {
+            ui.tick(0.016, t0 + Duration::from_millis(i * 16), None, &[], 0, &media, None, 0.0, &controls);
+        }
+        let after = ui.nav_settled_rects();
+        let painted = ui.nav_paint_rects();
+        for i in 0..5 {
+            assert!((after[i].x - before[i].x).abs() < 0.01, "slot x must not move on tab switch");
+            assert!((after[i].w - before[i].w).abs() < 0.01, "slot w must not change on tab switch");
+            assert!((painted[i].x - before[i].x).abs() < 0.01, "painted slot must equal settled slot");
+        }
+
+        // 把光标放在“控制”槽中心连续 tick：悬停命中不丢失、切到 Controls 后槽位不动
+        let (dx, dy) = ui.content_offset();
+        let target = before[3].shift(dx, dy);
+        for i in 260..340 {
+            ui.tick(0.016, t0 + Duration::from_millis(i * 16), Some((target.cx(), target.cy())), &[], 0, &media, None, 0.0, &controls);
+        }
+        assert_eq!(ui.page, Page::Controls, "hover on Controls slot must switch page");
+        assert_eq!(ui.nav_hover_idx, Some(3), "cursor stays on the same fixed slot after switching");
+
+        // 收起途中不注册任何 Tab/快捷键点击热区
+        ui.pinned = false;
+        ui.begin_collapse();
+        // pinned=false 下 begin_collapse 保持收起目标
+        for i in 340..380 {
+            ui.tick(0.016, t0 + Duration::from_millis(i * 16), None, &[], 0, &media, None, 0.0, &controls);
+            assert!(!ui.expanded_target, "非驻留态收起目标不应被自动拉回展开");
+            let _ = ui.build_scene(crate::model::now_unix(), &[], &[], 0.25, &[0.25; 24], 1.0, &media, None, None, &controls);
+            assert!(!ui.hits.iter().any(|(_, a)| matches!(a, Action::Nav(_) | Action::Screenshot | Action::ScreenRecord)));
         }
     }
 

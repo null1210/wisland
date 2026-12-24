@@ -416,7 +416,7 @@ impl App {
                 st.wants_redraw = true;
             }
             Action::SeekZone => {
-                // 主页播放卡进度条：对齐旧版 MediaCard（x 152..332，宽 180），需扣掉面板沿吸附边的平移量
+                // 主页播放卡进度条：几何取自 ui::seek_fraction（home_grid.seek_bar），需扣掉面板沿吸附边的平移量
                 let lx = st.cursor_local.map(|c| c.0).unwrap_or(152.0);
                 let (dx, _) = st.ui.content_offset();
                 let pct = ui::seek_fraction(lx - dx);
