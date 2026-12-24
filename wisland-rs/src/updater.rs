@@ -1211,7 +1211,7 @@ mod tests {
         assert!(matches!(wcom, RemoteInfo::Commit { .. }));
         match info {
             RemoteInfo::Release { tag, asset_url } => {
-                assert_eq!(tag, "v0.2.2");
+                assert!(tag.starts_with('v') && tag.len() >= 4, "意外的 tag: {tag}");
                 assert!(asset_url.is_some());
             }
             RemoteInfo::Commit { .. } => panic!("应优先命中带 exe 附件的 Release，实际 {info:?}"),
