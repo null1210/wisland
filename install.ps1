@@ -164,7 +164,7 @@ Set ws = CreateObject("WScript.Shell")
 ws.CurrentDirectory = dir
 exe = dir & "\wisland-rs.exe"
 If Not fso.FileExists(exe) Then
-    MsgBox "找不到 wisland-rs.exe，请重新运行安装脚本。", vbExclamation, "Wisland"
+    MsgBox "wisland-rs.exe not found. Please run install.ps1 again.", vbExclamation, "Wisland"
     WScript.Quit 1
 End If
 ws.Run """" & exe & """", 0, False
