@@ -192,7 +192,7 @@ pub fn run_screenshot(cfg: CaptureConfig, hwnd_raw: isize, status: Arc<Mutex<Str
             let img = apply_capture_filter(&img, &cfg);
             if cfg.shot_annotate {
                 set_status(&status, "进入标注编辑器…");
-                match crate::annotate::edit_image(img) {
+                match crate::annotate::edit_image(img, cfg.shot_copy, cfg.shot_save) {
                     Some((edited, choice)) => {
                         use crate::annotate::EditorChoice;
                         match choice {
@@ -914,7 +914,7 @@ fn active_window_rect(own_hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     None
 }
 
-fn grab_screen(x: i32, y: i32, w: i32, h: i32) -> Result<RgbaImage, String> {
+pub(crate) fn grab_screen(x: i32, y: i32, w: i32, h: i32) -> Result<RgbaImage, String> {
     if w <= 0 || h <= 0 {
         return Err("截图区域为空".into());
     }

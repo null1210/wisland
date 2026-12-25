@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -814,6 +814,8 @@ type BaseRow = (i64, i64, String); // ts, unread, summary fingerprint
 pub struct WeChatStore {
     fixed_db_dir: Option<PathBuf>,
     keys: HashMap<String, HashMap<String, String>>,
+    /// 各账号会话库密钥实际来自哪个根微信进程 PID（多开时据此把账号精确绑定到对应实例的进程与主窗口）
+    key_owner_pid: HashMap<String, u32>,
     pid_sig: Vec<u32>,
     baselines: HashMap<String, HashMap<String, BaseRow>>,
     recent_changes: HashMap<String, HashMap<String, (i64, String, SessionRow)>>,
@@ -859,6 +861,72 @@ fn account_id_from_dir(db_dir: &Path) -> String {
     name
 }
 
+/// 多开微信时：后台轮询线程负责把「账号 wxid / 昵称 -> 根进程 PID」写进索引，点击消息时只读查询。
+/// 每次根进程集合变化都会对称清理已退出实例的条目，避免旧 PID 残留或误指到重启后的新实例。
+#[derive(Default)]
+struct AccountPidIndex {
+    by_id: HashMap<String, u32>,
+    by_name: HashMap<String, u32>,
+}
+
+static ACCOUNT_PID_INDEX: OnceLock<Mutex<AccountPidIndex>> = OnceLock::new();
+
+fn account_pid_index() -> &'static Mutex<AccountPidIndex> {
+    ACCOUNT_PID_INDEX.get_or_init(|| Mutex::new(AccountPidIndex::default()))
+}
+
+fn remember_account_pid(account_id: &str, pid: u32) {
+    let id = account_id.trim();
+    if id.is_empty() || pid == 0 {
+        return;
+    }
+    if let Ok(mut g) = account_pid_index().lock() {
+        g.by_id.insert(id.to_string(), pid);
+    }
+}
+
+fn remember_account_name_pid(account_name: &str, pid: u32) {
+    let n = account_name.trim().to_lowercase();
+    if n.is_empty() || pid == 0 {
+        return;
+    }
+    if let Ok(mut g) = account_pid_index().lock() {
+        g.by_name.insert(n, pid);
+    }
+}
+
+fn lookup_pid_in_index(map: &AccountPidIndex, account_id: &str, account_name: &str) -> Option<u32> {
+    let id = account_id.trim();
+    if !id.is_empty() {
+        if let Some(&pid) = map.by_id.get(id) {
+            return Some(pid);
+        }
+    }
+    let name = account_name.trim().to_lowercase();
+    if !name.is_empty() {
+        if let Some(&pid) = map.by_name.get(&name) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn lookup_account_pid(account_id: &str, account_name: &str) -> Option<u32> {
+    let g = account_pid_index().lock().ok()?;
+    lookup_pid_in_index(&g, account_id, account_name)
+}
+
+fn prune_account_pid_index_map(map: &mut AccountPidIndex, live_root_pids: &HashSet<u32>) {
+    map.by_id.retain(|_, pid| live_root_pids.contains(pid));
+    map.by_name.retain(|_, pid| live_root_pids.contains(pid));
+}
+
+fn prune_account_pid_index(live_root_pids: &HashSet<u32>) {
+    if let Ok(mut g) = account_pid_index().lock() {
+        prune_account_pid_index_map(&mut g, live_root_pids);
+    }
+}
+
 fn account_recent(db_dir: &Path) -> bool {
     const WINDOW_SECS: u64 = 30 * 24 * 3600;
     for p in [
@@ -881,6 +949,7 @@ impl WeChatStore {
         Self {
             fixed_db_dir: None,
             keys: HashMap::new(),
+            key_owner_pid: HashMap::new(),
             pid_sig: Vec::new(),
             baselines: HashMap::new(),
             recent_changes: HashMap::new(),
@@ -912,8 +981,11 @@ impl WeChatStore {
         let pids = list_weixin_pids();
         if pids != self.pid_sig {
             self.keys.clear();
+            self.key_owner_pid.clear();
             self.scan_block.clear();
             self.pid_sig = pids.clone();
+            let live: HashSet<u32> = list_wechat_root_pids().into_iter().collect();
+            prune_account_pid_index(&live);
         }
         pids
     }
@@ -986,6 +1058,11 @@ impl WeChatStore {
                 for pid in &pids {
                     let got = scan_config_cipher_keys(*pid, &need, &mut self.salt_keys);
                     if !got.is_empty() {
+                        // 该根进程内存里含有本账号 session.db 的密钥，证明这个账号就跑在这个根进程里。
+                        if got.contains_key("session/session.db") {
+                            self.key_owner_pid.insert(key_dir.clone(), *pid);
+                            remember_account_pid(&account_id_from_dir(db_dir), *pid);
+                        }
                         for (rel, khex) in &got {
                             cached.insert(rel.clone(), khex.clone());
                         }
@@ -1241,6 +1318,16 @@ impl WeChatStore {
         };
         self.key_miss.remove(&sdir);
         let contacts = self.load_contacts(db_dir, &keys);
+        if let Some(&owner_pid) = self.key_owner_pid.get(&sdir) {
+            let aid = account_id_from_dir(db_dir);
+            remember_account_pid(&aid, owner_pid);
+            let aname = contacts
+                .get(&aid)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| aid.clone());
+            remember_account_name_pid(&aname, owner_pid);
+        }
         let muted = self.mutes.get(&sdir).cloned().unwrap_or_default();
         let Some(rows) = self.load_sessions(db_dir, &skey) else {
             return Ok(Vec::new());
@@ -1363,16 +1450,29 @@ fn weixin_process_ids() -> HashSet<u32> {
     out
 }
 
-/// 判断当前是否同时开着多个微信实例。
-/// 微信多开时每个账号会有独立的根 `Weixin.exe` 进程（其父进程不是微信进程）。
-fn detect_multi_instance() -> bool {
+/// 从 (pid, ppid) 列表里筛出根微信进程：其父进程不是微信进程（排除 wxocr / wxutility 等子进程）。
+fn root_pids_from_pairs(pairs: &[(u32, u32)]) -> Vec<u32> {
+    let ids: HashSet<u32> = pairs.iter().map(|(pid, _)| *pid).collect();
+    let mut roots: Vec<u32> = pairs
+        .iter()
+        .filter(|(_, ppid)| !ids.contains(ppid))
+        .map(|(pid, _)| *pid)
+        .filter(|pid| *pid > 0)
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+/// 当前所有根微信进程 PID（兼容 4.x `Weixin.exe` 与 3.x `WeChat.exe`，多开时每个账号一个根进程）。
+fn list_wechat_root_pids() -> Vec<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    let mut procs: HashMap<u32, u32> = HashMap::new();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
+            return Vec::new();
         };
         let _guard = ProcessHandle(snap);
         let mut entry = PROCESSENTRY32W {
@@ -1388,7 +1488,7 @@ fn detect_multi_instance() -> bool {
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                 if is_wechat_exe_name(&name) {
-                    procs.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                    pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -1396,14 +1496,13 @@ fn detect_multi_instance() -> bool {
             }
         }
     }
-    if procs.is_empty() {
-        return false;
-    }
-    procs
-        .iter()
-        .filter(|(_, ppid)| !procs.contains_key(ppid))
-        .count()
-        >= 2
+    root_pids_from_pairs(&pairs)
+}
+
+/// 判断当前是否同时开着多个微信实例。
+/// 微信多开时每个账号会有独立的根 `Weixin.exe` 进程（其父进程不是微信进程）。
+fn detect_multi_instance() -> bool {
+    list_wechat_root_pids().len() >= 2
 }
 
 fn window_pid(hwnd: windows::Win32::Foundation::HWND) -> u32 {
@@ -1459,6 +1558,108 @@ fn window_rect(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
         let _ = GetWindowRect(hwnd, &mut r);
     }
     (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// 窗口“正常状态（非最小化）”的宽高：最小化时 `GetWindowRect` 只有 160x28，会误杀最小化的主窗口。
+fn window_normal_size(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+            let h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+    }
+    let (_, _, w, h) = window_rect(hwnd);
+    (w, h)
+}
+
+/// 微信 4.x / 3.x 主面板固定标题（不包含昵称或 wxid，独立聊天窗口标题才是联系人昵称）。
+fn is_main_window_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().as_str(),
+        "微信" | "weixin" | "wechat"
+    )
+}
+
+/// 纯逻辑打分：从同一根进程的顶层窗口里挑出真正的主面板，排除托盘/IME/工具小窗和独立聊天弹窗。
+fn main_window_candidate_score(
+    title: &str,
+    class_name: &str,
+    normal_w: i32,
+    normal_h: i32,
+    iconic: bool,
+    visible: bool,
+) -> Option<i64> {
+    if !is_main_window_title(title) {
+        return None;
+    }
+    let helper_classes = [
+        "IME",
+        "MSCTFIME UI",
+        "GDI+ Hook Window Class",
+        "Electron_NotifyIconHostWindow",
+        "Base_PowerMessageWindow",
+        "Chrome_SystemMessageWindow",
+        "DisplayICC_SystemMessageWindow",
+    ];
+    if helper_classes.contains(&class_name) || class_name.contains("ToolSaveBits") {
+        return None;
+    }
+    if is_tray_helper_title(title) {
+        return None;
+    }
+    // 正常尺寸至少达到主面板级别，排除 170x191 / 246x68 这类悬浮提示小窗。
+    if normal_w < 260 || normal_h < 200 {
+        return None;
+    }
+    let state_score: i64 = if visible && !iconic {
+        300
+    } else if iconic {
+        100
+    } else {
+        0
+    };
+    let area_score: i64 = ((normal_w as i64) * (normal_h as i64)).min(5_000_000) / 1000;
+    Some(10_000 + state_score + area_score)
+}
+
+/// 在指定根进程 PID 下精确查找它的微信主窗口（包含最小化与收进托盘 `SW_HIDE` 的状态）。
+fn find_main_window_for_pid(pid: u32) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE};
+    if pid == 0 {
+        return None;
+    }
+    let mut best: Option<(i64, windows::Win32::Foundation::HWND)> = None;
+    for h in enum_top_windows() {
+        if window_pid(h) != pid {
+            continue;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ex & WS_EX_TOOLWINDOW_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+            if ex & WS_EX_NOACTIVATE_I != 0 && ex & WS_EX_APPWINDOW_I == 0 {
+                continue;
+            }
+        }
+        let title = window_title(h);
+        let cls = window_class(h);
+        let (nw, nh) = window_normal_size(h);
+        let iconic = is_iconic(h);
+        let visible = unsafe { IsWindowVisible(h).as_bool() };
+        if let Some(score) = main_window_candidate_score(&title, &cls, nw, nh, iconic, visible) {
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, h));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
 }
 
 /// 找到已经显示在桌面/任务栏（Alt-Tab）里的微信主窗口，Z 序最靠上的那个。
@@ -1608,60 +1809,144 @@ fn activate_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
     }
 }
 
-/// 微信 4.x 主窗口被收进托盘时的 Win32 兜底显示（正常优先走微信自己的 Ctrl+Alt+W）。
-fn show_hidden_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW};
+/// 微信 4.x Qt 托盘图标的回调消息号（`WM_APP + 0x65`），实测自 Weixin 4.2.2.14。
+/// Qt 的事件分发器会在本实例自己的 GUI 线程消息循环里拦截 `0x8065`，按 `LOWORD(lParam)` 分发托盘事件；
+/// `lParam = WM_LBUTTONDBLCLK (0x0203)` 对应 `QSystemTrayIcon::DoubleClick`，由微信自己执行原生托盘恢复。
+const WX_TRAY_CALLBACK_MSG: u32 = 0x8065;
+const WM_LBUTTONDBLCLK_WX: usize = 0x0203;
+const TRAY_RESTORE_TIMEOUT_MS: u64 = 2600;
+const TRAY_RESTORE_RETRY_MS: u64 = 1200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreStep {
+    /// 已经正常显示在桌面：只置前激活。
+    ActivateOnly,
+    /// 最小化状态：投递 `WM_SYSCOMMAND/SC_RESTORE` 让窗口自身恢复，再置前。
+    MinimizedRestore,
+    /// 收在托盘里（不可见）：投递该实例自己的托盘双击回调消息恢复，绝不裸调 `ShowWindow` 强弹。
+    TrayCallbackRestore,
+}
+
+fn plan_restore(shown: bool, iconic: bool, _multi_instance: bool) -> RestoreStep {
+    if iconic {
+        RestoreStep::MinimizedRestore
+    } else if shown {
+        RestoreStep::ActivateOnly
+    } else {
+        RestoreStep::TrayCallbackRestore
+    }
+}
+
+/// `Ctrl+Alt+W` 是系统独占全局热键（微信二进制中 `RegisterHotKey` 失败不重试）：
+/// 多开时永远只能到达第一个注册的实例，因此多开时严禁发送全局热键去恢复指定窗口。
+fn should_send_global_hotkey(multi_instance: bool) -> bool {
+    !multi_instance
+}
+
+fn post_wechat_tray_double_click(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        if is_iconic(hwnd) {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        PostMessageW(
+            Some(hwnd),
+            WX_TRAY_CALLBACK_MSG,
+            WPARAM(0),
+            LPARAM(WM_LBUTTONDBLCLK_WX as isize),
+        )
+        .is_ok()
+    }
+}
+
+fn post_restore_command(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_RESTORE, WM_SYSCOMMAND};
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_RESTORE as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// 在调用方（工作线程）内安全恢复指定主窗口：只做异步消息投递与轮询观察，绝不阻塞 Wisland UI 线程。
+/// 任何分支都不对隐藏主窗口调用 `ShowWindow(SW_SHOW)`（那会绕过微信托盘恢复逻辑导致 Qt 主界面卡死）。
+fn restore_window_inner(hwnd: windows::Win32::Foundation::HWND, multi_instance: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    if !is_window(hwnd) {
+        return;
+    }
+    let shown = is_window_shown(hwnd);
+    let iconic = is_iconic(hwnd);
+    match plan_restore(shown, iconic, multi_instance) {
+        RestoreStep::ActivateOnly => {
+            let _ = activate_window(hwnd);
         }
-        let (left, top, w, ht) = window_rect(hwnd);
-        if w > 0 && ht > 0 {
-            let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !hm.0.is_null() && GetMonitorInfoW(hm, &mut mi).as_bool() {
-                let wk = mi.rcWork;
-                let right = left + w;
-                let bottom = top + ht;
-                let visible = right > wk.left && left < wk.right && bottom > wk.top && top < wk.bottom;
-                if !visible {
-                    let gap = 32.min(wk.right - wk.left - w).min(wk.bottom - wk.top - ht).max(0);
-                    let x = if right <= wk.left {
-                        wk.left + gap
-                    } else if left >= wk.right {
-                        wk.right - w - gap
-                    } else {
-                        left.min(wk.right - w).max(wk.left)
-                    };
-                    let y = if bottom <= wk.top {
-                        wk.top + gap
-                    } else if top >= wk.bottom {
-                        wk.bottom - ht - gap
-                    } else {
-                        top.min(wk.bottom - ht).max(wk.top)
-                    };
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND(std::ptr::null_mut())),
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+        RestoreStep::MinimizedRestore => {
+            let _ = post_restore_command(hwnd);
+            let deadline = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < deadline {
+                if !is_window(hwnd) {
+                    return;
+                }
+                if !is_iconic(hwnd) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            // 最小化窗口走常规 `activate_window`（内部 `SW_RESTORE` 仅处理最小化到任务栏的窗口）兜底并置前。
+            let _ = activate_window(hwnd);
+        }
+        RestoreStep::TrayCallbackRestore => {
+            let _ = post_wechat_tray_double_click(hwnd);
+            let start = Instant::now();
+            let mut retried = false;
+            loop {
+                if !is_window(hwnd) {
+                    return;
+                }
+                if is_window_shown(hwnd) {
+                    let _ = activate_window(hwnd);
+                    return;
+                }
+                let elapsed = start.elapsed().as_millis() as u64;
+                if elapsed >= TRAY_RESTORE_TIMEOUT_MS {
+                    break;
+                }
+                if !retried && elapsed >= TRAY_RESTORE_RETRY_MS {
+                    retried = true;
+                    let _ = post_wechat_tray_double_click(hwnd);
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            // 单实例下全局热键不存在“发给另一个微信”的歧义，可作为第二通道由微信自身恢复。
+            // 多开时绝不发全局热键（否则只会弹第一个微信），也绝不退回裸 `ShowWindow`。
+            if is_window(hwnd) && !is_window_shown(hwnd) && should_send_global_hotkey(multi_instance) {
+                let _ = send_wechat_restore_hotkey();
+                let deadline = Instant::now() + Duration::from_millis(1600);
+                while Instant::now() < deadline {
+                    if !is_window(hwnd) {
+                        return;
+                    }
+                    if unsafe { IsWindowVisible(hwnd).as_bool() } && !is_window_cloaked(hwnd) {
+                        let _ = activate_window(hwnd);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
                 }
             }
         }
-        activate_window(hwnd)
     }
+}
+
+fn spawn_restore_window(hwnd: windows::Win32::Foundation::HWND, multi_instance: bool) {
+    let raw = hwnd.0 as isize;
+    thread::spawn(move || {
+        let hwnd = windows::Win32::Foundation::HWND(raw as *mut c_void);
+        restore_window_inner(hwnd, multi_instance);
+    });
 }
 
 /// 发送微信自带的「打开微信」全局快捷键 Ctrl+Alt+W（与旧版 config apps.restore_hotkey 一致）。
@@ -1690,56 +1975,29 @@ fn is_window_shown(hwnd: windows::Win32::Foundation::HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !is_window_cloaked(hwnd) }
 }
 
-/// 恢复被收进托盘的微信主窗口：必须先让微信自己通过全局快捷键 Ctrl+Alt+W 恢复。
-/// 直接对微信 4.x 的 Qt 主窗口调用 ShowWindow 会绕过它自己的托盘恢复逻辑，概率把主界面卡死；
-/// 所以这里改为发送快捷键后轮询目标窗口是否真正显示，超时才走旧的 Win32 兜底。
-fn restore_hidden_wechat(hwnd: windows::Win32::Foundation::HWND) {
-    if !send_wechat_restore_hotkey() {
-        let _ = show_hidden_window(hwnd);
-        return;
-    }
-    let raw = hwnd.0 as isize;
-    thread::spawn(move || {
-        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let h = windows::Win32::Foundation::HWND(raw as *mut c_void);
-        let deadline = Instant::now() + Duration::from_millis(1800);
-        loop {
-            if !is_window(h) {
-                return;
-            }
-            if is_window_shown(h) {
-                // 微信自己恢复后通常已经置前；只有没拿到前台时才补充激活。
-                if unsafe { GetForegroundWindow() } != h {
-                    let _ = activate_window(h);
-                }
-                return;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        if is_window(h) && !is_window_shown(h) {
-            let _ = show_hidden_window(h);
-        }
-    });
-}
-
 /// 打开 / 唤起已运行的微信主面板（对齐旧版 `WindowService.open_or_focus`）：
 /// 1. 已有可见窗口 → 激活；
-/// 2. 主窗口收在托盘里 → 走微信自带全局快捷键 Ctrl+Alt+W 自己恢复，轮询到真正显示后再置前；
-/// 3. 进程在但窗口没找到 → 仍只发快捷键，不重复启动新微信；
-/// 4. 完全没运行 → 才启动 Weixin.exe。
+/// 2. 主窗口收在托盘里 → 优先投递该实例自己的托盘双击恢复消息，单实例超时才用 Ctrl+Alt+W；
+///    全程不再对隐藏主窗口裸调 `ShowWindow`，避免绕过 Qt 托盘逻辑卡死主界面；
+/// 3. 多开时不在本函数里盲弹/盲发全局热键，交给 `open_wechat_account` 按根 PID 定向处理；
+/// 4. 进程在但窗口没找到 → 只尝试恢复已有窗口，不重复启动新微信；
+/// 5. 完全没运行 → 才启动 Weixin.exe。
 pub fn open_wechat() {
+    let root_pids = list_wechat_root_pids();
+    if root_pids.len() >= 2 {
+        open_wechat_account("", "");
+        return;
+    }
     if let Some(hwnd) = find_visible_wechat_window() {
         let _ = activate_window(hwnd);
         return;
     }
     if let Some(hidden) = find_hidden_wechat_window() {
-        restore_hidden_wechat(hidden);
+        spawn_restore_window(hidden, false);
         return;
     }
     if wechat_process_running() {
+        // 单实例下全局快捷键安全（不存在第二个实例抢热键），仅由微信自己恢复。
         if send_wechat_restore_hotkey() {
             thread::spawn(|| {
                 let deadline = Instant::now() + Duration::from_millis(1800);
@@ -1749,6 +2007,12 @@ pub fn open_wechat() {
                         return;
                     }
                     if Instant::now() >= deadline {
+                        // 兜底也只走安全恢复（托盘消息），不裸 `ShowWindow` 强弹隐藏窗口。
+                        if let Some(&pid) = list_wechat_root_pids().first() {
+                            if let Some(hwnd) = find_main_window_for_pid(pid) {
+                                restore_window_inner(hwnd, false);
+                            }
+                        }
                         return;
                     }
                     thread::sleep(Duration::from_millis(40));
@@ -1813,58 +2077,135 @@ fn wechat_main_windows() -> Vec<(windows::Win32::Foundation::HWND, String, bool)
             if helper_classes.contains(&cls.as_str()) || cls.ends_with("_WidgetWin_0") {
                 continue;
             }
-            let (_, _, w, ht) = window_rect(h);
+            let (w, ht) = window_normal_size(h);
             if w < 200 || ht < 200 {
                 continue;
             }
-            let visible = IsWindowVisible(h).as_bool();
+            let visible = IsWindowVisible(h).as_bool() && !is_window_cloaked(h);
             out.push((h, t.to_string(), visible));
         }
     }
     out
 }
 
-/// 点击多账号消息时，优先按窗口标题里的账号昵称找回对应主面板；
-/// 找不到标题匹配时再退回普通唤起逻辑（仍不会启动重复的微信实例）。
+/// 在所有候选窗口标题里做匹配：只有**唯一**命中时才返回索引。
+/// 两个微信 4.x 主窗口标题都叫「微信」，昵称或 `wxid_` 根本不在标题里；绝不凭模糊同名瞎猜。
+fn unique_title_match(titles: &[String], id: &str, name: &str) -> Option<usize> {
+    let mut targets: Vec<String> = Vec::new();
+    for s in [name.trim(), id.trim()] {
+        if !s.is_empty() {
+            let low = s.to_lowercase();
+            if !targets.contains(&low) {
+                targets.push(low);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    let matched: Vec<usize> = titles
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            let tl = t.to_lowercase();
+            targets.iter().any(|tg| tl.contains(tg))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if matched.len() == 1 {
+        Some(matched[0])
+    } else {
+        None
+    }
+}
+
+/// 点击多账号消息时，精确打开对应账号的主面板，绝不启动新微信实例、绝不把窗口搞卡死。
+/// 本函数在 Wisland UI 线程被调用，因此只做线程派生立即返回，所有窗口枚举与恢复都在工作线程内完成。
 pub fn open_wechat_account(account_id: &str, account_name: &str) {
-    let name = account_name.trim();
-    let id = account_id.trim();
-    if name.is_empty() && id.is_empty() {
-        open_wechat();
+    let id = account_id.trim().to_string();
+    let name = account_name.trim().to_string();
+    thread::spawn(move || {
+        open_wechat_account_inner(&id, &name);
+    });
+}
+
+fn open_wechat_account_inner(id: &str, name: &str) {
+    let root_pids = list_wechat_root_pids();
+    let multi = root_pids.len() >= 2;
+
+    // 1. 最优先：按会话库密钥所属根进程 PID 精确找到这个账号所在的微信实例。
+    if let Some(pid) = lookup_account_pid(id, name).filter(|p| root_pids.contains(p)) {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            if let Some(hwnd) = find_main_window_for_pid(pid) {
+                restore_window_inner(hwnd, multi);
+                return;
+            }
+            if Instant::now() >= deadline {
+                // 已明确知道是哪个实例但该实例窗口暂未枚举到：绝不转去弹别的实例或启动新微信。
+                return;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    // 2. 暂无 PID 映射时（例如通用闪烁提示，或密钥首轮尚未扫完）：按各根 PID 的主窗口标题做“唯一命中”匹配。
+    let mut entries: Vec<(u32, windows::Win32::Foundation::HWND, String)> = Vec::new();
+    for &pid in &root_pids {
+        if let Some(h) = find_main_window_for_pid(pid) {
+            entries.push((pid, h, window_title(h)));
+        }
+    }
+    if entries.len() != root_pids.len() {
+        // 部分根进程的主窗口正隐藏句柄重建时，用原有宽匹配补齐候选仅用于唯一标题判断。
+        for (h, t, _vis) in wechat_main_windows() {
+            let wp = window_pid(h);
+            if root_pids.contains(&wp) && !entries.iter().any(|(_, eh, _)| *eh == h) {
+                entries.push((wp, h, t));
+            }
+        }
+    }
+    let titles: Vec<String> = entries.iter().map(|(_, _, t)| t.clone()).collect();
+    if let Some(idx) = unique_title_match(&titles, id, name) {
+        restore_window_inner(entries[idx].1, multi);
         return;
     }
-    let windows = wechat_main_windows();
-    let mut targets: Vec<String> = Vec::new();
-    if !name.is_empty() {
-        targets.push(name.to_lowercase());
-    }
-    if !id.is_empty() && id != name {
-        targets.push(id.to_lowercase());
-    }
-    for t in &targets {
-        if let Some((h, _, visible)) = windows
-            .iter()
-            .find(|(_, title, _)| title.to_lowercase().contains(t))
-        {
-            if *visible {
-                let _ = activate_window(*h);
-            } else {
-                restore_hidden_wechat(*h);
+
+    // 3. 单实例（或未检测到多开）但没有匹配昵称：直接定位这个唯一根进程的主窗口。
+    if !multi {
+        if let Some(&pid) = root_pids.first() {
+            if let Some(hwnd) = find_main_window_for_pid(pid) {
+                restore_window_inner(hwnd, false);
+                return;
             }
+        }
+        if root_pids.is_empty() {
+            // 完全没运行微信：走原有启动分支（只有 `wechat_process_running()` 为 false 才会真正启动 exe）。
+            open_wechat();
             return;
         }
-    }
-    // 只有一个主窗口时直接唤起它，避免全局快捷键把别的实例顶到前面
-    if windows.len() == 1 {
-        let (h, _, visible) = windows[0];
-        if visible {
-            let _ = activate_window(h);
-        } else {
-            restore_hidden_wechat(h);
+        if let Some(hwnd) = find_visible_wechat_window().or_else(find_hidden_wechat_window) {
+            restore_window_inner(hwnd, false);
         }
         return;
     }
-    open_wechat();
+
+    // 4. 确认多开、但无法确定具体账号（例如未读闪屏产生的通用提示）：
+    //    绝不发全局 `Ctrl+Alt+W`、绝不裸 `ShowWindow`、绝不启动新实例。
+    //    若当前恰好只有一个根窗口收在托盘/未显示，其余都已在桌面显示，则定向恢复这唯一一个未显示的实例；
+    //    否则只把已在桌面显示的窗口提到前台，不做任何有风险的动作。
+    let unshown: Vec<windows::Win32::Foundation::HWND> = entries
+        .iter()
+        .map(|(_, h, _)| *h)
+        .filter(|h| !is_window_shown(*h))
+        .collect();
+    if unshown.len() == 1 {
+        restore_window_inner(unshown[0], true);
+        return;
+    }
+    if let Some(hwnd) = find_visible_wechat_window() {
+        let _ = activate_window(hwnd);
+    }
 }
 
 /// 是否为微信公众号 / 订阅号折叠会话：不读取、不提示（但同步基线）。
@@ -2639,6 +2980,237 @@ mod tests {
             !unsafe { IsHungAppWindow(hwnd).as_bool() },
             "微信主窗口恢复后不应卡死"
         );
+    }
+
+    // ── 双开微信唤起卡死修复的纯逻辑回归测试 ──
+
+    #[test]
+    fn root_pids_excludes_child_weixin_processes() {
+        // 两个根微信实例（19304 与 40000），各自派生 wxocr / xplayer 等子进程（父进程在集合内）
+        let pairs = [
+            (19304u32, 25212u32),
+            (12740u32, 19304u32),
+            (3356u32, 19304u32),
+            (40000u32, 25212u32),
+            (40120u32, 40000u32),
+        ];
+        assert_eq!(root_pids_from_pairs(&pairs), vec![19304, 40000]);
+        assert_eq!(root_pids_from_pairs(&[]), Vec::<u32>::new());
+        assert_eq!(root_pids_from_pairs(&[(100, 999)]), vec![100]);
+    }
+
+    #[test]
+    fn main_window_candidate_uses_normal_size_and_fixed_main_title() {
+        // 最小化主窗口：GetWindowRect 是 160x28，但 normal_size 是 888x644，必须被识别为主窗口
+        let minimized_main = main_window_candidate_score(
+            "微信",
+            "Qt51514QWindowIcon",
+            888,
+            644,
+            true,
+            true,
+        );
+        assert!(minimized_main.is_some(), "最小化主窗口不能被 160x28 尺寸漏掉");
+
+        // 托盘隐藏的 4.x 主窗口标题也是「微信」（不含昵称）
+        let hidden_main = main_window_candidate_score(
+            "微信",
+            "Qt51514QWindowIcon",
+            888,
+            644,
+            false,
+            false,
+        );
+        assert!(hidden_main.is_some(), "托盘隐藏的标题为微信的主窗口必须能被找到");
+
+        // 两个同进程悬浮小窗（实测 170x191 与 246x68）与 IME/托盘辅助窗口不得被当成主窗口
+        assert!(main_window_candidate_score("Weixin", "Qt51514QWindowIcon", 170, 191, false, false).is_none());
+        assert!(main_window_candidate_score("Weixin", "Qt51514QWindowToolSaveBits", 246, 68, false, false).is_none());
+        assert!(main_window_candidate_score("WxTrayIconMessageWindow", "Qt51514WxTrayIconMessageWindowClass", 1440, 765, false, false).is_none());
+        assert!(main_window_candidate_score("", "Base_PowerMessageWindow", 0, 0, false, false).is_none());
+
+        // 独立聊天窗口（类名同为 QWindowIcon 但标题是联系人昵称）不能当成主面板
+        assert!(main_window_candidate_score("张三", "Qt51514QWindowIcon", 888, 644, false, true).is_none());
+    }
+
+    #[test]
+    fn unique_title_match_never_picks_same_name_arbitrarily() {
+        let titles = vec!["微信".to_string(), "微信".to_string()];
+        // 双开标题都叫微信，按昵称/账号匹配不到时返回 None，绝不瞎选其中一个
+        assert_eq!(unique_title_match(&titles, "wxid_small", "小号昵称"), None);
+        // 若名字恰好就是「微信」导致两个都命中，也不得随便挑第一个
+        assert_eq!(unique_title_match(&titles, "", "微信"), None);
+        // 只有一个窗口标题确实带唯一标识时才允许按标题定位
+        let mixed = vec!["微信".to_string(), "微信(工作号)".to_string()];
+        assert_eq!(unique_title_match(&mixed, "wxid_work", "工作"), Some(1));
+        assert_eq!(unique_title_match(&mixed, "", ""), None);
+    }
+
+    #[test]
+    fn restore_plan_never_uses_bare_showwindow_and_never_global_hotkey_in_multi() {
+        assert_eq!(plan_restore(false, false, true), RestoreStep::TrayCallbackRestore);
+        assert_eq!(plan_restore(false, false, false), RestoreStep::TrayCallbackRestore);
+        assert_eq!(plan_restore(true, true, true), RestoreStep::MinimizedRestore);
+        assert_eq!(plan_restore(true, false, true), RestoreStep::ActivateOnly);
+        // 多开绝不发全局 Ctrl+Alt+W（全局热键只能到达第一个注册实例）
+        assert!(!should_send_global_hotkey(true));
+        // 单实例才允许回退全局热键
+        assert!(should_send_global_hotkey(false));
+    }
+
+    #[test]
+    fn account_pid_index_lookup_and_prune_are_symmetric() {
+        let mut map = AccountPidIndex::default();
+        map.by_id.insert("wxid_a".into(), 19304);
+        map.by_id.insert("wxid_b".into(), 40000);
+        map.by_name.insert("大号".into(), 19304);
+        map.by_name.insert("小号".into(), 40000);
+
+        // id 优先于昵称；昵称大小写不敏感
+        assert_eq!(lookup_pid_in_index(&map, "wxid_b", "大号"), Some(40000));
+        assert_eq!(lookup_pid_in_index(&map, "wxid_missing", "小号"), Some(40000));
+        assert_eq!(lookup_pid_in_index(&map, "", " 小号 "), Some(40000));
+        assert_eq!(lookup_pid_in_index(&map, "wxid_none", "不存在"), None);
+
+        // 第二个实例退出后：by_id 与 by_name 对称清理，另一个实例不受影响
+        let mut live = HashSet::new();
+        live.insert(19304u32);
+        prune_account_pid_index_map(&mut map, &live);
+        assert_eq!(lookup_pid_in_index(&map, "wxid_b", "小号"), None);
+        assert_eq!(lookup_pid_in_index(&map, "wxid_a", "大号"), Some(19304));
+        // 进程全退后再清理一次应清空
+        live.clear();
+        prune_account_pid_index_map(&mut map, &live);
+        assert!(map.by_id.is_empty() && map.by_name.is_empty());
+    }
+
+    /// 桌面集成验证（不触碰真实微信）：自建一个模拟微信 Qt 托盘行为的消息循环窗口。
+    /// 只有当它自己的窗口过程收到 `0x8065 + WM_LBUTTONDBLCLK` 时才由它自己在本线程执行恢复并显示；
+    /// 若有外部代码直接对它调用 `ShowWindow(SW_SHOW)`，计数器会记录为非自恢复显示。
+    #[test]
+    #[ignore]
+    fn mock_tray_hidden_window_restores_via_own_tray_callback_no_external_showwindow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsHungAppWindow,
+            PostMessageW, PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+            MSG, SW_HIDE, SW_SHOW, WNDCLASSW, WM_CLOSE, WM_DESTROY, WM_SHOWWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+        thread_local! {
+            static IN_SELF_TRAY_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        static TRAY_DC_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static EXTERNAL_SHOWWINDOW: AtomicUsize = AtomicUsize::new(0);
+        static HWND_CELL: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == WX_TRAY_CALLBACK_MSG {
+                let code = (lparam.0 as usize) & 0xFFFF;
+                if code == WM_LBUTTONDBLCLK_WX {
+                    TRAY_DC_SEEN.fetch_add(1, Ordering::SeqCst);
+                    IN_SELF_TRAY_RESTORE.with(|c| c.set(true));
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                    }
+                    IN_SELF_TRAY_RESTORE.with(|c| c.set(false));
+                    return LRESULT(0);
+                }
+            }
+            if msg == WM_DESTROY {
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            if msg == WM_SHOWWINDOW && wparam.0 != 0 {
+                IN_SELF_TRAY_RESTORE.with(|inside| {
+                    if !inside.get() {
+                        EXTERNAL_SHOWWINDOW.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+        let th = thread::spawn(move || unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class_name = windows::core::w!("WislandMockWeChatTrayWindow");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class_name,
+                windows::core::w!("微信"),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                888,
+                644,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("create mock main window");
+            HWND_CELL.store(hwnd.0 as usize, Ordering::SeqCst);
+            // 模拟收进托盘：由窗口自己在本线程隐藏
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            ready_tx.send(hwnd.0 as usize).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+
+        let raw_hwnd = ready_rx.recv_timeout(Duration::from_secs(5)).expect("mock window ready");
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        assert!(!is_window_shown(hwnd), "mock 初始应处于托盘隐藏状态");
+
+        // 多开策略恢复：必须只靠 0x8065 托盘双击让 mock 自己恢复，外部零 ShowWindow
+        let raw_join = hwnd.0 as isize;
+        let join = thread::spawn(move || {
+            restore_window_inner(windows::Win32::Foundation::HWND(raw_join as *mut c_void), true);
+        });
+        join.join().expect("restore worker join");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(TRAY_DC_SEEN.load(Ordering::SeqCst), 1, "必须收到且只收到一次有效托盘双击（窗口恢复后立即停止重发）");
+        assert!(is_window_shown(hwnd), "窗口应由自身托盘处理恢复显示");
+        assert_eq!(EXTERNAL_SHOWWINDOW.load(Ordering::SeqCst), 0, "严禁外部对隐藏主窗口调用 ShowWindow");
+        assert!(!unsafe { IsHungAppWindow(hwnd).as_bool() }, "恢复后窗口不应卡死");
+
+        // 最小化分支：走 WM_SYSCOMMAND/SC_RESTORE，不触发托盘双击（由 mock 自身消息循环执行 SC_MINIMIZE）
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{SC_MINIMIZE, WM_SYSCOMMAND};
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        }
+        let min_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < min_deadline && !is_iconic(hwnd) {
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(is_iconic(hwnd), "mock 应已进入最小化状态");
+        let dc_before = TRAY_DC_SEEN.load(Ordering::SeqCst);
+        let raw_join2 = hwnd.0 as isize;
+        let join2 = thread::spawn(move || {
+            restore_window_inner(windows::Win32::Foundation::HWND(raw_join2 as *mut c_void), true);
+        });
+        join2.join().expect("minimize restore join");
+        assert!(!is_iconic(hwnd), "最小化窗口应被 SC_RESTORE 恢复");
+        assert_eq!(TRAY_DC_SEEN.load(Ordering::SeqCst), dc_before, "最小化恢复不应走托盘隐藏通道");
+        assert_eq!(EXTERNAL_SHOWWINDOW.load(Ordering::SeqCst), 0, "最小化恢复也不应外部强 ShowWindow");
+
+        // 关闭 mock 窗口结束消息循环
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        th.join().expect("mock thread exited cleanly");
+        assert_ne!(HWND_CELL.load(Ordering::SeqCst), 0);
     }
 
     #[test]

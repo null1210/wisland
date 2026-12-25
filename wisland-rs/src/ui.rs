@@ -4197,7 +4197,7 @@ impl Ui {
         );
         let yy = local_year_short();
         p.text(
-            format!("（{:02}/{:02}/{:02}）", yy, mo, day),
+            format!("-{:02}/{:02}/{:02}-", yy, mo, day),
             cx,
             body.y + 52.0,
             9.4,
@@ -5120,9 +5120,6 @@ fn paint_compact_music(
             let mut pp = p.sub(layer_a);
             {
                 pp.px_box(pill, CR_BRASS, CR_BRASS_HI, CR_BRASS_DARK, CR_OUTLINE);
-                if self.nav_px_pos[active_tab] >= NAV_PX_MAX {
-                    pp.hatch(pill.x + 6.0, pill.y + pill.h - 9.0, 1, 5.0, 8.0, CR_BRASS_DEEP);
-                }
             }
         }
 
@@ -8039,7 +8036,7 @@ fn breath_wave(t: f64) -> f32 {
 }
 
 fn compact_date_label(yy: u16, mo: u16, day: u16, wd: u16) -> String {
-    format!("（{:02}/{:02}/{:02}）{}", yy % 100, mo, day, weekday_cn(wd))
+    format!("-{:02}/{:02}/{:02}-{}", yy % 100, mo, day, weekday_cn(wd))
 }
 
 #[cfg(test)]
@@ -8570,8 +8567,8 @@ mod tests {
 
     #[test]
     fn compact_date_label_matches_requested_format() {
-        assert_eq!(compact_date_label(26, 12, 22, 2), "（26/12/22）周二");
-        assert_eq!(compact_date_label(5, 1, 4, 0), "（05/01/04）周日");
+        assert_eq!(compact_date_label(26, 12, 22, 2), "-26/12/22-周二");
+        assert_eq!(compact_date_label(5, 1, 4, 0), "-05/01/04-周日");
     }
 
     #[test]
